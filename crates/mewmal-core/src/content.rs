@@ -3,9 +3,24 @@ use serde::{Deserialize, Serialize};
 use crate::error::{EngineError, ErrorCode, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawTextRange")]
 pub struct TextRange {
-    pub start: usize,
-    pub end: usize,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Deserialize)]
+struct RawTextRange {
+    start: usize,
+    end: usize,
+}
+
+impl TryFrom<RawTextRange> for TextRange {
+    type Error = EngineError;
+
+    fn try_from(raw: RawTextRange) -> Result<Self> {
+        Self::new(raw.start, raw.end)
+    }
 }
 
 impl TextRange {
@@ -19,6 +34,14 @@ impl TextRange {
             .with_detail("end", end));
         }
         Ok(Self { start, end })
+    }
+
+    pub const fn start(self) -> usize {
+        self.start
+    }
+
+    pub const fn end(self) -> usize {
+        self.end
     }
 }
 
@@ -110,12 +133,32 @@ mod tests {
 
     #[test]
     fn text_range_rejects_inverted_bounds() {
-        assert!(TextRange::new(0, 0).is_ok());
-        assert!(TextRange::new(2, 5).is_ok());
+        let empty = TextRange::new(0, 0).unwrap();
+        assert_eq!((empty.start(), empty.end()), (0, 0));
+        let ordered = TextRange::new(2, 5).unwrap();
+        assert_eq!((ordered.start(), ordered.end()), (2, 5));
         assert_eq!(
             TextRange::new(6, 5).unwrap_err().code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn text_range_enforces_ordering_during_deserialization() {
+        let empty: TextRange = serde_json::from_str(r#"{"start":4,"end":4}"#).unwrap();
+        assert_eq!(empty, TextRange::new(4, 4).unwrap());
+
+        let ordered: TextRange = serde_json::from_str(r#"{"start":2,"end":9}"#).unwrap();
+        assert_eq!(ordered, TextRange::new(2, 9).unwrap());
+
+        assert!(serde_json::from_str::<TextRange>(r#"{"start":6,"end":5}"#).is_err());
+
+        let invalid_image_part = r#"{
+            "type": "image",
+            "label_range": {"start": 6, "end": 5},
+            "image": {"status": "available", "mime_type": "image/png", "base64": "AQID"}
+        }"#;
+        assert!(serde_json::from_str::<ContentPart>(invalid_image_part).is_err());
     }
 
     #[test]

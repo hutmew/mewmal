@@ -30,7 +30,7 @@ Mewmal は、ツール実行・セッション永続化・マルチ LLM API 通�
           │
           ▼  Ports（Trait 境界）経由で外部注入・公式モジュール接続
 [公式モジュール / 外部実装]
-  ├─ 永続化・認証   SessionStore (JSONL+ロック / InMemory), AuthStore, OAuthProvider
+  ├─ 永続化・認証   SessionStore (JSONL+ロック / InMemory), CredentialStore, OAuthProvider
   ├─ LLM・カタログ  ApiAdapter (Responses / ChatCompletions / Anthropic / Gemini), ModelCatalogSource
   ├─ 実行・ツール   ExecutionEnvironment (Host / 将来 Sandbox), ToolProvider (FS / Bash / Web / MCP / AskUser)
   └─ 協調・補助     ApprovalPolicy (Manual / Always / Rule / Jev 等), CompactionStrategy, InstructionProvider, SessionObserver, Subagents
@@ -46,7 +46,7 @@ Mewmal は、ツール実行・セッション永続化・マルチ LLM API 通�
 | --- | --- | --- |
 | `crates/mewmal-core` | 純粋ドメイン型、構造化エラー、クライアント契約、全拡張 Trait（Ports） | I/O・HTTP・UI・i18n ゼロ |
 | `crates/mewmal-engine` | `Engine` / `SessionHandle` 実装、エージェントループ、状態機械、イベント配信 | `mewmal-core`, `tokio` |
-| `crates/mewmal-store` | JSONL + ファイルロック `SessionStore`（既定 `~/.mewmal`、パス注入可）、0600 `AuthStore`、`InMemory` 実装 | `mewmal-core` |
+| `crates/mewmal-store` | JSONL + ファイルロック `SessionStore`（既定 `~/.mewmal`、パス注入可）、0600 `CredentialStore`、`InMemory` 実装 | `mewmal-core` |
 | `crates/mewmal-llm` | 各 LLM API 形式の `ApiAdapter`、SSE パーサ、リトライ・タイムアウト | `mewmal-core`, `reqwest` |
 | `crates/mewmal-auth` | ベンダー非依存 OAuth ランタイム、公式 `OAuthProvider`（OpenAI Codex / xAI Grok 等）、API キー解決 | `mewmal-core`, `reqwest` |
 | `crates/mewmal-catalog` | `ModelCatalogSource`（同梱・リモート・ユーザー上書き・ローカルモデル取得） | `mewmal-core` |
@@ -69,7 +69,7 @@ Mewmal は、ツール実行・セッション永続化・マルチ LLM API 通�
 ID 取り違えをコンパイル時に防ぐため、識別子はすべて独立した newtype とします。
 
 - UUID ベース: `SessionId`, `TurnId`, `InteractionId`, `CompactionId`（UUID v7）
-- 文字列ベース（空文字・空白のみを検証で拒否）: `ProviderId`, `ConnectionId`, `ModelId`, `CallId`, `ExecutionId`
+- 文字列ベース（空文字・空白のみを検証で拒否）: `ProviderId`, `ConnectionId`, `ModelId`, `CallId`, `ExecutionId`, `QuestionId`, `OptionId`
 
 ### 4.2 コンテンツと共通履歴
 

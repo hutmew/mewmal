@@ -7,6 +7,7 @@ use crate::error::{EngineError, ErrorCode, Result};
 use crate::id::{ExecutionId, InteractionId, ProviderId, SessionId, TurnId};
 use crate::interaction::InteractionResponse;
 use crate::model::ModelSelection;
+use crate::ports::auth::OAuthMethod;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionConfig {
@@ -166,8 +167,13 @@ pub enum EngineCommand {
     },
     StartAuthFlow {
         provider_id: ProviderId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<OAuthMethod>,
     },
     CancelAuthFlow {
+        provider_id: ProviderId,
+    },
+    Logout {
         provider_id: ProviderId,
     },
 }
@@ -221,6 +227,38 @@ mod tests {
         assert_eq!(
             zero_timeout.validate().unwrap_err().code,
             ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn start_auth_flow_preserves_optional_method_and_defaults_when_omitted() {
+        let explicit = EngineCommand::StartAuthFlow {
+            provider_id: ProviderId::parse("synthetic-oauth").unwrap(),
+            method: Some(OAuthMethod::DeviceCode),
+        };
+        let encoded = serde_json::to_string(&explicit).unwrap();
+        let decoded: EngineCommand = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, explicit);
+
+        let without_method: EngineCommand = serde_json::from_str(
+            r#"{"command":"start_auth_flow","provider_id":"synthetic-oauth"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            without_method,
+            EngineCommand::StartAuthFlow {
+                provider_id: ProviderId::parse("synthetic-oauth").unwrap(),
+                method: None,
+            }
+        );
+
+        let logout = EngineCommand::Logout {
+            provider_id: ProviderId::parse("synthetic-oauth").unwrap(),
+        };
+        let encoded_logout = serde_json::to_string(&logout).unwrap();
+        assert_eq!(
+            serde_json::from_str::<EngineCommand>(&encoded_logout).unwrap(),
+            logout
         );
     }
 }

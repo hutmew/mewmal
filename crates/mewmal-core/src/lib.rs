@@ -19,8 +19,8 @@ pub use event::{
     ProcessStatus, SessionSnapshot, TurnFinishReason,
 };
 pub use id::{
-    CallId, CompactionId, ConnectionId, ExecutionId, InteractionId, ModelId, ProviderId, SessionId,
-    TurnId,
+    CallId, CompactionId, ConnectionId, ExecutionId, InteractionId, ModelId, OptionId, ProviderId,
+    QuestionId, SessionId, TurnId,
 };
 pub use interaction::{
     AskUserAnswer, AskUserOption, AskUserOutcome, AskUserPrompt, AskUserQuestion, InteractionKind,

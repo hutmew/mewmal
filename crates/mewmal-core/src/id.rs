@@ -139,6 +139,8 @@ string_id!(ConnectionId, "connection_id");
 string_id!(ModelId, "model_id");
 string_id!(CallId, "call_id");
 string_id!(ExecutionId, "execution_id");
+string_id!(QuestionId, "question_id");
+string_id!(OptionId, "option_id");
 
 #[cfg(test)]
 mod tests {
@@ -165,6 +167,14 @@ mod tests {
             );
             assert_eq!(
                 ExecutionId::parse(invalid).unwrap_err().code,
+                ErrorCode::InvalidInput
+            );
+            assert_eq!(
+                QuestionId::parse(invalid).unwrap_err().code,
+                ErrorCode::InvalidInput
+            );
+            assert_eq!(
+                OptionId::parse(invalid).unwrap_err().code,
                 ErrorCode::InvalidInput
             );
         }

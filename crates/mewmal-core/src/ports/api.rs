@@ -56,10 +56,10 @@ pub struct PreparedRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GenerationStreamEvent {
-    PhaseChanged(GenerationPhase),
-    TextDelta(String),
-    ReasoningSummaryDelta(String),
-    ToolCallStarted(ToolCall),
+    PhaseChanged { phase: GenerationPhase },
+    TextDelta { delta: String },
+    ReasoningSummaryDelta { delta: String },
+    ToolCallStarted { call: ToolCall },
     ToolArgumentsDelta { call_id: CallId, delta: String },
 }
 
@@ -89,4 +89,44 @@ pub trait ApiAdapter: Send + Sync {
         sink: &dyn GenerationSink,
         cancel: CancellationToken,
     ) -> Result<GenerationOutcome>;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn all_generation_stream_event_variants_round_trip_through_json() {
+        let events = [
+            GenerationStreamEvent::PhaseChanged {
+                phase: GenerationPhase::Reasoning,
+            },
+            GenerationStreamEvent::TextDelta {
+                delta: "hello".into(),
+            },
+            GenerationStreamEvent::ReasoningSummaryDelta {
+                delta: "thinking".into(),
+            },
+            GenerationStreamEvent::ToolCallStarted {
+                call: ToolCall {
+                    id: CallId::parse("call-1").unwrap(),
+                    name: "Read".into(),
+                    arguments: json!({"path": "a.txt"}),
+                    provider_state: None,
+                },
+            },
+            GenerationStreamEvent::ToolArgumentsDelta {
+                call_id: CallId::parse("call-1").unwrap(),
+                delta: "{\"path\":".into(),
+            },
+        ];
+
+        for event in events {
+            let encoded = serde_json::to_string(&event).unwrap();
+            let decoded: GenerationStreamEvent = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, event);
+        }
+    }
 }

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{EngineError, ErrorCode, Result};
-use crate::id::InteractionId;
+use crate::id::{InteractionId, OptionId, QuestionId};
 use crate::record::ToolCall;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -34,7 +34,7 @@ pub enum ToolApprovalDecision {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskUserOption {
-    pub id: String,
+    pub id: OptionId,
     pub label: String,
     #[serde(default)]
     pub description: String,
@@ -42,7 +42,7 @@ pub struct AskUserOption {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskUserQuestion {
-    pub id: String,
+    pub id: QuestionId,
     pub question: String,
     #[serde(default)]
     pub options: Vec<AskUserOption>,
@@ -66,58 +66,45 @@ impl AskUserPrompt {
 
         let mut seen_questions = HashSet::new();
         for question in &self.questions {
-            if question.id.trim().is_empty() {
-                return Err(EngineError::new(
-                    ErrorCode::InvalidInput,
-                    "question id must not be blank",
-                ));
-            }
-            if !seen_questions.insert(question.id.as_str()) {
+            if !seen_questions.insert(&question.id) {
                 return Err(EngineError::new(
                     ErrorCode::InvalidInput,
                     "question ids must be unique within a prompt",
                 )
-                .with_detail("question_id", question.id.clone()));
+                .with_detail("question_id", question.id.as_str()));
             }
             if question.question.trim().is_empty() {
                 return Err(EngineError::new(
                     ErrorCode::InvalidInput,
                     "question text must not be blank",
                 )
-                .with_detail("question_id", question.id.clone()));
+                .with_detail("question_id", question.id.as_str()));
             }
             if question.options.is_empty() && question.multi_select {
                 return Err(EngineError::new(
                     ErrorCode::InvalidInput,
                     "free-text question must not set multi_select to true",
                 )
-                .with_detail("question_id", question.id.clone()));
+                .with_detail("question_id", question.id.as_str()));
             }
 
             let mut seen_options = HashSet::new();
             for option in &question.options {
-                if option.id.trim().is_empty() {
-                    return Err(EngineError::new(
-                        ErrorCode::InvalidInput,
-                        "option id must not be blank",
-                    )
-                    .with_detail("question_id", question.id.clone()));
-                }
-                if !seen_options.insert(option.id.as_str()) {
+                if !seen_options.insert(&option.id) {
                     return Err(EngineError::new(
                         ErrorCode::InvalidInput,
                         "option ids must be unique within a question",
                     )
-                    .with_detail("question_id", question.id.clone())
-                    .with_detail("option_id", option.id.clone()));
+                    .with_detail("question_id", question.id.as_str())
+                    .with_detail("option_id", option.id.as_str()));
                 }
                 if option.label.trim().is_empty() {
                     return Err(EngineError::new(
                         ErrorCode::InvalidInput,
                         "option label must not be blank",
                     )
-                    .with_detail("question_id", question.id.clone())
-                    .with_detail("option_id", option.id.clone()));
+                    .with_detail("question_id", question.id.as_str())
+                    .with_detail("option_id", option.id.as_str()));
                 }
             }
         }
@@ -129,12 +116,12 @@ impl AskUserPrompt {
 
         let mut answered_ids = HashSet::new();
         for answer in answers {
-            if !answered_ids.insert(answer.question_id.as_str()) {
+            if !answered_ids.insert(&answer.question_id) {
                 return Err(EngineError::new(
                     ErrorCode::InvalidInput,
                     "duplicate answer for question",
                 )
-                .with_detail("question_id", answer.question_id.clone()));
+                .with_detail("question_id", answer.question_id.as_str()));
             }
 
             let question = self
@@ -146,26 +133,26 @@ impl AskUserPrompt {
                         ErrorCode::InvalidInput,
                         "answer references unknown question",
                     )
-                    .with_detail("question_id", answer.question_id.clone())
+                    .with_detail("question_id", answer.question_id.as_str())
                 })?;
 
             let mut seen_option_ids = HashSet::new();
             for option_id in &answer.option_ids {
-                if !seen_option_ids.insert(option_id.as_str()) {
+                if !seen_option_ids.insert(option_id) {
                     return Err(EngineError::new(
                         ErrorCode::InvalidInput,
                         "duplicate option_id in answer",
                     )
-                    .with_detail("question_id", question.id.clone())
-                    .with_detail("option_id", option_id.clone()));
+                    .with_detail("question_id", question.id.as_str())
+                    .with_detail("option_id", option_id.as_str()));
                 }
                 if !question.options.iter().any(|opt| opt.id == *option_id) {
                     return Err(EngineError::new(
                         ErrorCode::InvalidInput,
                         "answer references unknown option_id",
                     )
-                    .with_detail("question_id", question.id.clone())
-                    .with_detail("option_id", option_id.clone()));
+                    .with_detail("question_id", question.id.as_str())
+                    .with_detail("option_id", option_id.as_str()));
                 }
             }
 
@@ -175,7 +162,7 @@ impl AskUserPrompt {
                         ErrorCode::InvalidInput,
                         "free-text question requires text answer without option_ids",
                     )
-                    .with_detail("question_id", question.id.clone()));
+                    .with_detail("question_id", question.id.as_str()));
                 }
             } else if question.multi_select {
                 let has_non_blank_text = answer
@@ -187,14 +174,14 @@ impl AskUserPrompt {
                         ErrorCode::InvalidInput,
                         "free-text supplement on choice question must not be blank",
                     )
-                    .with_detail("question_id", question.id.clone()));
+                    .with_detail("question_id", question.id.as_str()));
                 }
                 if answer.option_ids.is_empty() && !has_non_blank_text {
                     return Err(EngineError::new(
                         ErrorCode::InvalidInput,
                         "multi-select question requires at least one option or text",
                     )
-                    .with_detail("question_id", question.id.clone()));
+                    .with_detail("question_id", question.id.as_str()));
                 }
             } else {
                 let has_non_blank_text = answer
@@ -206,7 +193,7 @@ impl AskUserPrompt {
                         ErrorCode::InvalidInput,
                         "free-text answer on choice question must not be blank",
                     )
-                    .with_detail("question_id", question.id.clone()));
+                    .with_detail("question_id", question.id.as_str()));
                 }
                 let selected_count = answer.option_ids.len() + usize::from(has_non_blank_text);
                 if selected_count != 1 {
@@ -214,18 +201,18 @@ impl AskUserPrompt {
                         ErrorCode::InvalidInput,
                         "single-select question requires exactly one option or free-text answer",
                     )
-                    .with_detail("question_id", question.id.clone()));
+                    .with_detail("question_id", question.id.as_str()));
                 }
             }
         }
 
         for question in &self.questions {
-            if !answered_ids.contains(question.id.as_str()) {
+            if !answered_ids.contains(&question.id) {
                 return Err(EngineError::new(
                     ErrorCode::InvalidInput,
                     "missing answer for question",
                 )
-                .with_detail("question_id", question.id.clone()));
+                .with_detail("question_id", question.id.as_str()));
             }
         }
 
@@ -235,9 +222,9 @@ impl AskUserPrompt {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskUserAnswer {
-    pub question_id: String,
+    pub question_id: QuestionId,
     #[serde(default)]
-    pub option_ids: Vec<String>,
+    pub option_ids: Vec<OptionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
@@ -303,9 +290,17 @@ mod tests {
     use super::*;
     use crate::id::CallId;
 
+    fn qid(id: &str) -> QuestionId {
+        QuestionId::parse(id).unwrap()
+    }
+
+    fn oid(id: &str) -> OptionId {
+        OptionId::parse(id).unwrap()
+    }
+
     fn option(id: &str, label: &str) -> AskUserOption {
         AskUserOption {
-            id: id.into(),
+            id: oid(id),
             label: label.into(),
             description: String::new(),
         }
@@ -319,13 +314,13 @@ mod tests {
         let duplicate_question = AskUserPrompt {
             questions: vec![
                 AskUserQuestion {
-                    id: "q1".into(),
+                    id: qid("q1"),
                     question: "First?".into(),
                     options: vec![],
                     multi_select: false,
                 },
                 AskUserQuestion {
-                    id: "q1".into(),
+                    id: qid("q1"),
                     question: "Second?".into(),
                     options: vec![],
                     multi_select: false,
@@ -339,7 +334,7 @@ mod tests {
 
         let free_text_multi = AskUserPrompt {
             questions: vec![AskUserQuestion {
-                id: "q1".into(),
+                id: qid("q1"),
                 question: "Notes?".into(),
                 options: vec![],
                 multi_select: true,
@@ -352,7 +347,7 @@ mod tests {
 
         let duplicate_option = AskUserPrompt {
             questions: vec![AskUserQuestion {
-                id: "q1".into(),
+                id: qid("q1"),
                 question: "Choose".into(),
                 options: vec![option("a", "A"), option("a", "A2")],
                 multi_select: false,
@@ -369,19 +364,19 @@ mod tests {
         let prompt = AskUserPrompt {
             questions: vec![
                 AskUserQuestion {
-                    id: "single".into(),
+                    id: qid("single"),
                     question: "Pick one".into(),
                     options: vec![option("a", "A"), option("b", "B")],
                     multi_select: false,
                 },
                 AskUserQuestion {
-                    id: "multi".into(),
+                    id: qid("multi"),
                     question: "Pick any".into(),
                     options: vec![option("x", "X"), option("y", "Y")],
                     multi_select: true,
                 },
                 AskUserQuestion {
-                    id: "free".into(),
+                    id: qid("free"),
                     question: "Optional note".into(),
                     options: vec![],
                     multi_select: false,
@@ -391,17 +386,17 @@ mod tests {
 
         let valid = vec![
             AskUserAnswer {
-                question_id: "single".into(),
-                option_ids: vec!["a".into()],
+                question_id: qid("single"),
+                option_ids: vec![oid("a")],
                 text: None,
             },
             AskUserAnswer {
-                question_id: "multi".into(),
-                option_ids: vec!["x".into()],
+                question_id: qid("multi"),
+                option_ids: vec![oid("x")],
                 text: Some("extra detail".into()),
             },
             AskUserAnswer {
-                question_id: "free".into(),
+                question_id: qid("free"),
                 option_ids: vec![],
                 text: Some(String::new()),
             },
@@ -427,7 +422,7 @@ mod tests {
         );
 
         let mut unknown_option = valid.clone();
-        unknown_option[1].option_ids = vec!["nonexistent".into()];
+        unknown_option[1].option_ids = vec![oid("nonexistent")];
         assert_eq!(
             prompt.validate_answers(&unknown_option).unwrap_err().code,
             ErrorCode::InvalidInput
@@ -487,7 +482,7 @@ mod tests {
                 id: InteractionId::new(),
                 kind: InteractionKind::AskUser(AskUserPrompt {
                     questions: vec![AskUserQuestion {
-                        id: "q1".into(),
+                        id: qid("q1"),
                         question: "Continue?".into(),
                         options: vec![option("yes", "Yes")],
                         multi_select: false,
