@@ -1,0 +1,158 @@
+# Mewmal Design
+
+Mewmal は、ツール実行・セッション永続化・マルチ LLM API 通信を備えた軽量なヘッドレス AI エージェントエンジンです。UI やクライアント形態を固定せず、Rust のインプロセス API を唯一の正本として、JSON-RPC・gRPC・HTTP+SSE・ACP などの薄いアダプタ経由で任意のクライアントから利用できます。
+
+---
+
+## 1. 設計思想
+
+1. **モデルの判断力を活かす**: 役割・ツール仕様・環境情報を明確に伝え、作業計画や手順をハーネス側で過剰に規定しない。
+2. **正本を 1 つに絞る**: エージェントループ・状態機械・データモデルは Rust インプロセス API に集約し、外部プロトコルはすべて薄い変換層とする。
+3. **公式機能も同じ拡張境界で実装する**: 組み込みツール・承認方式・API アダプタ・OAuth プロバイダー・永続化・Subagent などの公式機能も、外部拡張と同一の Trait 境界（Ports）に従って実装する。
+4. **表示と実行を分離する**: コアエンジンは UI 状態や表示言語（i18n）を持たず、型付きイベントと構造化エラーのみを返す。表示・翻訳・入力編集 UI はクライアント責務とする。
+5. **承認と隔離を独立させる**: ツール実行の承認ポリシーと、ファイル・コマンドの実行環境（ホスト直実行／将来のサンドボックス・コンテナ実行）を別々の境界として分離する。
+
+---
+
+## 2. レイヤー構成とトランスポート
+
+```text
+[クライアント向けアダプタ層（薄い変換層）]
+  ├─ JSON-RPC 2.0   stdio / Unix Domain Socket / WebSocket
+  ├─ gRPC           Protobuf / HTTP2（必要に応じて gRPC-Web）
+  ├─ HTTP + SSE     セッションイベント購読 + POST 操作応答 / ワンショット実行
+  └─ ACP            既存エディタ向け JSON-RPC over stdio
+          │
+          ▼  すべて同一の正本 API を呼び出す
+[正本：Rust In-process コアエンジン]
+  ├─ mewmal-core    ドメイン型・構造化エラー・Event/Interaction 契約・全 Trait（I/O ゼロ）
+  └─ mewmal-engine  エージェントループ・ターン/Steer/中断/Rewind/Compaction・複数セッション基盤
+          │
+          ▼  Ports（Trait 境界）経由で外部注入・公式モジュール接続
+[公式モジュール / 外部実装]
+  ├─ 永続化・認証   SessionStore (JSONL+ロック / InMemory), CredentialStore, OAuthProvider
+  ├─ LLM・カタログ  ApiAdapter (Responses / ChatCompletions / Anthropic / Gemini), ModelCatalogSource
+  ├─ 実行・ツール   ExecutionEnvironment (Host / 将来 Sandbox), ToolProvider (FS / Bash / Web / MCP / AskUser)
+  └─ 協調・補助     ApprovalPolicy (Manual / Always / Rule / Jev 等), CompactionStrategy, InstructionProvider, SessionObserver, Subagents
+```
+
+---
+
+## 3. ワークスペース構成
+
+依存の最小化と責務境界を保つため、クレートを以下の層で段階的に構成します。
+
+| クレート | 責務 | 主な依存境界 |
+| --- | --- | --- |
+| `crates/mewmal-core` | 純粋ドメイン型、構造化エラー、クライアント契約、全拡張 Trait（Ports） | I/O・HTTP・UI・i18n ゼロ |
+| `crates/mewmal-engine` | `Engine` / `SessionHandle` 実装、エージェントループ、状態機械、イベント配信 | `mewmal-core`, `tokio` |
+| `crates/mewmal-store` | JSONL + ファイルロック `SessionStore`（既定 `~/.mewmal`、パス注入可）、0600 `CredentialStore`、`InMemory` 実装 | `mewmal-core` |
+| `crates/mewmal-llm` | 各 LLM API 形式の `ApiAdapter`、SSE パーサ、リトライ・タイムアウト | `mewmal-core`, `reqwest` |
+| `crates/mewmal-auth` | ベンダー非依存 OAuth ランタイム、公式 `OAuthProvider`（OpenAI Codex / xAI Grok 等）、API キー解決 | `mewmal-core`, `reqwest` |
+| `crates/mewmal-catalog` | `ModelCatalogSource`（同梱・リモート・ユーザー上書き・ローカルモデル取得） | `mewmal-core` |
+| `crates/mewmal-tools` | `ExecutionEnvironment`（Host 既定）と公式 `ToolProvider`（Read / Write / Edit / Bash+背景管理 / Web / AskUser） | `mewmal-core` |
+| `crates/mewmal-mcp` | `rmcp` ベースの MCP クライアント `ToolProvider` | `mewmal-core`, `rmcp` |
+| `crates/mewmal-subagents` | `Engine` の複数セッション基盤 + `ToolProvider` による公式 Subagent モジュール | `mewmal-core` |
+| `crates/mewmal-approval-jev` | 任意モジュール：Jev ベースの自動承認 `ApprovalPolicy` | `mewmal-core` |
+| `crates/adapters/mewmal-rpc` | JSON-RPC 2.0 アダプタ（stdio / UDS / WebSocket） | `mewmal-core` |
+| `crates/adapters/mewmal-grpc` | gRPC（Protobuf）アダプタ | `mewmal-core`, `tonic` |
+| `crates/adapters/mewmal-http` | HTTP + SSE アダプタ（イベント購読・ワンショット実行） | `mewmal-core` |
+| `crates/adapters/mewmal-acp` | ACP（Agent Client Protocol）アダプタ | `mewmal-core` |
+| `apps/mewmal` | プリセット組み立て、デーモン／stdio／ワンショット起動バイナリ | 上記各クレート |
+
+---
+
+## 4. コアドメインモデル（`mewmal-core`）
+
+### 4.1 識別子
+
+ID 取り違えをコンパイル時に防ぐため、識別子はすべて独立した newtype とします。
+
+- UUID ベース: `SessionId`, `TurnId`, `InteractionId`, `CompactionId`（UUID v7）
+- 文字列ベース（空文字・空白のみを検証で拒否）: `ProviderId`, `ConnectionId`, `ModelId`, `CallId`, `ExecutionId`, `QuestionId`, `OptionId`
+
+### 4.2 コンテンツと共通履歴
+
+- 会話状態はエンジン側が所有し、サーバー側履歴 ID への依存を必須にしません。
+- マルチモーダル要素は `ContentPart`（`Text` / `Image` / `File`）で表します。画像は破損や欠落時に元レコードを破壊せず `ImageAvailability::Unavailable` として識別できるようにします。
+- セッション履歴は API 非依存の `Record` 列として永続化します。
+  - `Session`, `Selection`, `Instructions`, `User`, `Assistant`, `Tool`, `Process`, `Shell`, `Approval`, `Compaction`, `UsageArchive`, `Rewind`, `Extension`
+- `AssistantResponse` は表示・共通処理用の `AssistantPart`（本文・公開思考要約・ツール呼び出し・不透明項目）と、項目単位の `ProviderState { format, data }` を分離して保持します。署名付き thinking や暗号化 reasoning は内容を改変せず保持し、再送可否は各 `ApiAdapter` が判定します。
+- 手動 Shell 実行は `ShellExecution { include_in_context, .. }` として記録し、`include_in_context == false` の記録はモデル入力・圧縮・子セッション引き継ぎの投影から除外します。
+
+### 4.3 モデル能力・料金・リクエストオプション
+
+- `ApiFormat`: `Responses`, `CodexResponses`, `ChatCompletions`, `AnthropicMessages`, `GeminiInteractions`。接続の `auto_api_format` が無効な場合は接続側の形式に固定し、有効な場合のみモデル側の形式を採用します。
+- `ModelCapabilities`: コンテキスト上限、出力上限、画像入力対応（`Supported` / `Unsupported` / `Unknown` の三態）、推論指定方式（`ReasoningMethod::Effort` / `Budget`）、ツール呼び出し可否。
+- `ModelCost`: `TokenFixed`（単一レート）、`TokenStep`（入力トークン閾値ごとの段階レート）、`Variable`、`SubscriptionOnly`。単価不明時は `None` を維持し `0.0` に丸めません。
+- `RequestOptions`: `effort`, `service_tier: Option<String>`, `provider_options: Map<String, Value>`。特定ベンダーのプラン名や速度モードをコアの enum にハードコードせず、アダプタ層で解決します。
+
+### 4.4 構造化エラー
+
+コアは表示用翻訳文字列を持たず、`EngineError` を返します。
+
+```text
+EngineError {
+  code: ErrorCode,            // 機械可読な分類コード
+  retryable: bool,            // 呼び出し側・リトライ層が再試行可能か
+  message: String,            // 開発者向けの既定英語メッセージ
+  details: Map<String, Value> // パス・ステータス・上限値などの構造化詳細
+}
+```
+
+---
+
+## 5. クライアント契約
+
+### 5.1 Snapshot + 連番 Event ストリーム
+
+- すべての状態通知は `EventEnvelope { seq, timestamp_ms, session_id, event }` として単調増加する `seq` 付きで発行します。
+- クライアントは `snapshot()` で現在状態を取得し、`subscribe(after_seq)` で指定番号以降のイベントを購読できます。これにより途中参加、再接続、複数クライアント同時接続、ワンショット完走ストリームを同一モデルで扱えます。
+
+### 5.2 統一された双方向インタラクション（`Interaction`）
+
+エンジンがクライアント／人間の応答を待つ処理はすべて `InteractionRequest` / `InteractionResponse` に統一します。
+
+- `ToolApproval`: ツール呼び出し情報と承認用プレビュー（コマンド・作業ディレクトリ・差分等）を提示し、`Approve` / `Deny { reason }` を受け取る。
+- `AskUser`: 構造化された設問（単一選択・複数選択・自由記述）を提示し、設問 ID・候補 ID に紐づいた回答・タイムアウト・キャンセルを受け取る。
+- `Custom`: 拡張モジュールや将来のクライアント連携向けの汎用対話枠。
+
+双方向トランスポート（In-process / WebSocket / gRPC / ACP）は同一接続内で往復させ、HTTP+SSE では `InteractionRequested` イベント通知と `POST` による `reply_interaction` で完結させます。
+
+### 5.3 セッション操作（`Engine` / `SessionHandle`）
+
+- `Engine`: セッションの作成・再開・一覧・`fork`・取得、登録済み OAuth フローの開始・キャンセル・ログアウト。
+- `SessionHandle`: `snapshot`, `subscribe`, `submit_turn`, `steer`, `interrupt`, `reply_interaction`, `rewind`, `compact`, `configure`, `exec_shell`, `list_processes`, `stop_process`。
+
+---
+
+## 6. 拡張境界（Ports）
+
+公式モジュールおよび外部拡張は、以下の Trait を実装してエンジンへ注入します。
+
+| Port Trait | 責務 | 設計上のポイント |
+| --- | --- | --- |
+| `ExecutionEnvironment` | FS 操作（読取・書込・一覧・メタデータ）とコマンド実行・出力ストリーム・プロセス停止 | エンジン本体（認証・セッション永続化）とワークスペース実行を分離。既定はホスト実行とし、将来のサンドボックス・コンテナ・リモート実行へ差し替え可能にする |
+| `Tool` / `ToolProvider` | スキーマ定義、動的 `instructions`、引数検証と承認プレビュー生成（`prepare`）、排他ロックキー返却、実行（`execute`） | Built-in（FS / Bash / Web / AskUser）、MCP、Subagent、クライアント側カスタムツールを同一配列で扱う |
+| `ApprovalPolicy` | ツール呼び出しに対する `Allow` / `Deny` / `AskInteraction` 判定 | Manual・AlwaysApprove・AlwaysDeny・ルールベース・Jev 自動判定を差し替え可能にする |
+| `ApiAdapter` | `PreparedRequest` から各 LLM API へのリクエスト変換、SSE 復元、usage 正規化、不透明 `ProviderState` の再送判定 | API 形式追加時にコアの会話ループ・永続化・UI アダプタを変更しない |
+| `OAuthProvider` | OAuth フロー開始・交換・ポーリング・更新・HTTP 認証適用・任意のモデル一覧/アカウント情報取得 | コアに特定ベンダー型を持たせない。認証レコードは共通トークン＋不透明 `metadata` とする |
+| `CredentialStore` | API キー・OAuth 資格情報の永続化と更新ロック | 既定は `0600` ファイル（パス注入可）とし、Keychain や外部シークレット管理へ差し替え可能 |
+| `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能 |
+| `ModelCatalogSource` | モデル定義・能力・料金メタデータの供給 | 同梱・リモート配信・ユーザー上書き・ローカル実行時取得を合成可能にする |
+| `InstructionProvider` | グローバル／ワークスペース／パス発見時の指示テキスト供給 | `AGENTS.md` / `CLAUDE.md` や `@path` 展開を差し替え可能にする |
+| `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | 境界の整合性検証と採用はコアが担い、要約生成戦略を差し替え可能にする |
+| `SessionObserver` | `EventEnvelope` を非同期購読する補助処理 | セッションタイトル自動生成や外部監査ログをコアループから分離する |
+
+---
+
+## 7. コア不変条件
+
+実装とテストは、以下の不変条件を常に維持することを保証します。
+
+1. **ツール実行の安全性**: モデル応答が完了するまで副作用を伴うツールを実行しない。同一 `ResourceLock`（例: 同一ファイルパス）を持つ変更系ツールは直列化し、無関係な呼び出しは並列実行できる。
+2. **承認と隔離の独立**: 実行環境がホストかサンドボックスかに応じて承認ポリシーを暗黙に変更しない。承認拒否はエラーツール結果としてモデルへ返し、ターン中断（`interrupt`）と区別する。
+3. **履歴の非破壊と整合性**: 圧縮（Compaction）は元レコードを削除せず境界レコードを追記する。巻き戻し（Rewind）確定時のみ原子的置換を行い、削除区間の消費量は `UsageArchive` として保全する。不透明な `ProviderState` は保存時に改変しない。
+4. **コンテキスト投影の厳格さ**: `include_in_context == false` の手動 Shell 記録、失敗した生成試行、監査レコードを通常会話のモデル入力へ混入させない。
+5. **世代整合性**: 中断・巻き戻し・セッション切替前の世代に属する非同期結果（ストリーム差分・タイトル・背景圧縮・遅延ツール結果）を新しい状態へ適用しない。
+6. **データ非依存の検証**: コアの正当性は特定のモデル名・料金表・プロバイダー一覧に依存しない。
