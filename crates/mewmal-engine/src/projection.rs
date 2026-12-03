@@ -8,17 +8,12 @@ use mewmal_core::{
 
 fn active_slice(records: &[Record]) -> (Option<&str>, &[Record]) {
     match records.iter().rev().find_map(|record| match record {
-        Record::Compaction(compaction) => Some(compaction),
+        Record::Compaction(compaction) if !compaction.summary.trim().is_empty() => Some(compaction),
         _ => None,
     }) {
         Some(compaction) => {
-            let summary = if compaction.summary.is_empty() {
-                None
-            } else {
-                Some(compaction.summary.as_str())
-            };
             let start = compaction.boundary.covered_record_count.min(records.len());
-            (summary, &records[start..])
+            (Some(compaction.summary.as_str()), &records[start..])
         }
         None => (None, records),
     }
@@ -452,6 +447,73 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec!["summary of 0..2", "during-bg", "after-bg"]);
+    }
+
+    #[test]
+    fn empty_compaction_summary_retains_covered_history() {
+        let records = vec![
+            user_record("remember Ada", 1),
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: 1,
+                    fingerprint: None,
+                },
+                wait_duration_ms: 0,
+                completed_in_background: false,
+                created_at_ms: 2,
+            }),
+            user_record("what name?", 3),
+        ];
+
+        let projected = project_messages(&records);
+        let texts: Vec<&str> = projected
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["remember Ada", "what name?"]);
+
+        let fallback_records = vec![
+            user_record("old-0", 1),
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "valid summary".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: 1,
+                    fingerprint: None,
+                },
+                wait_duration_ms: 0,
+                completed_in_background: false,
+                created_at_ms: 2,
+            }),
+            user_record("middle", 3),
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "   ".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: 3,
+                    fingerprint: None,
+                },
+                wait_duration_ms: 0,
+                completed_in_background: false,
+                created_at_ms: 4,
+            }),
+            user_record("latest", 5),
+        ];
+
+        let fallback_projected = project_messages(&fallback_records);
+        let fallback_texts: Vec<&str> = fallback_projected
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fallback_texts, vec!["valid summary", "middle", "latest"]);
     }
 
     #[test]

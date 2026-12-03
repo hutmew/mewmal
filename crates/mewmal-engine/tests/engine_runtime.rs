@@ -1088,7 +1088,7 @@ fn invariant_1_incomplete_and_failed_responses_never_execute_tools() {
 }
 
 #[test]
-fn invariant_1_independent_tools_run_concurrently_and_persist_in_call_order() {
+fn invariant_1_independent_tools_run_concurrently_and_project_in_call_order() {
     block_on(async {
         let store = Arc::new(InMemorySessionStore::default());
         let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
@@ -1225,7 +1225,7 @@ fn invariant_1_independent_tools_run_concurrently_and_persist_in_call_order() {
                 _ => None,
             })
             .collect();
-        assert_eq!(persisted_call_ids, vec!["call-0", "call-1"]);
+        assert_eq!(persisted_call_ids, vec!["call-1", "call-0"]);
 
         let requests = adapter.recorded_requests();
         let second_tool_results: Vec<&str> = requests[1]
@@ -3960,5 +3960,746 @@ fn dropped_interrupt_future_still_retires_turn_and_reconciles_unresolved_tool_ca
                 })
         });
         assert!(reconciled_has_result);
+    });
+}
+
+#[test]
+fn completed_tool_outcome_persists_before_sibling_interrupt_and_projects_real_result() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+
+        let fast_call = ToolCall {
+            id: CallId::parse("call-fast").unwrap(),
+            name: "fast_side_effect".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let slow_call = ToolCall {
+            id: CallId::parse("call-slow").unwrap(),
+            name: "blocking_sibling".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let c_fast = fast_call.clone();
+        let c_slow = slow_call.clone();
+        adapter.push_sync(move |_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![
+                    AssistantPart::ToolCall(c_fast),
+                    AssistantPart::ToolCall(c_slow),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "saw real fast result and interrupted slow sibling".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let (slow_entered_tx, slow_entered_rx) = oneshot::channel::<()>();
+        let slow_entered = Arc::new(Mutex::new(Some(slow_entered_tx)));
+        let fast_tool = Arc::new(FakeTool::new(
+            "fast_side_effect",
+            false,
+            false,
+            vec!["res-fast"],
+            |_prepared, _ctx, _chunks, _cancel| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "side-effect-committed".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let se = Arc::clone(&slow_entered);
+        let slow_tool = Arc::new(FakeTool::new(
+            "blocking_sibling",
+            true,
+            false,
+            vec!["res-slow"],
+            move |_prepared, _ctx, _chunks, cancel| {
+                let se = Arc::clone(&se);
+                Box::pin(async move {
+                    if let Some(tx) = se.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    cancel.cancelled().await;
+                    Err(EngineError::new(ErrorCode::Cancelled, "cancelled"))
+                })
+            },
+        ));
+
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(FakeToolProvider::new(
+                "p",
+                None,
+                vec![fast_tool, slow_tool],
+            )))
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let t1 = session
+            .submit_turn(TurnInput::text("run fast and slow"))
+            .await
+            .unwrap();
+
+        loop {
+            let env = next_event(&mut stream).await.unwrap();
+            if matches!(
+                env.event,
+                EngineEvent::ToolFinished { ref execution }
+                    if execution.call.id.as_str() == "call-fast"
+            ) {
+                break;
+            }
+        }
+        wait_signal("slow_entered", slow_entered_rx).await;
+
+        session.interrupt().await.unwrap();
+        let (_, r1, _) = collect_until_turn_finished(&mut stream, t1).await;
+        assert_eq!(r1, TurnFinishReason::Interrupted);
+
+        let snap = session.snapshot().await.unwrap();
+        let tool_records: Vec<&str> = snap
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Tool(exec) => Some(exec.call.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_records, vec!["call-fast"]);
+
+        let t2 = session
+            .submit_turn(TurnInput::text("follow up"))
+            .await
+            .unwrap();
+        let (_, r2, err2) = collect_until_turn_finished(&mut stream, t2).await;
+        assert_eq!(r2, TurnFinishReason::Completed);
+        assert!(err2.is_none());
+
+        let reqs = adapter.recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        let tool_result_msg = reqs[1]
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == Role::User
+                    && m.parts
+                        .iter()
+                        .any(|p| matches!(p, InputPart::ToolResult(_)))
+            })
+            .expect("projected tool results");
+        assert_eq!(tool_result_msg.parts.len(), 2);
+        match &tool_result_msg.parts[0] {
+            InputPart::ToolResult(res) => {
+                assert_eq!(res.call_id.as_str(), "call-fast");
+                assert_eq!(res.status, ToolStatus::Succeeded);
+                assert_eq!(
+                    res.content,
+                    vec![ContentPart::Text {
+                        text: "side-effect-committed".into(),
+                    }]
+                );
+            }
+            other => panic!("expected fast ToolResult, got {other:?}"),
+        }
+        match &tool_result_msg.parts[1] {
+            InputPart::ToolResult(res) => {
+                assert_eq!(res.call_id.as_str(), "call-slow");
+                assert_eq!(res.status, ToolStatus::Interrupted);
+            }
+            other => panic!("expected slow interrupted ToolResult, got {other:?}"),
+        }
+    });
+}
+
+#[test]
+fn interrupt_during_final_metadata_update_retires_as_interrupted_and_advances_generation() {
+    block_on(async {
+        struct GatedMetadataWriter {
+            inner: Box<dyn SessionWriter>,
+            target_message_count: usize,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedMetadataWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                if metadata.message_count == self.target_message_count {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedMetadataStore {
+            inner: Arc<InMemorySessionStore>,
+            target_message_count: usize,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedMetadataStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedMetadataWriter {
+                    inner: self.inner.create(header).await?,
+                    target_message_count: self.target_message_count,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let store = Arc::new(GatedMetadataStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            target_message_count: 2,
+            entered: Arc::new(Mutex::new(Some(entered_tx))),
+            release: Arc::new(Mutex::new(Some(release_rx))),
+        });
+
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "committed before interrupt".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let turn_id = session.submit_turn(TurnInput::text("hello")).await.unwrap();
+
+        wait_signal("metadata_entered", entered_rx).await;
+
+        let mut interrupt_fut = Box::pin(session.interrupt());
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(interrupt_fut.as_mut().poll(cx)))
+                .await;
+        assert!(matches!(first_poll, std::task::Poll::Pending));
+
+        let _ = release_tx.send(());
+
+        let (_, reason, err) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Interrupted);
+        assert!(err.is_none());
+
+        interrupt_fut.await.unwrap();
+
+        let snap = session.snapshot().await.unwrap();
+        assert_eq!(snap.generation, 1);
+        assert_eq!(snap.active_turn, None);
+        assert!(snap.records.iter().any(|r| matches!(
+            r,
+            Record::Assistant(resp) if resp.status == ResponseStatus::Completed
+        )));
+    });
+}
+
+#[test]
+fn tool_events_do_not_publish_between_interrupt_accept_and_generation_bump() {
+    block_on(async {
+        struct GatedToolRecordWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedToolRecordWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                let is_tool = matches!(record, Record::Tool(_));
+                self.inner.append(record).await?;
+                if is_tool {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                Ok(())
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedToolRecordStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedToolRecordStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedToolRecordWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        struct DropEmitPhase1<'a> {
+            call_id: CallId,
+            sink: &'a dyn ToolOutputSink,
+            emitted: Option<oneshot::Sender<()>>,
+        }
+
+        impl Drop for DropEmitPhase1<'_> {
+            fn drop(&mut self) {
+                self.sink
+                    .emit_output(&self.call_id, "LEAKED_AFTER_PHASE_1".into());
+                if let Some(tx) = self.emitted.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        struct LateOutputTool {
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            emitted: Mutex<Option<oneshot::Sender<()>>>,
+        }
+
+        #[async_trait]
+        impl Tool for LateOutputTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "late_output_tool".into(),
+                    description: "emits output after interrupt Phase 1".into(),
+                    parameters: json!({ "type": "object" }),
+                    strict: Some(false),
+                    read_only: true,
+                }
+            }
+
+            async fn prepare(
+                &self,
+                call: &ToolCall,
+                _ctx: &ToolContext,
+            ) -> Result<PreparedToolCall> {
+                Ok(PreparedToolCall {
+                    call: call.clone(),
+                    read_only: true,
+                    requires_approval: false,
+                    preview: ToolApprovalPreview::default(),
+                    locks: vec![],
+                    validated_input: call.arguments.clone(),
+                })
+            }
+
+            async fn execute(
+                &self,
+                prepared: PreparedToolCall,
+                _ctx: &ToolContext,
+                sink: &dyn ToolOutputSink,
+                _cancel: CancellationToken,
+            ) -> Result<ToolExecutionOutput> {
+                let _guard = DropEmitPhase1 {
+                    call_id: prepared.call.id.clone(),
+                    sink,
+                    emitted: self.emitted.lock().unwrap().take(),
+                };
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+
+        let (writer_entered_tx, writer_entered_rx) = oneshot::channel();
+        let (writer_release_tx, writer_release_rx) = oneshot::channel();
+        let store = Arc::new(GatedToolRecordStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(writer_entered_tx))),
+            release: Arc::new(Mutex::new(Some(writer_release_rx))),
+        });
+
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let holder_call = ToolCall {
+            id: CallId::parse("call-holder").unwrap(),
+            name: "holder_tool".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let late_call = ToolCall {
+            id: CallId::parse("call-late").unwrap(),
+            name: "late_output_tool".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        adapter.push_sync(move |_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![
+                    AssistantPart::ToolCall(holder_call),
+                    AssistantPart::ToolCall(late_call),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let holder_tool = Arc::new(FakeTool::new(
+            "holder_tool",
+            true,
+            false,
+            vec![],
+            |_p, _c, _s, _k| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let (late_entered_tx, late_entered_rx) = oneshot::channel();
+        let (emitted_tx, emitted_rx) = oneshot::channel();
+        let late_tool = Arc::new(LateOutputTool {
+            entered: Mutex::new(Some(late_entered_tx)),
+            emitted: Mutex::new(Some(emitted_tx)),
+        });
+
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .with_tool_provider(Arc::new(FakeToolProvider::new(
+                "p",
+                None,
+                vec![holder_tool, late_tool],
+            )))
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let turn_id = session
+            .submit_turn(TurnInput::text("test phase 1 fence"))
+            .await
+            .unwrap();
+
+        wait_signal("writer_entered", writer_entered_rx).await;
+        wait_signal("late_entered", late_entered_rx).await;
+
+        let mut interrupt_fut = Box::pin(session.interrupt());
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(interrupt_fut.as_mut().poll(cx)))
+                .await;
+        assert!(matches!(first_poll, std::task::Poll::Pending));
+
+        wait_signal("late_emitted", emitted_rx).await;
+
+        let _ = writer_release_tx.send(());
+        interrupt_fut.await.unwrap();
+
+        let (events, reason, _) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Interrupted);
+        assert!(!events.iter().any(|env| matches!(
+            env.event,
+            EngineEvent::ToolOutput { ref output, .. } if output == "LEAKED_AFTER_PHASE_1"
+        )));
+    });
+}
+
+#[test]
+fn stale_observer_callback_cannot_close_replacement_resumed_session() {
+    block_on(async {
+        struct StaleCloseObserver {
+            engine: Arc<std::sync::OnceLock<Arc<mewmal_engine::DefaultEngine>>>,
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+            close_result: Mutex<Option<oneshot::Sender<Result<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionObserver for StaleCloseObserver {
+            fn name(&self) -> &str {
+                "stale_close_observer"
+            }
+
+            async fn on_event(&self, envelope: &EventEnvelope) {
+                let entered = self.entered.lock().unwrap().take();
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    if let (Some(engine), Some(session_id)) =
+                        (self.engine.get(), envelope.session_id)
+                    {
+                        let res = engine.close_session(session_id).await;
+                        let res_tx = self.close_result.lock().unwrap().take();
+                        if let Some(res_tx) = res_tx {
+                            let _ = res_tx.send(res);
+                        }
+                    }
+                }
+            }
+        }
+
+        let store = Arc::new(InMemorySessionStore::default());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let (turn2_entered_tx, turn2_entered_rx) = oneshot::channel();
+        let (turn2_release_tx, turn2_release_rx) = oneshot::channel();
+        let t2_entered = Arc::new(Mutex::new(Some(turn2_entered_tx)));
+        let t2_release = Arc::new(Mutex::new(Some(turn2_release_rx)));
+        adapter.push_async(move |_req, _cancel| {
+            let entered = Arc::clone(&t2_entered);
+            let release = Arc::clone(&t2_release);
+            Box::pin(async move {
+                if let Some(tx) = entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = release.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Ok(GenerationOutcome {
+                    parts: vec![AssistantPart::Text {
+                        text: "replacement survived".into(),
+                        provider_state: None,
+                    }],
+                    status: ResponseStatus::Completed,
+                    reason: None,
+                    usage: None,
+                    effective_service_tier: None,
+                })
+            })
+        });
+
+        let engine_cell = Arc::new(std::sync::OnceLock::new());
+        let (obs_entered_tx, obs_entered_rx) = oneshot::channel();
+        let (obs_release_tx, obs_release_rx) = oneshot::channel();
+        let (close_res_tx, close_res_rx) = oneshot::channel();
+        let observer = Arc::new(StaleCloseObserver {
+            engine: Arc::clone(&engine_cell),
+            entered: Mutex::new(Some(obs_entered_tx)),
+            release: Mutex::new(Some(obs_release_rx)),
+            close_result: Mutex::new(Some(close_res_tx)),
+        });
+
+        let engine = Arc::new(
+            EngineBuilder::new(store)
+                .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+                .with_api_adapter(adapter)
+                .with_observer(observer)
+                .build()
+                .unwrap(),
+        );
+        let _ = engine_cell.set(Arc::clone(&engine));
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+
+        session
+            .configure(SessionConfig {
+                selection: Some(sample_selection("conn-a", "model-b")),
+                read_only: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_signal("observer_entered", obs_entered_rx).await;
+
+        let close_task = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.close_session(session_id).await }
+        });
+
+        while engine.get_session(session_id).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        let replacement = engine.resume_session(session_id).await.unwrap();
+        let mut replacement_stream = replacement.subscribe(None).await.unwrap();
+        let replacement_turn = replacement
+            .submit_turn(TurnInput::text("keep running"))
+            .await
+            .unwrap();
+        wait_signal("turn2_entered", turn2_entered_rx).await;
+
+        let _ = obs_release_tx.send(());
+
+        let stale_close = tokio::time::timeout(Duration::from_secs(5), close_res_rx)
+            .await
+            .expect("timed out waiting for stale_close_result")
+            .expect("stale_close_result channel dropped");
+        assert_eq!(stale_close.unwrap_err().code, ErrorCode::NotFound);
+        close_task.await.unwrap().unwrap();
+
+        assert!(engine.get_session(session_id).await.is_ok());
+
+        let _ = turn2_release_tx.send(());
+        let (_, reason, err) =
+            collect_until_turn_finished(&mut replacement_stream, replacement_turn).await;
+        assert_eq!(reason, TurnFinishReason::Completed);
+        assert!(err.is_none());
+        assert!(replacement.snapshot().await.is_ok());
     });
 }

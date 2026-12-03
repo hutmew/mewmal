@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use futures_core::Stream;
@@ -10,6 +11,20 @@ use mewmal_core::{
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+static NEXT_RUNTIME_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+tokio::task_local! {
+    static OBSERVER_CONTEXT: (SessionId, u64);
+}
+
+pub(crate) fn next_runtime_instance_id() -> u64 {
+    NEXT_RUNTIME_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn current_observer_context() -> Option<(SessionId, u64)> {
+    OBSERVER_CONTEXT.try_with(|ctx| *ctx).ok()
+}
 
 pub(crate) struct EventHub {
     next_seq: u64,
@@ -22,6 +37,8 @@ pub(crate) struct EventHub {
 
 impl EventHub {
     pub(crate) fn new(
+        session_id: SessionId,
+        instance_id: u64,
         capacity: usize,
         observers: Vec<Arc<dyn SessionObserver>>,
     ) -> (Self, Option<JoinHandle<()>>) {
@@ -30,13 +47,16 @@ impl EventHub {
             (None, None)
         } else {
             let (tx, mut rx) = mpsc::channel::<EventEnvelope>(capacity);
-            let handle = tokio::spawn(async move {
-                while let Some(envelope) = rx.recv().await {
-                    for observer in &observers {
-                        observer.on_event(&envelope).await;
+            let handle = tokio::spawn(OBSERVER_CONTEXT.scope(
+                (session_id, instance_id),
+                async move {
+                    while let Some(envelope) = rx.recv().await {
+                        for observer in &observers {
+                            observer.on_event(&envelope).await;
+                        }
                     }
-                }
-            });
+                },
+            ));
             (Some(tx), Some(handle))
         };
 
@@ -176,9 +196,9 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let (mut hub, _) = EventHub::new(2, Vec::new());
-            let mut stream = hub.subscribe(None).unwrap();
             let session_id = SessionId::new();
+            let (mut hub, _) = EventHub::new(session_id, 1, 2, Vec::new());
+            let mut stream = hub.subscribe(None).unwrap();
 
             for i in 0..5 {
                 hub.emit(
@@ -202,8 +222,8 @@ mod tests {
 
     #[test]
     fn subscribe_rejects_cursors_ahead_of_seq_or_evicted_from_buffer() {
-        let (mut hub, _) = EventHub::new(2, Vec::new());
         let session_id = SessionId::new();
+        let (mut hub, _) = EventHub::new(session_id, 1, 2, Vec::new());
 
         assert!(hub.subscribe(Some(0)).is_ok());
         assert_eq!(

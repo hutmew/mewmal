@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mewmal_core::{
-    ApiFormat, AssistantResponse, BoxEventStream, ConnectionId, EngineError, EngineEvent,
-    ErrorCode, ExecutionId, ImageInputSupport, InteractionId, InteractionKind, InteractionResponse,
-    ModelId, ModelSelection, ProcessSnapshot, ProviderId, Record, ResponseStatus, Result,
-    RewindTarget, SelectionChange, SessionConfig, SessionHeader, SessionId, SessionMetadata,
-    SessionSnapshot, ShellCommandRequest, TurnFinishReason, TurnId, TurnInput, UserMessage,
+    ApiFormat, ApprovalAudit, AssistantResponse, BoxEventStream, ConnectionId, EngineError,
+    EngineEvent, ErrorCode, ExecutionId, ImageInputSupport, InteractionId, InteractionKind,
+    InteractionResponse, ModelId, ModelSelection, ProcessSnapshot, ProviderId, Record,
+    ResponseStatus, Result, RewindTarget, SelectionChange, SessionConfig, SessionHeader, SessionId,
+    SessionMetadata, SessionSnapshot, ShellCommandRequest, ToolExecution, TurnFinishReason, TurnId,
+    TurnInput, UserMessage,
     ports::{
         ApiAdapter, ApprovalPolicy, CompactionStrategy, ExecutionEnvironment, GenerationSink,
         GenerationStreamEvent, InstructionEntry, InstructionProvider, ModelCatalogSource,
@@ -21,7 +22,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Clock, ConnectionProfile, EngineConfig};
-use crate::events::EventHub;
+use crate::events::{EventHub, next_runtime_instance_id};
 use crate::interaction::{InteractionBroker, await_interaction_response};
 use crate::locks::ResourceLockTable;
 use crate::projection;
@@ -115,6 +116,16 @@ struct SessionCore {
     interactions: InteractionBroker,
 }
 
+impl SessionCore {
+    fn is_turn_active_uncancelled(&self, expected_generation: u64) -> bool {
+        self.generation == expected_generation
+            && matches!(
+                &self.lifecycle,
+                TurnLifecycle::Running(active) if !active.cancel.is_cancelled()
+            )
+    }
+}
+
 struct StepSnapshot {
     selection: ModelSelection,
     cwd: PathBuf,
@@ -137,6 +148,7 @@ enum GenerationAttempt {
 
 struct SessionInner {
     id: SessionId,
+    instance_id: u64,
     deps: Arc<EngineDeps>,
     writer: tokio::sync::Mutex<Box<dyn SessionWriter>>,
     observer_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -168,12 +180,18 @@ impl SessionRuntime {
             })
             .unwrap_or(0);
         let id = header.id;
-        let (events, observer_task) =
-            EventHub::new(deps.config.event_buffer_capacity, deps.observers.clone());
+        let instance_id = next_runtime_instance_id();
+        let (events, observer_task) = EventHub::new(
+            id,
+            instance_id,
+            deps.config.event_buffer_capacity,
+            deps.observers.clone(),
+        );
 
         Self {
             inner: Arc::new(SessionInner {
                 id,
+                instance_id,
                 deps,
                 writer: tokio::sync::Mutex::new(writer),
                 observer_task: tokio::sync::Mutex::new(observer_task),
@@ -193,15 +211,20 @@ impl SessionRuntime {
         }
     }
 
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.inner.instance_id
+    }
+
     pub(crate) async fn close_state_and_writer(&self) -> (Result<()>, Option<JoinHandle<()>>) {
         {
-            let core = self
+            let mut core = self
                 .inner
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             if let TurnLifecycle::Running(active) = &core.lifecycle {
                 active.cancel.cancel();
+                core.interactions.cancel_all();
             }
         }
 
@@ -324,8 +347,7 @@ impl ToolRuntimeBridge for FencedToolBridge {
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if core.generation != self.generation || matches!(core.lifecycle, TurnLifecycle::Closed)
-            {
+            if !core.is_turn_active_uncancelled(self.generation) {
                 return Err(EngineError::new(
                     ErrorCode::Cancelled,
                     "turn generation superseded",
@@ -352,18 +374,27 @@ impl ToolRuntimeBridge for FencedToolBridge {
         })
         .await
     }
+
+    async fn persist_tool_outcome(
+        &self,
+        audit: Option<ApprovalAudit>,
+        execution: ToolExecution,
+    ) -> Result<bool> {
+        self.inner
+            .persist_tool_outcome_fenced(self.generation, audit, execution)
+            .await
+    }
 }
 
 impl SessionInner {
     fn is_generation_active(&self, generation: u64) -> bool {
         let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
-        core.generation == generation && matches!(core.lifecycle, TurnLifecycle::Running(_))
+        core.is_turn_active_uncancelled(generation)
     }
 
     fn emit_fenced(&self, expected_generation: u64, event: EngineEvent) -> bool {
         let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
-        if core.generation != expected_generation || matches!(core.lifecycle, TurnLifecycle::Closed)
-        {
+        if !core.is_turn_active_uncancelled(expected_generation) {
             return false;
         }
         core.events
@@ -382,15 +413,14 @@ impl SessionInner {
         if core.generation != expected_generation {
             return;
         }
-        let matches_turn = matches!(
-            &core.lifecycle,
-            TurnLifecycle::Running(active) if active.turn_id == turn_id
-        );
-        if !matches_turn {
-            return;
-        }
+        let active_cancelled = match &core.lifecycle {
+            TurnLifecycle::Running(active) if active.turn_id == turn_id => {
+                active.cancel.is_cancelled()
+            }
+            _ => return,
+        };
         core.lifecycle = TurnLifecycle::Idle;
-        if matches!(reason, TurnFinishReason::Interrupted) {
+        if matches!(reason, TurnFinishReason::Interrupted) || active_cancelled {
             core.generation = core.generation.saturating_add(1);
         }
         core.interactions.cancel_generation(expected_generation);
@@ -416,6 +446,21 @@ impl SessionInner {
         }
         match &mut core.lifecycle {
             TurnLifecycle::Running(active) if active.turn_id == turn_id => {
+                if active.cancel.is_cancelled() {
+                    core.lifecycle = TurnLifecycle::Idle;
+                    core.generation = core.generation.saturating_add(1);
+                    core.interactions.cancel_generation(expected_generation);
+                    core.events.emit(
+                        Some(self.id),
+                        self.deps.clock.now_ms(),
+                        EngineEvent::TurnFinished {
+                            turn_id,
+                            reason: TurnFinishReason::Interrupted,
+                            error: None,
+                        },
+                    );
+                    return PostStepAction::Finished;
+                }
                 if !active.steer_queue.is_empty() {
                     let drained = active.steer_queue.drain(..).collect();
                     return PostStepAction::DrainSteer(drained);
@@ -443,7 +488,9 @@ impl SessionInner {
             return Vec::new();
         }
         match &mut core.lifecycle {
-            TurnLifecycle::Running(active) if active.turn_id == turn_id => {
+            TurnLifecycle::Running(active)
+                if active.turn_id == turn_id && !active.cancel.is_cancelled() =>
+            {
                 active.steer_queue.drain(..).collect()
             }
             _ => Vec::new(),
@@ -452,9 +499,7 @@ impl SessionInner {
 
     fn snapshot_step(&self, expected_generation: u64) -> Option<StepSnapshot> {
         let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
-        if core.generation != expected_generation
-            || !matches!(core.lifecycle, TurnLifecycle::Running(_))
-        {
+        if !core.is_turn_active_uncancelled(expected_generation) {
             return None;
         }
         let selection = core.config.selection.clone()?;
@@ -468,6 +513,31 @@ impl SessionInner {
         })
     }
 
+    fn commit_appended_record_locked(
+        &self,
+        core: &mut SessionCore,
+        record: Record,
+        extra_event: Option<EngineEvent>,
+    ) {
+        let record_ts = record.created_at_ms();
+        if projection::is_counted_message(&record) {
+            core.metadata.message_count = core.metadata.message_count.saturating_add(1);
+        }
+        core.records.push(record.clone());
+        core.metadata.updated_at_ms = core.metadata.updated_at_ms.max(record_ts);
+        let now = self.deps.clock.now_ms();
+        core.events.emit(
+            Some(self.id),
+            now,
+            EngineEvent::RecordAppended {
+                record: Box::new(record),
+            },
+        );
+        if let Some(event) = extra_event {
+            core.events.emit(Some(self.id), now, event);
+        }
+    }
+
     async fn persist_record_fenced(
         &self,
         expected_generation: u64,
@@ -477,9 +547,7 @@ impl SessionInner {
         let mut writer = self.writer.lock().await;
         {
             let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
-            if core.generation != expected_generation
-                || matches!(core.lifecycle, TurnLifecycle::Closed)
-            {
+            if !core.is_turn_active_uncancelled(expected_generation) {
                 return Ok(false);
             }
         }
@@ -488,23 +556,62 @@ impl SessionInner {
 
         let updated_metadata = {
             let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
-            let record_ts = record.created_at_ms();
-            if projection::is_counted_message(&record) {
-                core.metadata.message_count = core.metadata.message_count.saturating_add(1);
+            self.commit_appended_record_locked(&mut core, record, extra_event);
+            core.metadata.clone()
+        };
+
+        if let Err(err) = writer.update_metadata(updated_metadata).await {
+            let _ = self.emit_fenced(expected_generation, EngineEvent::Warning { error: err });
+        }
+        Ok(true)
+    }
+
+    async fn persist_tool_outcome_fenced(
+        &self,
+        expected_generation: u64,
+        audit: Option<ApprovalAudit>,
+        execution: ToolExecution,
+    ) -> Result<bool> {
+        let mut writer = self.writer.lock().await;
+        {
+            let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+            if !core.is_turn_active_uncancelled(expected_generation) {
+                return Ok(false);
             }
-            core.records.push(record.clone());
-            core.metadata.updated_at_ms = core.metadata.updated_at_ms.max(record_ts);
-            let now = self.deps.clock.now_ms();
-            core.events.emit(
-                Some(self.id),
-                now,
-                EngineEvent::RecordAppended {
-                    record: Box::new(record),
-                },
+        }
+
+        let mut wrote_approval = false;
+        if let Some(audit) = audit {
+            let record = Record::Approval(audit);
+            writer.append(record.clone()).await?;
+            wrote_approval = true;
+            let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+            self.commit_appended_record_locked(&mut core, record, None);
+        }
+
+        let record = Record::Tool(execution.clone());
+        if let Err(err) = writer.append(record.clone()).await {
+            if wrote_approval {
+                let metadata = self
+                    .core
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .metadata
+                    .clone();
+                let _ = writer.update_metadata(metadata).await;
+            }
+            return Err(err);
+        }
+
+        let updated_metadata = {
+            let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+            self.commit_appended_record_locked(
+                &mut core,
+                record,
+                Some(EngineEvent::ToolFinished {
+                    execution: Box::new(execution),
+                }),
             );
-            if let Some(event) = extra_event {
-                core.events.emit(Some(self.id), now, event);
-            }
             core.metadata.clone()
         };
 
@@ -822,7 +929,7 @@ impl SessionInner {
             if !tool_calls.is_empty() {
                 let history_snapshot = {
                     let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
-                    if core.generation != generation {
+                    if !core.is_turn_active_uncancelled(generation) {
                         return;
                     }
                     core.records.clone()
@@ -853,55 +960,7 @@ impl SessionInner {
                         );
                         return;
                     }
-                    BatchOutcome::Completed(outcomes) => {
-                        for outcome in outcomes {
-                            if let Some(audit) = outcome.audit {
-                                match self
-                                    .persist_record_fenced(
-                                        generation,
-                                        Record::Approval(audit),
-                                        None,
-                                    )
-                                    .await
-                                {
-                                    Ok(true) => {}
-                                    Ok(false) => return,
-                                    Err(err) => {
-                                        self.finish_turn_if_active(
-                                            turn_id,
-                                            generation,
-                                            TurnFinishReason::Failed,
-                                            Some(err),
-                                        );
-                                        return;
-                                    }
-                                }
-                            }
-                            let execution = outcome.execution;
-                            match self
-                                .persist_record_fenced(
-                                    generation,
-                                    Record::Tool(execution.clone()),
-                                    Some(EngineEvent::ToolFinished {
-                                        execution: Box::new(execution),
-                                    }),
-                                )
-                                .await
-                            {
-                                Ok(true) => {}
-                                Ok(false) => return,
-                                Err(err) => {
-                                    self.finish_turn_if_active(
-                                        turn_id,
-                                        generation,
-                                        TurnFinishReason::Failed,
-                                        Some(err),
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                    }
+                    BatchOutcome::Completed => {}
                 }
 
                 let steers = self.take_queued_steers(turn_id, generation);
@@ -1353,11 +1412,11 @@ impl SessionHandle for SessionRuntime {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         let (turn_id, queued_count) = match &mut core.lifecycle {
-            TurnLifecycle::Running(active) => {
+            TurnLifecycle::Running(active) if !active.cancel.is_cancelled() => {
                 active.steer_queue.push_back(input);
                 (active.turn_id, active.steer_queue.len())
             }
-            TurnLifecycle::Idle | TurnLifecycle::Configuring => {
+            TurnLifecycle::Idle | TurnLifecycle::Configuring | TurnLifecycle::Running(_) => {
                 return Err(EngineError::new(
                     ErrorCode::InvalidState,
                     "cannot steer when no turn is running",
@@ -1383,7 +1442,7 @@ impl SessionHandle for SessionRuntime {
 
     async fn interrupt(&self) -> Result<()> {
         let target_turn = {
-            let core = self
+            let mut core = self
                 .inner
                 .core
                 .lock()
@@ -1398,7 +1457,10 @@ impl SessionHandle for SessionRuntime {
                 }
                 TurnLifecycle::Running(active) => {
                     active.cancel.cancel();
-                    active.turn_id
+                    let turn_id = active.turn_id;
+                    let generation = active.generation;
+                    core.interactions.cancel_generation(generation);
+                    turn_id
                 }
             }
         };

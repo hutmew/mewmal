@@ -315,11 +315,21 @@ impl Engine for DefaultEngine {
     }
 
     async fn close_session(&self, session_id: SessionId) -> Result<()> {
+        let observer_ctx = crate::events::current_observer_context();
         let (flush_result, observer_task) = {
             let _op_guard = self.session_ops.lock().await;
             let runtime = {
                 let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-                sessions.remove(&session_id)
+                let stale_observer = matches!(
+                    (observer_ctx, sessions.get(&session_id)),
+                    (Some((ctx_session_id, ctx_instance_id)), Some(active))
+                        if ctx_session_id == session_id && active.instance_id() != ctx_instance_id
+                );
+                if stale_observer {
+                    None
+                } else {
+                    sessions.remove(&session_id)
+                }
             }
             .ok_or_else(|| {
                 EngineError::new(ErrorCode::NotFound, "session is not active")

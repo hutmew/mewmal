@@ -193,9 +193,9 @@ mod tests {
     #[test]
     fn stale_generation_reply_removes_entry_and_returns_invalid_state() {
         let mut broker = InteractionBroker::default();
-        let (mut events, _) = EventHub::new(16, Vec::new());
-        let clock = FixedClock(10);
         let session_id = SessionId::new();
+        let (mut events, _) = EventHub::new(session_id, 1, 16, Vec::new());
+        let clock = FixedClock(10);
 
         let (id, _rx) = broker.register(approval_kind(), 1, session_id, &mut events, &clock);
         assert_eq!(broker.pending_requests().len(), 1);
@@ -222,9 +222,9 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let broker = Mutex::new(InteractionBroker::default());
-            let (mut events, _) = EventHub::new(16, Vec::new());
-            let clock = FixedClock(20);
             let session_id = SessionId::new();
+            let (mut events, _) = EventHub::new(session_id, 1, 16, Vec::new());
+            let clock = FixedClock(20);
 
             let (id, rx) = broker.lock().unwrap().register(
                 approval_kind(),

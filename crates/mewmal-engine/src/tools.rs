@@ -28,6 +28,12 @@ pub(crate) trait ToolRuntimeBridge: Send + Sync {
         kind: InteractionKind,
         cancel: &CancellationToken,
     ) -> Result<InteractionResponse>;
+
+    async fn persist_tool_outcome(
+        &self,
+        audit: Option<ApprovalAudit>,
+        execution: ToolExecution,
+    ) -> Result<bool>;
 }
 
 pub(crate) struct CollectedTools {
@@ -47,14 +53,13 @@ pub(crate) struct ToolBatchContext {
     pub cancel: CancellationToken,
 }
 
-pub(crate) struct CompletedToolCall {
-    pub index: usize,
-    pub audit: Option<ApprovalAudit>,
-    pub execution: ToolExecution,
+struct CompletedToolCall {
+    audit: Option<ApprovalAudit>,
+    execution: ToolExecution,
 }
 
 pub(crate) enum BatchOutcome {
-    Completed(Vec<CompletedToolCall>),
+    Completed,
     Cancelled,
     Failed(EngineError),
 }
@@ -132,12 +137,11 @@ pub(crate) async fn execute_tool_batch(
     let ctx = Arc::new(ctx);
     let mut join_set = JoinSet::new();
 
-    for (index, call) in calls.into_iter().enumerate() {
+    for call in calls {
         let shared = Arc::clone(&ctx);
-        join_set.spawn(async move { execute_single_call(index, call, shared).await });
+        join_set.spawn(async move { execute_single_call(call, shared).await });
     }
 
-    let mut completed = Vec::new();
     loop {
         match race_cancel(&ctx.cancel, join_set.join_next()).await {
             None => {
@@ -145,7 +149,23 @@ pub(crate) async fn execute_tool_batch(
                 return BatchOutcome::Cancelled;
             }
             Some(None) => break,
-            Some(Some(Ok(SingleCallOutcome::Completed(item)))) => completed.push(*item),
+            Some(Some(Ok(SingleCallOutcome::Completed(item)))) => {
+                match ctx
+                    .bridge
+                    .persist_tool_outcome(item.audit, item.execution)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        join_set.abort_all();
+                        return BatchOutcome::Cancelled;
+                    }
+                    Err(err) => {
+                        join_set.abort_all();
+                        return BatchOutcome::Failed(err);
+                    }
+                }
+            }
             Some(Some(Ok(SingleCallOutcome::Cancelled))) => {
                 join_set.abort_all();
                 return BatchOutcome::Cancelled;
@@ -167,15 +187,10 @@ pub(crate) async fn execute_tool_batch(
         return BatchOutcome::Cancelled;
     }
 
-    completed.sort_by_key(|item| item.index);
-    BatchOutcome::Completed(completed)
+    BatchOutcome::Completed
 }
 
-async fn execute_single_call(
-    index: usize,
-    call: ToolCall,
-    ctx: Arc<ToolBatchContext>,
-) -> SingleCallOutcome {
+async fn execute_single_call(call: ToolCall, ctx: Arc<ToolBatchContext>) -> SingleCallOutcome {
     if ctx.cancel.is_cancelled() {
         return SingleCallOutcome::Cancelled;
     }
@@ -191,14 +206,14 @@ async fn execute_single_call(
         Some(Ok(None)) => {
             let err = EngineError::new(ErrorCode::NotFound, format!("unknown tool: {}", call.name))
                 .with_detail("tool_name", call.name.clone());
-            return completed_error(index, &ctx, call, None, ToolStatus::Failed, err);
+            return completed_error(&ctx, call, None, ToolStatus::Failed, err);
         }
         Some(Err(err)) => {
             if ctx.cancel.is_cancelled() {
                 return SingleCallOutcome::Cancelled;
             }
             let status = map_tool_error_status(err.code);
-            return completed_error(index, &ctx, call, None, status, err);
+            return completed_error(&ctx, call, None, status, err);
         }
     };
 
@@ -210,7 +225,7 @@ async fn execute_single_call(
                 return SingleCallOutcome::Cancelled;
             }
             let status = map_tool_error_status(err.code);
-            return completed_error(index, &ctx, call, None, status, err);
+            return completed_error(&ctx, call, None, status, err);
         }
     };
 
@@ -224,7 +239,7 @@ async fn execute_single_call(
         )
         .with_detail("tool_name", prepared.call.name.clone())
         .with_detail("reason", "read_only");
-        return completed_error(index, &ctx, prepared.call, None, ToolStatus::Denied, err);
+        return completed_error(&ctx, prepared.call, None, ToolStatus::Denied, err);
     }
 
     if !ctx.bridge.emit_event(EngineEvent::ToolPrepared {
@@ -246,7 +261,6 @@ async fn execute_single_call(
                     ctx.clock.now_ms(),
                 );
                 return SingleCallOutcome::Completed(Box::new(CompletedToolCall {
-                    index,
                     audit: Some(audit),
                     execution,
                 }));
@@ -291,18 +305,14 @@ async fn execute_single_call(
                 call: call_for_record,
                 created_at_ms: ctx.clock.now_ms(),
             };
-            SingleCallOutcome::Completed(Box::new(CompletedToolCall {
-                index,
-                audit,
-                execution,
-            }))
+            SingleCallOutcome::Completed(Box::new(CompletedToolCall { audit, execution }))
         }
         Some(Err(err)) => {
             if ctx.cancel.is_cancelled() {
                 return SingleCallOutcome::Cancelled;
             }
             let status = map_tool_error_status(err.code);
-            completed_error(index, &ctx, call_for_record, audit, status, err)
+            completed_error(&ctx, call_for_record, audit, status, err)
         }
     }
 }
@@ -448,7 +458,6 @@ async fn evaluate_approval(
 }
 
 fn completed_error(
-    index: usize,
     ctx: &ToolBatchContext,
     call: ToolCall,
     audit: Option<ApprovalAudit>,
@@ -468,11 +477,7 @@ fn completed_error(
         call,
         created_at_ms: ctx.clock.now_ms(),
     };
-    SingleCallOutcome::Completed(Box::new(CompletedToolCall {
-        index,
-        audit,
-        execution,
-    }))
+    SingleCallOutcome::Completed(Box::new(CompletedToolCall { audit, execution }))
 }
 
 fn build_denied_execution(
