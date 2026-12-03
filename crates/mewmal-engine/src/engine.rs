@@ -1,0 +1,385 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use mewmal_core::{
+    ApiFormat, ConnectionId, CreateSessionRequest, EngineError, ErrorCode, ProviderId, Record,
+    Result, SelectionChange, SessionConfig, SessionHeader, SessionId,
+    ports::{
+        ApiAdapter, ApprovalPolicy, CompactionStrategy, CredentialStore, Engine,
+        ExecutionEnvironment, InstructionEntry, InstructionProvider, InstructionScope,
+        ModelCatalogSource, OAuthMethod, OAuthProvider, SessionFilter, SessionHandle,
+        SessionObserver, SessionStore, SessionSummary, ToolProvider,
+    },
+    record::{InstructionDiscovery, RECORD_FORMAT_VERSION},
+};
+
+use crate::config::{
+    Clock, ConnectionProfile, EngineConfig, ManualApprovalPolicy, NoopExecutionEnvironment,
+    SystemClock,
+};
+use crate::projection;
+use crate::session::{EngineDeps, SessionRuntime};
+
+pub struct EngineBuilder {
+    store: Arc<dyn SessionStore>,
+    config: EngineConfig,
+    connections: HashMap<ConnectionId, ConnectionProfile>,
+    adapters: HashMap<ApiFormat, Arc<dyn ApiAdapter>>,
+    tool_providers: Vec<Arc<dyn ToolProvider>>,
+    approval_policy: Option<Arc<dyn ApprovalPolicy>>,
+    execution_env: Option<Arc<dyn ExecutionEnvironment>>,
+    catalog: Option<Arc<dyn ModelCatalogSource>>,
+    instruction_provider: Option<Arc<dyn InstructionProvider>>,
+    compaction_strategy: Option<Arc<dyn CompactionStrategy>>,
+    observers: Vec<Arc<dyn SessionObserver>>,
+    oauth_providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
+    credential_store: Option<Arc<dyn CredentialStore>>,
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl EngineBuilder {
+    pub fn new(store: Arc<dyn SessionStore>) -> Self {
+        Self {
+            store,
+            config: EngineConfig::default(),
+            connections: HashMap::new(),
+            adapters: HashMap::new(),
+            tool_providers: Vec::new(),
+            approval_policy: None,
+            execution_env: None,
+            catalog: None,
+            instruction_provider: None,
+            compaction_strategy: None,
+            observers: Vec::new(),
+            oauth_providers: HashMap::new(),
+            credential_store: None,
+            clock: None,
+        }
+    }
+
+    pub fn with_config(mut self, config: EngineConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_connection(mut self, profile: ConnectionProfile) -> Self {
+        self.connections.insert(profile.id.clone(), profile);
+        self
+    }
+
+    pub fn with_api_adapter(mut self, adapter: Arc<dyn ApiAdapter>) -> Self {
+        self.adapters.insert(adapter.format(), adapter);
+        self
+    }
+
+    pub fn with_tool_provider(mut self, provider: Arc<dyn ToolProvider>) -> Self {
+        self.tool_providers.push(provider);
+        self
+    }
+
+    pub fn with_approval_policy(mut self, policy: Arc<dyn ApprovalPolicy>) -> Self {
+        self.approval_policy = Some(policy);
+        self
+    }
+
+    pub fn with_execution_environment(mut self, env: Arc<dyn ExecutionEnvironment>) -> Self {
+        self.execution_env = Some(env);
+        self
+    }
+
+    pub fn with_catalog(mut self, catalog: Arc<dyn ModelCatalogSource>) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_instruction_provider(mut self, provider: Arc<dyn InstructionProvider>) -> Self {
+        self.instruction_provider = Some(provider);
+        self
+    }
+
+    pub fn with_compaction_strategy(mut self, strategy: Arc<dyn CompactionStrategy>) -> Self {
+        self.compaction_strategy = Some(strategy);
+        self
+    }
+
+    pub fn with_observer(mut self, observer: Arc<dyn SessionObserver>) -> Self {
+        self.observers.push(observer);
+        self
+    }
+
+    pub fn with_oauth_provider(mut self, provider: Arc<dyn OAuthProvider>) -> Self {
+        self.oauth_providers.insert(provider.id().clone(), provider);
+        self
+    }
+
+    pub fn with_credential_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
+        self.credential_store = Some(store);
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    pub fn build(self) -> Result<DefaultEngine> {
+        self.config.validate()?;
+        let deps = Arc::new(EngineDeps {
+            config: self.config,
+            connections: self.connections,
+            adapters: self.adapters,
+            tool_providers: self.tool_providers,
+            approval_policy: self
+                .approval_policy
+                .unwrap_or_else(|| Arc::new(ManualApprovalPolicy)),
+            execution_env: self
+                .execution_env
+                .unwrap_or_else(|| Arc::new(NoopExecutionEnvironment)),
+            catalog: self.catalog,
+            instruction_provider: self.instruction_provider,
+            compaction_strategy: self.compaction_strategy,
+            observers: self.observers,
+            clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
+        });
+
+        Ok(DefaultEngine {
+            store: self.store,
+            deps,
+            oauth_providers: self.oauth_providers,
+            credential_store: self.credential_store,
+            sessions: Mutex::new(HashMap::new()),
+            session_ops: tokio::sync::Mutex::new(()),
+        })
+    }
+}
+
+pub struct DefaultEngine {
+    store: Arc<dyn SessionStore>,
+    deps: Arc<EngineDeps>,
+    oauth_providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
+    credential_store: Option<Arc<dyn CredentialStore>>,
+    sessions: Mutex<HashMap<SessionId, Arc<SessionRuntime>>>,
+    session_ops: tokio::sync::Mutex<()>,
+}
+
+impl DefaultEngine {
+    pub fn config(&self) -> &EngineConfig {
+        &self.deps.config
+    }
+
+    pub fn compaction_strategy(&self) -> Option<&Arc<dyn CompactionStrategy>> {
+        self.deps.compaction_strategy.as_ref()
+    }
+
+    pub fn credential_store(&self) -> Option<&Arc<dyn CredentialStore>> {
+        self.credential_store.as_ref()
+    }
+
+    pub fn oauth_provider(&self, provider_id: &ProviderId) -> Option<&Arc<dyn OAuthProvider>> {
+        self.oauth_providers.get(provider_id)
+    }
+}
+
+fn collect_instruction_directories(entries: &[InstructionEntry]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut directories = Vec::new();
+    for entry in entries {
+        if let InstructionScope::Directory { directory } = &entry.scope
+            && seen.insert(directory.clone())
+        {
+            directories.push(directory.clone());
+        }
+    }
+    directories
+}
+
+#[async_trait]
+impl Engine for DefaultEngine {
+    async fn create_session(
+        &self,
+        request: CreateSessionRequest,
+    ) -> Result<Arc<dyn SessionHandle>> {
+        let now = self.deps.clock.now_ms();
+        let header = SessionHeader {
+            id: SessionId::new(),
+            cwd: request.cwd,
+            parent_session_id: None,
+            created_at_ms: now,
+            version: RECORD_FORMAT_VERSION,
+        };
+        let mut writer = self.store.create(header.clone()).await?;
+
+        let mut config = request.config;
+        if config.selection.is_none() {
+            config.selection = self.deps.config.default_selection.clone();
+        }
+        if let Some(selection) = &config.selection {
+            writer
+                .append(Record::Selection(SelectionChange {
+                    selection: selection.clone(),
+                    created_at_ms: now,
+                }))
+                .await?;
+        }
+
+        let instructions = if let Some(provider) = &self.deps.instruction_provider {
+            let entries = provider.load_initial(&header.cwd).await?;
+            let directories = collect_instruction_directories(&entries);
+            if !directories.is_empty() {
+                writer
+                    .append(Record::Instructions(InstructionDiscovery {
+                        directories,
+                        created_at_ms: now,
+                    }))
+                    .await?;
+            }
+            entries
+        } else {
+            Vec::new()
+        };
+
+        let runtime = Arc::new(SessionRuntime::from_writer(
+            writer,
+            config,
+            instructions,
+            Arc::clone(&self.deps),
+        ));
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+            sessions.insert(header.id, Arc::clone(&runtime));
+        }
+        Ok(runtime)
+    }
+
+    async fn resume_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
+        let _op_guard = self.session_ops.lock().await;
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(existing) = sessions.get(&session_id) {
+                return Ok(Arc::clone(existing) as Arc<dyn SessionHandle>);
+            }
+        }
+
+        let writer = self.store.open(session_id).await?;
+        let selection = projection::last_selection(writer.records())
+            .or_else(|| self.deps.config.default_selection.clone());
+        let config = SessionConfig {
+            system_prompt: None,
+            selection,
+            read_only: false,
+        };
+        let instructions = if let Some(provider) = &self.deps.instruction_provider {
+            provider.load_initial(&writer.header().cwd).await?
+        } else {
+            Vec::new()
+        };
+
+        let runtime = Arc::new(SessionRuntime::from_writer(
+            writer,
+            config,
+            instructions,
+            Arc::clone(&self.deps),
+        ));
+        let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        sessions.insert(session_id, Arc::clone(&runtime));
+        Ok(runtime)
+    }
+
+    async fn get_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
+        let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        sessions
+            .get(&session_id)
+            .map(|runtime| Arc::clone(runtime) as Arc<dyn SessionHandle>)
+            .ok_or_else(|| {
+                EngineError::new(ErrorCode::NotFound, "session is not active")
+                    .with_detail("session_id", session_id.to_string())
+            })
+    }
+
+    async fn fork_session(
+        &self,
+        _source_session_id: SessionId,
+        _cwd: Option<PathBuf>,
+        _config: SessionConfig,
+    ) -> Result<Arc<dyn SessionHandle>> {
+        Err(EngineError::new(
+            ErrorCode::UnsupportedCapability,
+            "fork_session is not yet implemented",
+        ))
+    }
+
+    async fn list_sessions(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+        self.store.list(filter).await
+    }
+
+    async fn close_session(&self, session_id: SessionId) -> Result<()> {
+        let observer_ctx = crate::events::current_observer_context();
+        let (flush_result, observer_task) = {
+            let _op_guard = self.session_ops.lock().await;
+            let runtime = {
+                let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+                match sessions.get(&session_id) {
+                    Some(active) => {
+                        let stale_observer = matches!(
+                            observer_ctx,
+                            Some((ctx_session_id, ctx_instance_id))
+                                if ctx_session_id == session_id
+                                    && active.instance_id() != ctx_instance_id
+                        );
+                        if stale_observer {
+                            None
+                        } else {
+                            Some(Arc::clone(active))
+                        }
+                    }
+                    None => None,
+                }
+            }
+            .ok_or_else(|| {
+                EngineError::new(ErrorCode::NotFound, "session is not active")
+                    .with_detail("session_id", session_id.to_string())
+            })?;
+            let instance_id = runtime.instance_id();
+            runtime
+                .close_state_and_writer(|| {
+                    let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+                    if sessions
+                        .get(&session_id)
+                        .is_some_and(|active| active.instance_id() == instance_id)
+                    {
+                        sessions.remove(&session_id);
+                    }
+                })
+                .await
+        };
+        SessionRuntime::finish_close_observers(observer_task).await;
+        flush_result
+    }
+
+    async fn start_auth_flow(
+        &self,
+        _provider_id: &ProviderId,
+        _method: Option<OAuthMethod>,
+    ) -> Result<()> {
+        Err(EngineError::new(
+            ErrorCode::UnsupportedCapability,
+            "start_auth_flow is not yet implemented",
+        ))
+    }
+
+    async fn cancel_auth_flow(&self, _provider_id: &ProviderId) -> Result<()> {
+        Err(EngineError::new(
+            ErrorCode::UnsupportedCapability,
+            "cancel_auth_flow is not yet implemented",
+        ))
+    }
+
+    async fn logout(&self, _provider_id: &ProviderId) -> Result<()> {
+        Err(EngineError::new(
+            ErrorCode::UnsupportedCapability,
+            "logout is not yet implemented",
+        ))
+    }
+}
