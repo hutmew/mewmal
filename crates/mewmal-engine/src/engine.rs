@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use mewmal_core::{
     ApiFormat, ConnectionId, CreateSessionRequest, EngineError, ErrorCode, ProviderId, Record,
-    Result, SelectionChange, SessionConfig, SessionHeader, SessionId,
+    Result, SelectionChange, SessionConfig, SessionConfigChange, SessionHeader, SessionId,
     ports::{
         ApiAdapter, ApprovalPolicy, CompactionStrategy, CredentialStore, Engine,
         ExecutionEnvironment, InstructionEntry, InstructionProvider, InstructionScope,
@@ -19,6 +19,7 @@ use crate::config::{
     Clock, ConnectionProfile, EngineConfig, ManualApprovalPolicy, NoopExecutionEnvironment,
     SystemClock,
 };
+use crate::locks::ResourceLockTable;
 use crate::projection;
 use crate::session::{EngineDeps, SessionRuntime};
 
@@ -142,6 +143,7 @@ impl EngineBuilder {
             compaction_strategy: self.compaction_strategy,
             observers: self.observers,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
+            locks: Arc::new(ResourceLockTable::default()),
         });
 
         Ok(DefaultEngine {
@@ -215,6 +217,15 @@ impl Engine for DefaultEngine {
         if config.selection.is_none() {
             config.selection = self.deps.config.default_selection.clone();
         }
+        if config.read_only || config.system_prompt.is_some() {
+            writer
+                .append(Record::Config(SessionConfigChange {
+                    system_prompt: config.system_prompt.clone(),
+                    read_only: config.read_only,
+                    created_at_ms: now,
+                }))
+                .await?;
+        }
         if let Some(selection) = &config.selection {
             writer
                 .append(Record::Selection(SelectionChange {
@@ -265,10 +276,11 @@ impl Engine for DefaultEngine {
         let writer = self.store.open(session_id).await?;
         let selection = projection::last_selection(writer.records())
             .or_else(|| self.deps.config.default_selection.clone());
+        let (system_prompt, read_only) = projection::last_session_config(writer.records());
         let config = SessionConfig {
-            system_prompt: None,
+            system_prompt,
             selection,
-            read_only: false,
+            read_only,
         };
         let instructions = if let Some(provider) = &self.deps.instruction_provider {
             provider.load_initial(&writer.header().cwd).await?

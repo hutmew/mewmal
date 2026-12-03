@@ -19,6 +19,15 @@ pub struct SessionHeader {
     pub version: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConfigChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    pub created_at_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SelectionChange {
     pub selection: ModelSelection,
@@ -205,6 +214,7 @@ pub struct RewindRecord {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Record {
     Session(SessionHeader),
+    Config(SessionConfigChange),
     Selection(SelectionChange),
     Instructions(InstructionDiscovery),
     User(UserMessage),
@@ -228,6 +238,7 @@ impl Record {
     pub fn created_at_ms(&self) -> u64 {
         match self {
             Self::Session(record) => record.created_at_ms,
+            Self::Config(record) => record.created_at_ms,
             Self::Selection(record) => record.created_at_ms,
             Self::Instructions(record) => record.created_at_ms,
             Self::User(record) => record.created_at_ms,
@@ -259,6 +270,7 @@ impl Record {
             }
             Self::Shell(shell) => shell.include_in_context,
             Self::Session(_)
+            | Self::Config(_)
             | Self::Selection(_)
             | Self::Instructions(_)
             | Self::Approval(_)
@@ -383,5 +395,16 @@ mod tests {
         assert!(completed_response.is_model_visible());
         assert!(!failed_response.is_model_visible());
         assert!(!audit.is_model_visible());
+
+        let config = Record::Config(SessionConfigChange {
+            system_prompt: Some("plan mode only".into()),
+            read_only: true,
+            created_at_ms: 40,
+        });
+        assert!(!config.is_model_visible());
+        assert_eq!(config.created_at_ms(), 40);
+        let encoded = serde_json::to_string(&config).unwrap();
+        let decoded: Record = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, config);
     }
 }

@@ -1655,21 +1655,21 @@ fn invariant_2_human_approval_interaction_handles_invalid_reply_deny_and_approve
         assert_eq!(allow_exec.load(Ordering::SeqCst), 1);
 
         let snap = session.snapshot().await.unwrap();
-        let audits: Vec<&ApprovalAudit> = snap
+        let audits: HashMap<&str, &ApprovalAudit> = snap
             .records
             .iter()
             .filter_map(|r| match r {
-                Record::Approval(a) => Some(a),
+                Record::Approval(a) => Some((a.call_id.as_str(), a)),
                 _ => None,
             })
             .collect();
         assert_eq!(audits.len(), 2);
-        assert_eq!(audits[0].call_id.as_str(), "call-deny");
-        assert!(!audits[0].approved);
-        assert_eq!(audits[0].policy_name, "interaction");
-        assert_eq!(audits[1].call_id.as_str(), "call-allow");
-        assert!(audits[1].approved);
-        assert_eq!(audits[1].policy_name, "interaction");
+        let deny_audit = audits["call-deny"];
+        assert!(!deny_audit.approved);
+        assert_eq!(deny_audit.policy_name, "interaction");
+        let allow_audit = audits["call-allow"];
+        assert!(allow_audit.approved);
+        assert_eq!(allow_audit.policy_name, "interaction");
 
         let reqs = adapter.recorded_requests();
         let results: Vec<ToolStatus> = reqs[1]
@@ -5036,5 +5036,959 @@ fn append_failure_after_interrupt_accept_retires_as_interrupted() {
         let snap = session.snapshot().await.unwrap();
         assert_eq!(snap.generation, 1);
         assert_eq!(snap.active_turn, None);
+    });
+}
+
+#[test]
+fn resume_session_restores_read_only_and_system_prompt_and_exposes_them_in_snapshot() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+
+        let write_tool_call = || ToolCall {
+            id: CallId::parse("call-mutate").unwrap(),
+            name: "mutate_file".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+
+        let adapter1 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine1 = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter1)
+            .build()
+            .unwrap();
+
+        let created = engine1
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: Some("plan mode prompt".into()),
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    read_only: true,
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = created.id();
+        let created_snap = created.snapshot().await.unwrap();
+        assert!(created_snap.read_only);
+        assert_eq!(
+            created_snap.system_prompt.as_deref(),
+            Some("plan mode prompt")
+        );
+        engine1.close_session(session_id).await.unwrap();
+
+        let adapter2 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let c1 = write_tool_call();
+        adapter2.push_sync(move |_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(c1)],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter2.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "denied in resumed read-only".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let mutate_tool2 = Arc::new(FakeTool::new(
+            "mutate_file",
+            false,
+            false,
+            vec![],
+            |_p, _c, _s, _k| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "mutated".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let exec_count2 = mutate_tool2.execute_count();
+        let engine2 = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter2) as _)
+            .with_tool_provider(Arc::new(FakeToolProvider::new(
+                "p",
+                None,
+                vec![mutate_tool2],
+            )))
+            .build()
+            .unwrap();
+
+        let resumed = engine2.resume_session(session_id).await.unwrap();
+        let resumed_snap = resumed.snapshot().await.unwrap();
+        assert!(resumed_snap.read_only);
+        assert_eq!(
+            resumed_snap.system_prompt.as_deref(),
+            Some("plan mode prompt")
+        );
+
+        let mut stream2 = resumed.subscribe(None).await.unwrap();
+        let t1 = resumed
+            .submit_turn(TurnInput::text("attempt write"))
+            .await
+            .unwrap();
+        let (_, r1, err1) = collect_until_turn_finished(&mut stream2, t1).await;
+        assert_eq!(r1, TurnFinishReason::Completed);
+        assert!(err1.is_none());
+        assert_eq!(exec_count2.load(Ordering::SeqCst), 0);
+
+        let reqs2 = adapter2.recorded_requests();
+        assert_eq!(reqs2.len(), 2);
+        assert!(reqs2[0].system_prompt.contains("plan mode prompt"));
+        assert!(reqs2[1].messages.last().unwrap().parts.iter().any(|part| {
+            matches!(
+                part,
+                InputPart::ToolResult(res)
+                    if res.call_id.as_str() == "call-mutate" && res.status == ToolStatus::Denied
+            )
+        }));
+
+        resumed
+            .configure(SessionConfig {
+                system_prompt: Some("write enabled prompt".into()),
+                selection: Some(sample_selection("conn-a", "model-a")),
+                read_only: false,
+            })
+            .await
+            .unwrap();
+        let reconfigured_snap = resumed.snapshot().await.unwrap();
+        assert!(!reconfigured_snap.read_only);
+        assert_eq!(
+            reconfigured_snap.system_prompt.as_deref(),
+            Some("write enabled prompt")
+        );
+        engine2.close_session(session_id).await.unwrap();
+
+        let adapter3 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let c2 = write_tool_call();
+        adapter3.push_sync(move |_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(c2)],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter3.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "mutated after reconfigure".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let mutate_tool3 = Arc::new(FakeTool::new(
+            "mutate_file",
+            false,
+            false,
+            vec![],
+            |_p, _c, _s, _k| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "mutated".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let exec_count3 = mutate_tool3.execute_count();
+        let engine3 = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter3) as _)
+            .with_tool_provider(Arc::new(FakeToolProvider::new(
+                "p",
+                None,
+                vec![mutate_tool3],
+            )))
+            .build()
+            .unwrap();
+
+        let resumed2 = engine3.resume_session(session_id).await.unwrap();
+        let resumed2_snap = resumed2.snapshot().await.unwrap();
+        assert!(!resumed2_snap.read_only);
+        assert_eq!(
+            resumed2_snap.system_prompt.as_deref(),
+            Some("write enabled prompt")
+        );
+
+        let mut stream3 = resumed2.subscribe(None).await.unwrap();
+        let t2 = resumed2
+            .submit_turn(TurnInput::text("now write"))
+            .await
+            .unwrap();
+        let (_, r2, err2) = collect_until_turn_finished(&mut stream3, t2).await;
+        assert_eq!(r2, TurnFinishReason::Completed);
+        assert!(err2.is_none());
+        assert_eq!(exec_count3.load(Ordering::SeqCst), 1);
+        assert!(
+            adapter3.recorded_requests()[0]
+                .system_prompt
+                .contains("write enabled prompt")
+        );
+    });
+}
+
+#[test]
+fn approved_tool_audit_persists_before_execution_and_survives_mid_execution_interrupt() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let observer = Arc::new(RecordingObserver::default());
+
+        let call = ToolCall {
+            id: CallId::parse("call-audit-before-exec").unwrap(),
+            name: "long_mutating_tool".into(),
+            arguments: json!({"cmd": "sleep 60"}),
+            provider_state: None,
+        };
+        adapter.push_sync(move |_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(call)],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "recovered after interrupted approved tool".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let en = Arc::clone(&entered);
+        let tool = Arc::new(FakeTool::new(
+            "long_mutating_tool",
+            false,
+            true,
+            vec!["res-bash"],
+            move |_prepared, _ctx, _chunks, cancel| {
+                let en = Arc::clone(&en);
+                Box::pin(async move {
+                    if let Some(tx) = en.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    cancel.cancelled().await;
+                    Err(EngineError::new(ErrorCode::Cancelled, "interrupted"))
+                })
+            },
+        ));
+
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(FakeToolProvider::new("p", None, vec![tool])))
+            .with_approval_policy(Arc::new(StaticApprovalPolicy {
+                name: "auto-policy".into(),
+                decision: ApprovalDecision::Allow {
+                    reason: Some("matched allow rule".into()),
+                    evidence: Map::new(),
+                },
+            }))
+            .with_observer(Arc::clone(&observer) as _)
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let t1 = session
+            .submit_turn(TurnInput::text("run approved command"))
+            .await
+            .unwrap();
+        wait_signal("tool_entered", entered_rx).await;
+
+        let backed_while_running = store.open(session_id).await.unwrap();
+        assert!(backed_while_running.records().iter().any(|r| matches!(
+            r,
+            Record::Approval(a)
+                if a.call_id.as_str() == "call-audit-before-exec"
+                    && a.approved
+                    && a.policy_name == "auto-policy"
+        )));
+
+        session.interrupt().await.unwrap();
+        let (_, r1, _) = collect_until_turn_finished(&mut stream, t1).await;
+        assert_eq!(r1, TurnFinishReason::Interrupted);
+
+        let snap = session.snapshot().await.unwrap();
+        let approval_count = snap
+            .records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Record::Approval(a)
+                        if a.call_id.as_str() == "call-audit-before-exec" && a.approved
+                )
+            })
+            .count();
+        assert_eq!(approval_count, 1);
+        assert!(!snap.records.iter().any(|r| matches!(r, Record::Tool(_))));
+
+        let t2 = session
+            .submit_turn(TurnInput::text("what happened?"))
+            .await
+            .unwrap();
+        let (_, r2, err2) = collect_until_turn_finished(&mut stream, t2).await;
+        assert_eq!(r2, TurnFinishReason::Completed);
+        assert!(err2.is_none());
+
+        let reqs = adapter.recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].messages.iter().any(|msg| {
+            msg.role == Role::User
+                && msg.parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        InputPart::ToolResult(res)
+                            if res.call_id.as_str() == "call-audit-before-exec"
+                                && res.status == ToolStatus::Interrupted
+                    )
+                })
+        }));
+
+        engine.close_session(session_id).await.unwrap();
+        assert!(observer.events().iter().any(|env| matches!(
+            env.event,
+            EngineEvent::RecordAppended { ref record }
+                if matches!(
+                    record.as_ref(),
+                    Record::Approval(a)
+                        if a.call_id.as_str() == "call-audit-before-exec" && a.approved
+                )
+        )));
+
+        struct FailApprovalAppendWriter {
+            inner: Box<dyn SessionWriter>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for FailApprovalAppendWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Approval(_)) {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "audit log disk full",
+                    ));
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct FailApprovalAppendStore {
+            inner: Arc<InMemorySessionStore>,
+        }
+
+        #[async_trait]
+        impl SessionStore for FailApprovalAppendStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(FailApprovalAppendWriter {
+                    inner: self.inner.create(header).await?,
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let fail_store = Arc::new(FailApprovalAppendStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+        });
+        let fail_adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        fail_adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(ToolCall {
+                    id: CallId::parse("call-no-exec-without-audit").unwrap(),
+                    name: "guarded_tool".into(),
+                    arguments: json!({}),
+                    provider_state: None,
+                })],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let guarded = Arc::new(FakeTool::new(
+            "guarded_tool",
+            false,
+            true,
+            vec![],
+            |_p, _c, _s, _k| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let guarded_exec = guarded.execute_count();
+        let fail_engine = EngineBuilder::new(fail_store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(fail_adapter)
+            .with_tool_provider(Arc::new(FakeToolProvider::new("p", None, vec![guarded])))
+            .with_approval_policy(Arc::new(StaticApprovalPolicy {
+                name: "auto-policy".into(),
+                decision: ApprovalDecision::Allow {
+                    reason: None,
+                    evidence: Map::new(),
+                },
+            }))
+            .build()
+            .unwrap();
+
+        let fail_session = fail_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut fail_stream = fail_session.subscribe(None).await.unwrap();
+        let t_fail = fail_session
+            .submit_turn(TurnInput::text("audit fails"))
+            .await
+            .unwrap();
+        let (_, reason_fail, err_fail) =
+            collect_until_turn_finished(&mut fail_stream, t_fail).await;
+        assert_eq!(reason_fail, TurnFinishReason::Failed);
+        assert_eq!(err_fail.unwrap().code, ErrorCode::StorageFailure);
+        assert_eq!(guarded_exec.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn approval_policy_evaluation_error_preserves_code_retryable_and_details_in_audit() {
+    block_on(async {
+        struct FailingApprovalPolicy;
+
+        #[async_trait]
+        impl ApprovalPolicy for FailingApprovalPolicy {
+            fn name(&self) -> &str {
+                "jev-policy"
+            }
+
+            async fn evaluate(
+                &self,
+                _ctx: &ApprovalContext,
+                _cancel: CancellationToken,
+            ) -> Result<ApprovalDecision> {
+                Err(
+                    EngineError::new(ErrorCode::ProviderUnavailable, "evaluator unreachable")
+                        .retryable(true)
+                        .with_detail("endpoint", "jev-local"),
+                )
+            }
+        }
+
+        let store = Arc::new(InMemorySessionStore::default());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(ToolCall {
+                    id: CallId::parse("call-eval-err").unwrap(),
+                    name: "sensitive_op".into(),
+                    arguments: json!({}),
+                    provider_state: None,
+                })],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "policy error handled".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let tool = Arc::new(FakeTool::new(
+            "sensitive_op",
+            false,
+            true,
+            vec![],
+            |_p, _c, _s, _k| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let exec_count = tool.execute_count();
+
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .with_tool_provider(Arc::new(FakeToolProvider::new("p", None, vec![tool])))
+            .with_approval_policy(Arc::new(FailingApprovalPolicy))
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let turn_id = session
+            .submit_turn(TurnInput::text("run sensitive op"))
+            .await
+            .unwrap();
+        let (_, reason, err) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Completed);
+        assert!(err.is_none());
+        assert_eq!(exec_count.load(Ordering::SeqCst), 0);
+
+        let snap = session.snapshot().await.unwrap();
+        let audit = snap
+            .records
+            .iter()
+            .find_map(|r| match r {
+                Record::Approval(a) => Some(a),
+                _ => None,
+            })
+            .expect("approval audit recorded");
+        assert!(!audit.approved);
+        assert_eq!(audit.policy_name, "jev-policy");
+        let eval_err = audit
+            .evidence
+            .get("evaluation_error")
+            .and_then(|v| v.as_object())
+            .expect("evaluation_error object in evidence");
+        assert_eq!(
+            eval_err.get("code"),
+            Some(&serde_json::to_value(ErrorCode::ProviderUnavailable).unwrap())
+        );
+        assert_eq!(eval_err.get("retryable"), Some(&json!(true)));
+        assert_eq!(
+            eval_err.get("details"),
+            Some(&json!({"endpoint": "jev-local"}))
+        );
+
+        let tool_exec = snap
+            .records
+            .iter()
+            .find_map(|r| match r {
+                Record::Tool(t) => Some(t),
+                _ => None,
+            })
+            .expect("denied tool execution recorded");
+        assert_eq!(tool_exec.result.status, ToolStatus::Denied);
+        assert_eq!(
+            tool_exec
+                .result
+                .metadata
+                .as_ref()
+                .and_then(|m| m.pointer("/evidence/evaluation_error/retryable")),
+            Some(&json!(true))
+        );
+    });
+}
+
+#[test]
+fn duplicate_tool_name_across_providers_keeps_first_and_emits_conflict_warning() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(ToolCall {
+                    id: CallId::parse("call-dup").unwrap(),
+                    name: "shared_name".into(),
+                    arguments: json!({}),
+                    provider_state: None,
+                })],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "done".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let first_tool = Arc::new(FakeTool::new(
+            "shared_name",
+            true,
+            false,
+            vec![],
+            |_p, _c, _s, _k| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "from-first".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let second_tool = Arc::new(FakeTool::new(
+            "shared_name",
+            true,
+            false,
+            vec![],
+            |_p, _c, _s, _k| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "from-second".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let first_exec = first_tool.execute_count();
+        let second_exec = second_tool.execute_count();
+
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(FakeToolProvider::new(
+                "provider-first",
+                None,
+                vec![first_tool],
+            )))
+            .with_tool_provider(Arc::new(FakeToolProvider::new(
+                "provider-second",
+                None,
+                vec![second_tool],
+            )))
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let turn_id = session
+            .submit_turn(TurnInput::text("call duplicate tool"))
+            .await
+            .unwrap();
+        let (events, reason, err) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Completed);
+        assert!(err.is_none());
+        assert_eq!(first_exec.load(Ordering::SeqCst), 1);
+        assert_eq!(second_exec.load(Ordering::SeqCst), 0);
+
+        let warning = events
+            .iter()
+            .find_map(|env| match &env.event {
+                EngineEvent::Warning { error } if error.code == ErrorCode::Conflict => Some(error),
+                _ => None,
+            })
+            .expect("conflict warning emitted for shadowed tool");
+        assert_eq!(
+            warning.details.get("tool_name"),
+            Some(&json!("shared_name"))
+        );
+        assert_eq!(
+            warning.details.get("existing_provider"),
+            Some(&json!("provider-first"))
+        );
+        assert_eq!(
+            warning.details.get("shadowed_provider"),
+            Some(&json!("provider-second"))
+        );
+
+        let reqs = adapter.recorded_requests();
+        assert_eq!(reqs[0].tools.len(), 1);
+    });
+}
+
+#[test]
+fn engine_shared_resource_locks_serialize_mutations_across_concurrent_sessions() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+
+        let call_a = ToolCall {
+            id: CallId::parse("call-session-a").unwrap(),
+            name: "edit_shared".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let call_b = ToolCall {
+            id: CallId::parse("call-session-b").unwrap(),
+            name: "edit_shared".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        adapter.push_sync(move |_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(call_a)],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(move |_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(call_b)],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "done-1".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "done-2".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let active_count = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let total_runs = Arc::new(AtomicUsize::new(0));
+        let (first_entered_tx, first_entered_rx) = oneshot::channel::<()>();
+        let (first_release_tx, first_release_rx) = oneshot::channel::<()>();
+        let first_entered = Arc::new(Mutex::new(Some(first_entered_tx)));
+        let first_release = Arc::new(Mutex::new(Some(first_release_rx)));
+
+        let ac = Arc::clone(&active_count);
+        let ma = Arc::clone(&max_active);
+        let tr = Arc::clone(&total_runs);
+        let fe = Arc::clone(&first_entered);
+        let fr = Arc::clone(&first_release);
+        let edit_tool = Arc::new(FakeTool::new(
+            "edit_shared",
+            false,
+            false,
+            vec!["/workspace/shared.rs"],
+            move |_p, _c, _s, _k| {
+                let ac = Arc::clone(&ac);
+                let ma = Arc::clone(&ma);
+                let tr = Arc::clone(&tr);
+                let fe = Arc::clone(&fe);
+                let fr = Arc::clone(&fr);
+                Box::pin(async move {
+                    let current = ac.fetch_add(1, Ordering::SeqCst) + 1;
+                    ma.fetch_max(current, Ordering::SeqCst);
+                    tr.fetch_add(1, Ordering::SeqCst);
+                    let release = {
+                        let tx = fe.lock().unwrap().take();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                            fr.lock().unwrap().take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                    ac.fetch_sub(1, Ordering::SeqCst);
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text { text: "ok".into() }],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .with_tool_provider(Arc::new(FakeToolProvider::new("p", None, vec![edit_tool])))
+            .build()
+            .unwrap();
+
+        let session_a = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let session_b = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut stream_a = session_a.subscribe(None).await.unwrap();
+        let mut stream_b = session_b.subscribe(None).await.unwrap();
+
+        let turn_a = session_a
+            .submit_turn(TurnInput::text("edit from session a"))
+            .await
+            .unwrap();
+        wait_signal("first_entered", first_entered_rx).await;
+
+        let turn_b = session_b
+            .submit_turn(TurnInput::text("edit from session b"))
+            .await
+            .unwrap();
+        loop {
+            let env = next_event(&mut stream_b).await.unwrap();
+            if matches!(env.event, EngineEvent::ToolPrepared { .. }) {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(active_count.load(Ordering::SeqCst), 1);
+
+        let _ = first_release_tx.send(());
+        let (_, ra, erra) = collect_until_turn_finished(&mut stream_a, turn_a).await;
+        let (_, rb, errb) = collect_until_turn_finished(&mut stream_b, turn_b).await;
+        assert_eq!(ra, TurnFinishReason::Completed);
+        assert!(erra.is_none());
+        assert_eq!(rb, TurnFinishReason::Completed);
+        assert!(errb.is_none());
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(total_runs.load(Ordering::SeqCst), 2);
     });
 }

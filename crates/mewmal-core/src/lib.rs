@@ -33,6 +33,6 @@ pub use model::{
 pub use record::{
     ApprovalAudit, AssistantPart, AssistantResponse, CompactionBoundary, CompactionRecord,
     ProcessNotification, ProviderState, Record, ResponseStatus, RewindRecord, SelectionChange,
-    SessionHeader, SessionMetadata, ShellExecution, ToolCall, ToolExecution, ToolResult,
-    ToolStatus, UsageArchive, UserMessage,
+    SessionConfigChange, SessionHeader, SessionMetadata, ShellExecution, ToolCall, ToolExecution,
+    ToolResult, ToolStatus, UsageArchive, UserMessage,
 };

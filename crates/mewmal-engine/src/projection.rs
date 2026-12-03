@@ -151,6 +151,7 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
             | Record::Compaction(_)
             | Record::Rewind(_)
             | Record::Session(_)
+            | Record::Config(_)
             | Record::Selection(_)
             | Record::Instructions(_)
             | Record::Approval(_)
@@ -355,6 +356,17 @@ pub(crate) fn last_selection(records: &[Record]) -> Option<ModelSelection> {
         Record::Selection(change) => Some(change.selection.clone()),
         _ => None,
     })
+}
+
+pub(crate) fn last_session_config(records: &[Record]) -> (Option<String>, bool) {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::Config(change) => Some((change.system_prompt.clone(), change.read_only)),
+            _ => None,
+        })
+        .unwrap_or((None, false))
 }
 
 pub(crate) fn last_response_status(records: &[Record]) -> Option<ResponseStatus> {
