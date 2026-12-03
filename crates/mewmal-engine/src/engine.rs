@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use mewmal_core::{
@@ -152,8 +152,30 @@ impl EngineBuilder {
             oauth_providers: self.oauth_providers,
             credential_store: self.credential_store,
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            session_ops: Arc::new(tokio::sync::Mutex::new(())),
+            session_ops: SessionOpLocks::default(),
         })
+    }
+}
+
+#[derive(Default)]
+struct SessionOpLocks {
+    entries: Mutex<HashMap<SessionId, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl SessionOpLocks {
+    async fn lock(&self, session_id: SessionId) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+            entries.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = entries.get(&session_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                entries.insert(session_id, Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
     }
 }
 
@@ -163,7 +185,7 @@ pub struct DefaultEngine {
     oauth_providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
     credential_store: Option<Arc<dyn CredentialStore>>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<SessionRuntime>>>>,
-    session_ops: Arc<tokio::sync::Mutex<()>>,
+    session_ops: SessionOpLocks,
 }
 
 impl DefaultEngine {
@@ -203,21 +225,33 @@ impl Engine for DefaultEngine {
         &self,
         request: CreateSessionRequest,
     ) -> Result<Arc<dyn SessionHandle>> {
-        let op_guard = Arc::clone(&self.session_ops).lock_owned().await;
+        let instructions = if let Some(provider) = &self.deps.instruction_provider {
+            provider.load_initial(&request.cwd).await?
+        } else {
+            Vec::new()
+        };
+        let directories = collect_instruction_directories(&instructions);
+
+        let now = self.deps.clock.now_ms();
+        let header = SessionHeader {
+            id: SessionId::new(),
+            cwd: request.cwd,
+            parent_session_id: None,
+            created_at_ms: now,
+            version: RECORD_FORMAT_VERSION,
+        };
+        let mut config = request.config;
+        if config.selection.is_none() {
+            config.selection = self.deps.config.default_selection.clone();
+        }
+
+        let op_guard = self.session_ops.lock(header.id).await;
         let store = Arc::clone(&self.store);
         let deps = Arc::clone(&self.deps);
         let sessions = Arc::clone(&self.sessions);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         tokio::spawn(async move {
-            let now = deps.clock.now_ms();
-            let header = SessionHeader {
-                id: SessionId::new(),
-                cwd: request.cwd,
-                parent_session_id: None,
-                created_at_ms: now,
-                version: RECORD_FORMAT_VERSION,
-            };
             let mut writer = match store.create(header.clone()).await {
                 Ok(writer) => writer,
                 Err(err) => {
@@ -231,11 +265,7 @@ impl Engine for DefaultEngine {
                 return;
             }
 
-            let mut config = request.config;
-            if config.selection.is_none() {
-                config.selection = deps.config.default_selection.clone();
-            }
-            let init_result: Result<Vec<InstructionEntry>> = async {
+            let init_result: Result<()> = async {
                 if config.read_only || config.system_prompt.is_some() {
                     writer
                         .append(Record::Config(SessionConfigChange {
@@ -254,27 +284,21 @@ impl Engine for DefaultEngine {
                         .await?;
                 }
 
-                if let Some(provider) = &deps.instruction_provider {
-                    let entries = provider.load_initial(&header.cwd).await?;
-                    let directories = collect_instruction_directories(&entries);
-                    if !directories.is_empty() {
-                        writer
-                            .append(Record::Instructions(InstructionDiscovery {
-                                directories,
-                                created_at_ms: now,
-                            }))
-                            .await?;
-                    }
-                    Ok(entries)
-                } else {
-                    Ok(Vec::new())
+                if !directories.is_empty() {
+                    writer
+                        .append(Record::Instructions(InstructionDiscovery {
+                            directories,
+                            created_at_ms: now,
+                        }))
+                        .await?;
                 }
+                Ok(())
             }
             .await;
 
-            let instructions = match init_result {
-                Ok(instructions) if !tx.is_closed() => instructions,
-                Ok(_) => {
+            match init_result {
+                Ok(()) if !tx.is_closed() => {}
+                Ok(()) => {
                     drop(writer);
                     let _ = store.delete(header.id).await;
                     return;
@@ -285,7 +309,7 @@ impl Engine for DefaultEngine {
                     let _ = tx.send(Err(err));
                     return;
                 }
-            };
+            }
 
             let runtime = Arc::new(SessionRuntime::from_writer(
                 writer,
@@ -294,21 +318,17 @@ impl Engine for DefaultEngine {
                 deps,
             ));
             let handle = Arc::clone(&runtime) as Arc<dyn SessionHandle>;
-            {
-                let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
-                active.insert(header.id, Arc::clone(&runtime));
+            let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
+            if tx.send(Ok(handle)).is_ok() {
+                active.insert(header.id, runtime);
+                return;
             }
-            if tx.send(Ok(handle)).is_err() {
-                {
-                    let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
-                    active.remove(&header.id);
-                }
-                let (_, observer_task) = runtime.close_state_and_writer(|| {}).await;
-                drop(runtime);
-                let _ = store.delete(header.id).await;
-                drop(op_guard);
-                SessionRuntime::finish_close_observers(observer_task).await;
-            }
+            drop(active);
+            let (_, observer_task) = runtime.close_state_and_writer(|| {}).await;
+            drop(runtime);
+            let _ = store.delete(header.id).await;
+            drop(op_guard);
+            SessionRuntime::finish_close_observers(observer_task).await;
         });
 
         rx.await.unwrap_or_else(|_| {
@@ -320,7 +340,7 @@ impl Engine for DefaultEngine {
     }
 
     async fn resume_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
-        let _op_guard = self.session_ops.lock().await;
+        let _op_guard = self.session_ops.lock(session_id).await;
         {
             let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(existing) = sessions.get(&session_id) {
@@ -386,7 +406,7 @@ impl Engine for DefaultEngine {
     async fn close_session(&self, session_id: SessionId) -> Result<()> {
         let observer_ctx = crate::events::current_observer_context();
         let (flush_result, observer_task) = {
-            let _op_guard = self.session_ops.lock().await;
+            let _op_guard = self.session_ops.lock(session_id).await;
             let runtime = {
                 let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
                 match sessions.get(&session_id) {

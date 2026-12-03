@@ -6950,3 +6950,313 @@ fn cancelled_read_only_create_session_deletes_incomplete_session() {
         );
     });
 }
+
+#[test]
+fn pending_and_abandoned_create_session_do_not_block_unrelated_session_ops() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+
+        struct DropSignal(Option<oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        struct BlockingInstructionProvider {
+            blocked_cwd: PathBuf,
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            dropped: Mutex<Option<oneshot::Sender<()>>>,
+        }
+
+        #[async_trait]
+        impl InstructionProvider for BlockingInstructionProvider {
+            async fn load_initial(&self, cwd: &Path) -> Result<Vec<InstructionEntry>> {
+                if cwd == self.blocked_cwd {
+                    let _drop_guard = DropSignal(self.dropped.lock().unwrap().take());
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                }
+                Ok(Vec::new())
+            }
+
+            async fn discover_for_path(
+                &self,
+                _cwd: &Path,
+                _path: &Path,
+            ) -> Result<Vec<InstructionEntry>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct GatedConfigAppendWriter {
+            inner: Box<dyn SessionWriter>,
+            gate_cwd: PathBuf,
+            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedConfigAppendWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Config(_)) && self.inner.header().cwd == self.gate_cwd {
+                    let id = self.inner.header().id;
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(id);
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedConfigAppendStore {
+            inner: Arc<InMemorySessionStore>,
+            gate_cwd: PathBuf,
+            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedConfigAppendStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedConfigAppendWriter {
+                    inner: self.inner.create(header).await?,
+                    gate_cwd: self.gate_cwd.clone(),
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (load_entered_tx, load_entered_rx) = oneshot::channel::<()>();
+        let (load_dropped_tx, load_dropped_rx) = oneshot::channel::<()>();
+        let (append_entered_tx, append_entered_rx) = oneshot::channel::<SessionId>();
+        let (append_release_tx, append_release_rx) = oneshot::channel::<()>();
+
+        let store = Arc::new(GatedConfigAppendStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            gate_cwd: PathBuf::from("/blocked-append"),
+            entered: Arc::new(Mutex::new(Some(append_entered_tx))),
+            release: Arc::new(Mutex::new(Some(append_release_rx))),
+        });
+        let provider = Arc::new(BlockingInstructionProvider {
+            blocked_cwd: PathBuf::from("/blocked-load"),
+            entered: Mutex::new(Some(load_entered_tx)),
+            dropped: Mutex::new(Some(load_dropped_tx)),
+        });
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine = Arc::new(
+            EngineBuilder::new(store)
+                .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+                .with_api_adapter(adapter)
+                .with_instruction_provider(provider)
+                .build()
+                .unwrap(),
+        );
+
+        let active_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let active_id = active_session.id();
+
+        let persisted_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let persisted_id = persisted_session.id();
+        engine.close_session(persisted_id).await.unwrap();
+
+        let mut blocked_load_fut = Box::pin(engine.create_session(CreateSessionRequest {
+            cwd: PathBuf::from("/blocked-load"),
+            config: SessionConfig {
+                selection: Some(sample_selection("conn-a", "model-a")),
+                read_only: true,
+                ..Default::default()
+            },
+        }));
+        let poll_load =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(blocked_load_fut.as_mut().poll(cx)))
+                .await;
+        assert!(matches!(poll_load, std::task::Poll::Pending));
+        tokio::time::timeout(Duration::from_secs(1), load_entered_rx)
+            .await
+            .expect("timed out waiting for load_initial entry")
+            .expect("load_entered channel dropped");
+
+        let unrelated_during_load = tokio::time::timeout(
+            Duration::from_secs(1),
+            engine.create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            }),
+        )
+        .await
+        .expect("unrelated create_session blocked by pending load_initial")
+        .unwrap();
+        let resumed_during_load =
+            tokio::time::timeout(Duration::from_secs(1), engine.resume_session(persisted_id))
+                .await
+                .expect("unrelated resume_session blocked by pending load_initial")
+                .unwrap();
+        assert_eq!(resumed_during_load.id(), persisted_id);
+        tokio::time::timeout(Duration::from_secs(1), engine.close_session(active_id))
+            .await
+            .expect("unrelated close_session blocked by pending load_initial")
+            .unwrap();
+
+        drop(blocked_load_fut);
+        tokio::time::timeout(Duration::from_secs(1), load_dropped_rx)
+            .await
+            .expect("dropping create_session must cancel pending load_initial")
+            .expect("load_dropped channel dropped");
+
+        engine
+            .close_session(unrelated_during_load.id())
+            .await
+            .unwrap();
+        let count_before_append = engine
+            .list_sessions(SessionFilter::default())
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(count_before_append, 3);
+
+        let mut blocked_append_fut = Box::pin(engine.create_session(CreateSessionRequest {
+            cwd: PathBuf::from("/blocked-append"),
+            config: SessionConfig {
+                system_prompt: Some("strict read-only".into()),
+                selection: Some(sample_selection("conn-a", "model-a")),
+                read_only: true,
+            },
+        }));
+        let poll_append =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(blocked_append_fut.as_mut().poll(cx)))
+                .await;
+        assert!(matches!(poll_append, std::task::Poll::Pending));
+        let blocked_id = tokio::time::timeout(Duration::from_secs(1), append_entered_rx)
+            .await
+            .expect("timed out waiting for gated config append")
+            .expect("append_entered channel dropped");
+
+        drop(blocked_append_fut);
+
+        let unrelated_during_append = tokio::time::timeout(
+            Duration::from_secs(1),
+            engine.create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            }),
+        )
+        .await
+        .expect("unrelated create_session blocked by abandoned append")
+        .unwrap();
+        let resumed_during_append =
+            tokio::time::timeout(Duration::from_secs(1), engine.resume_session(active_id))
+                .await
+                .expect("unrelated resume_session blocked by abandoned append")
+                .unwrap();
+        assert_eq!(resumed_during_append.id(), active_id);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            engine.close_session(unrelated_during_append.id()),
+        )
+        .await
+        .expect("unrelated close_session blocked by abandoned append")
+        .unwrap();
+
+        let mut same_session_resume = Box::pin(engine.resume_session(blocked_id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut same_session_resume)
+                .await
+                .is_err(),
+            "same-session resume must wait until abandoned initialization cleans up"
+        );
+
+        let _ = append_release_tx.send(());
+        let same_session_err = tokio::time::timeout(Duration::from_secs(1), same_session_resume)
+            .await
+            .expect("timed out waiting for same-session resume after cleanup")
+            .err()
+            .expect("abandoned read-only session must not become resumable");
+        assert_eq!(same_session_err.code, ErrorCode::NotFound);
+        assert!(
+            engine
+                .list_sessions(SessionFilter::default())
+                .await
+                .unwrap()
+                .iter()
+                .all(|summary| summary.id != blocked_id)
+        );
+    });
+}
