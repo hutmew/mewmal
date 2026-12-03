@@ -319,23 +319,40 @@ impl Engine for DefaultEngine {
         let (flush_result, observer_task) = {
             let _op_guard = self.session_ops.lock().await;
             let runtime = {
-                let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-                let stale_observer = matches!(
-                    (observer_ctx, sessions.get(&session_id)),
-                    (Some((ctx_session_id, ctx_instance_id)), Some(active))
-                        if ctx_session_id == session_id && active.instance_id() != ctx_instance_id
-                );
-                if stale_observer {
-                    None
-                } else {
-                    sessions.remove(&session_id)
+                let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+                match sessions.get(&session_id) {
+                    Some(active) => {
+                        let stale_observer = matches!(
+                            observer_ctx,
+                            Some((ctx_session_id, ctx_instance_id))
+                                if ctx_session_id == session_id
+                                    && active.instance_id() != ctx_instance_id
+                        );
+                        if stale_observer {
+                            None
+                        } else {
+                            Some(Arc::clone(active))
+                        }
+                    }
+                    None => None,
                 }
             }
             .ok_or_else(|| {
                 EngineError::new(ErrorCode::NotFound, "session is not active")
                     .with_detail("session_id", session_id.to_string())
             })?;
-            runtime.close_state_and_writer().await
+            let instance_id = runtime.instance_id();
+            runtime
+                .close_state_and_writer(|| {
+                    let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+                    if sessions
+                        .get(&session_id)
+                        .is_some_and(|active| active.instance_id() == instance_id)
+                    {
+                        sessions.remove(&session_id);
+                    }
+                })
+                .await
         };
         SessionRuntime::finish_close_observers(observer_task).await;
         flush_result

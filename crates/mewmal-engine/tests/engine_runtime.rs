@@ -1130,12 +1130,11 @@ fn invariant_1_independent_tools_run_concurrently_and_project_in_call_order() {
         });
 
         let barrier = Arc::new(Barrier::new(2));
-        let (fast_done_tx, fast_done_rx) = oneshot::channel::<()>();
-        let fast_done_tx = Arc::new(Mutex::new(Some(fast_done_tx)));
-        let fast_done_rx = Arc::new(Mutex::new(Some(fast_done_rx)));
+        let (release_slow_tx, release_slow_rx) = oneshot::channel::<()>();
+        let release_slow_rx = Arc::new(Mutex::new(Some(release_slow_rx)));
 
         let b0 = Arc::clone(&barrier);
-        let fd0 = Arc::clone(&fast_done_rx);
+        let rs0 = Arc::clone(&release_slow_rx);
         let slow_tool = Arc::new(FakeTool::new(
             "slow_tool",
             true,
@@ -1143,12 +1142,11 @@ fn invariant_1_independent_tools_run_concurrently_and_project_in_call_order() {
             vec!["resource-a"],
             move |_prepared, _ctx, _chunks, _cancel| {
                 let b0 = Arc::clone(&b0);
-                let fd0 = Arc::clone(&fd0);
+                let rs0 = Arc::clone(&rs0);
                 Box::pin(async move {
                     b0.wait().await;
-                    let rx = fd0.lock().unwrap().take().unwrap();
+                    let rx = rs0.lock().unwrap().take().unwrap();
                     let _ = rx.await;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
                     Ok(ToolExecutionOutput {
                         status: ToolStatus::Succeeded,
                         content: vec![ContentPart::Text {
@@ -1161,7 +1159,6 @@ fn invariant_1_independent_tools_run_concurrently_and_project_in_call_order() {
         ));
 
         let b1 = Arc::clone(&barrier);
-        let fd1 = Arc::clone(&fast_done_tx);
         let fast_tool = Arc::new(FakeTool::new(
             "fast_tool",
             true,
@@ -1169,12 +1166,8 @@ fn invariant_1_independent_tools_run_concurrently_and_project_in_call_order() {
             vec!["resource-b"],
             move |_prepared, _ctx, _chunks, _cancel| {
                 let b1 = Arc::clone(&b1);
-                let fd1 = Arc::clone(&fd1);
                 Box::pin(async move {
                     b1.wait().await;
-                    if let Some(tx) = fd1.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
                     Ok(ToolExecutionOutput {
                         status: ToolStatus::Succeeded,
                         content: vec![ContentPart::Text {
@@ -1213,6 +1206,16 @@ fn invariant_1_independent_tools_run_concurrently_and_project_in_call_order() {
             .submit_turn(TurnInput::text("run both"))
             .await
             .unwrap();
+        loop {
+            let env = next_event(&mut stream).await.unwrap();
+            if matches!(
+                env.event,
+                EngineEvent::ToolFinished { ref execution } if execution.call.id.as_str() == "call-1"
+            ) {
+                break;
+            }
+        }
+        let _ = release_slow_tx.send(());
         let (_, reason, _) = collect_until_turn_finished(&mut stream, turn_id).await;
         assert_eq!(reason, TurnFinishReason::Completed);
 
@@ -4045,7 +4048,7 @@ fn completed_tool_outcome_persists_before_sibling_interrupt_and_projects_real_re
             },
         ));
 
-        let engine = EngineBuilder::new(store)
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
             .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
             .with_api_adapter(Arc::clone(&adapter) as _)
             .with_tool_provider(Arc::new(FakeToolProvider::new(
@@ -4084,6 +4087,12 @@ fn completed_tool_outcome_persists_before_sibling_interrupt_and_projects_real_re
             }
         }
         wait_signal("slow_entered", slow_entered_rx).await;
+
+        let backed_before_interrupt = store.open(session.id()).await.unwrap();
+        assert!(backed_before_interrupt.records().iter().any(|r| matches!(
+            r,
+            Record::Tool(exec) if exec.call.id.as_str() == "call-fast"
+        )));
 
         session.interrupt().await.unwrap();
         let (_, r1, _) = collect_until_turn_finished(&mut stream, t1).await;
@@ -4554,6 +4563,15 @@ fn tool_events_do_not_publish_between_interrupt_accept_and_generation_bump() {
             env.event,
             EngineEvent::ToolOutput { ref output, .. } if output == "LEAKED_AFTER_PHASE_1"
         )));
+        assert!(!events.iter().any(|env| matches!(
+            env.event,
+            EngineEvent::ToolFinished { ref execution } if execution.call.id.as_str() == "call-holder"
+        )));
+        let snap = session.snapshot().await.unwrap();
+        assert!(snap.records.iter().any(|r| matches!(
+            r,
+            Record::Tool(exec) if exec.call.id.as_str() == "call-holder"
+        )));
     });
 }
 
@@ -4672,11 +4690,19 @@ fn stale_observer_callback_cannot_close_replacement_resumed_session() {
             async move { engine.close_session(session_id).await }
         });
 
-        while engine.get_session(session_id).await.is_ok() {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.get_session(session_id).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for close_session to unregister retired runtime");
 
-        let replacement = engine.resume_session(session_id).await.unwrap();
+        let replacement =
+            tokio::time::timeout(Duration::from_secs(5), engine.resume_session(session_id))
+                .await
+                .expect("timed out waiting for resume_session")
+                .unwrap();
         let mut replacement_stream = replacement.subscribe(None).await.unwrap();
         let replacement_turn = replacement
             .submit_turn(TurnInput::text("keep running"))
@@ -4691,7 +4717,11 @@ fn stale_observer_callback_cannot_close_replacement_resumed_session() {
             .expect("timed out waiting for stale_close_result")
             .expect("stale_close_result channel dropped");
         assert_eq!(stale_close.unwrap_err().code, ErrorCode::NotFound);
-        close_task.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), close_task)
+            .await
+            .expect("timed out waiting for close_task")
+            .unwrap()
+            .unwrap();
 
         assert!(engine.get_session(session_id).await.is_ok());
 
@@ -4701,5 +4731,310 @@ fn stale_observer_callback_cannot_close_replacement_resumed_session() {
         assert_eq!(reason, TurnFinishReason::Completed);
         assert!(err.is_none());
         assert!(replacement.snapshot().await.is_ok());
+    });
+}
+
+#[test]
+fn dropped_close_session_while_writer_busy_keeps_runtime_registered_and_closable() {
+    block_on(async {
+        struct GatedConfigWriter {
+            inner: Box<dyn SessionWriter>,
+            armed: Arc<std::sync::atomic::AtomicBool>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedConfigWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                if self.armed.load(Ordering::SeqCst) {
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let entered = self.entered.lock().unwrap().take();
+                        if let Some(tx) = entered {
+                            let _ = tx.send(());
+                        }
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedConfigStore {
+            inner: Arc<InMemorySessionStore>,
+            armed: Arc<std::sync::atomic::AtomicBool>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedConfigStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedConfigWriter {
+                    inner: self.inner.create(header).await?,
+                    armed: Arc::clone(&self.armed),
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let store = Arc::new(GatedConfigStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            armed: Arc::clone(&armed),
+            entered: Arc::new(Mutex::new(Some(entered_tx))),
+            release: Arc::new(Mutex::new(Some(release_rx))),
+        });
+
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine = Arc::new(
+            EngineBuilder::new(store)
+                .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+                .with_api_adapter(adapter)
+                .build()
+                .unwrap(),
+        );
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+
+        armed.store(true, Ordering::SeqCst);
+        let config_task = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move {
+                session
+                    .configure(SessionConfig {
+                        selection: Some(sample_selection("conn-a", "model-b")),
+                        read_only: false,
+                        ..Default::default()
+                    })
+                    .await
+            }
+        });
+        wait_signal("config_metadata_entered", entered_rx).await;
+
+        let mut close_fut = Box::pin(engine.close_session(session_id));
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(close_fut.as_mut().poll(cx))).await;
+        assert!(matches!(first_poll, std::task::Poll::Pending));
+        drop(close_fut);
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), config_task)
+            .await
+            .expect("timed out waiting for configure")
+            .unwrap()
+            .unwrap();
+
+        assert!(engine.get_session(session_id).await.is_ok());
+        assert!(session.snapshot().await.is_ok());
+
+        engine.close_session(session_id).await.unwrap();
+        assert_eq!(
+            session
+                .submit_turn(TurnInput::text("after close"))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidState
+        );
+        assert_eq!(
+            engine.get_session(session_id).await.err().unwrap().code,
+            ErrorCode::NotFound
+        );
+    });
+}
+
+#[test]
+fn append_failure_after_interrupt_accept_retires_as_interrupted() {
+    block_on(async {
+        struct FailAfterGateWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for FailAfterGateWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                let rx = if matches!(record, Record::User(_)) {
+                    self.release.lock().unwrap().take()
+                } else {
+                    None
+                };
+                if let Some(rx) = rx {
+                    let entered = self.entered.lock().unwrap().take();
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    let _ = rx.await;
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "simulated append failure during interrupt",
+                    ));
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct FailAfterGateStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for FailAfterGateStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(FailAfterGateWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let store = Arc::new(FailAfterGateStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(entered_tx))),
+            release: Arc::new(Mutex::new(Some(release_rx))),
+        });
+
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let turn_id = session
+            .submit_turn(TurnInput::text("fail while interrupted"))
+            .await
+            .unwrap();
+        wait_signal("append_entered", entered_rx).await;
+
+        let mut interrupt_fut = Box::pin(session.interrupt());
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(interrupt_fut.as_mut().poll(cx)))
+                .await;
+        assert!(matches!(first_poll, std::task::Poll::Pending));
+
+        let _ = release_tx.send(());
+
+        let (_, reason, err) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Interrupted);
+        assert!(err.is_none());
+
+        interrupt_fut.await.unwrap();
+        let snap = session.snapshot().await.unwrap();
+        assert_eq!(snap.generation, 1);
+        assert_eq!(snap.active_turn, None);
     });
 }

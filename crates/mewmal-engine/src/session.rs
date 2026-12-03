@@ -114,6 +114,7 @@ struct SessionCore {
     lifecycle: TurnLifecycle,
     events: EventHub,
     interactions: InteractionBroker,
+    observer_task: Option<JoinHandle<()>>,
 }
 
 impl SessionCore {
@@ -151,7 +152,6 @@ struct SessionInner {
     instance_id: u64,
     deps: Arc<EngineDeps>,
     writer: tokio::sync::Mutex<Box<dyn SessionWriter>>,
-    observer_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     core: Mutex<SessionCore>,
     locks: Arc<ResourceLockTable>,
 }
@@ -194,7 +194,6 @@ impl SessionRuntime {
                 instance_id,
                 deps,
                 writer: tokio::sync::Mutex::new(writer),
-                observer_task: tokio::sync::Mutex::new(observer_task),
                 core: Mutex::new(SessionCore {
                     header,
                     metadata,
@@ -205,6 +204,7 @@ impl SessionRuntime {
                     lifecycle: TurnLifecycle::Idle,
                     events,
                     interactions: InteractionBroker::default(),
+                    observer_task,
                 }),
                 locks: Arc::new(ResourceLockTable::default()),
             }),
@@ -215,7 +215,10 @@ impl SessionRuntime {
         self.inner.instance_id
     }
 
-    pub(crate) async fn close_state_and_writer(&self) -> (Result<()>, Option<JoinHandle<()>>) {
+    pub(crate) async fn close_state_and_writer(
+        &self,
+        on_closed: impl FnOnce(),
+    ) -> (Result<()>, Option<JoinHandle<()>>) {
         {
             let mut core = self
                 .inner
@@ -228,15 +231,17 @@ impl SessionRuntime {
             }
         }
 
-        let (active_task, flush_result) = {
+        let (observer_task, flush_result) = {
             let mut writer = self.inner.writer.lock().await;
-            let active_task = {
+            let (active_task, observer_task) = {
                 let mut core = self
                     .inner
                     .core
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
                 if matches!(core.lifecycle, TurnLifecycle::Closed) {
+                    drop(core);
+                    on_closed();
                     return (Ok(()), None);
                 }
                 let previous = std::mem::replace(&mut core.lifecycle, TurnLifecycle::Closed);
@@ -258,16 +263,16 @@ impl SessionRuntime {
                     None
                 };
                 core.events.close_channels();
-                task
+                (task, core.observer_task.take())
             };
+            on_closed();
+            if let Some(handle) = active_task {
+                handle.abort();
+            }
             let flush_result = writer.flush().await;
-            (active_task, flush_result)
+            (observer_task, flush_result)
         };
 
-        if let Some(handle) = active_task {
-            handle.abort();
-        }
-        let observer_task = self.inner.observer_task.lock().await.take();
         (flush_result, observer_task)
     }
 
@@ -420,7 +425,12 @@ impl SessionInner {
             _ => return,
         };
         core.lifecycle = TurnLifecycle::Idle;
-        if matches!(reason, TurnFinishReason::Interrupted) || active_cancelled {
+        let (final_reason, final_error) = if active_cancelled {
+            (TurnFinishReason::Interrupted, None)
+        } else {
+            (reason, error)
+        };
+        if matches!(final_reason, TurnFinishReason::Interrupted) {
             core.generation = core.generation.saturating_add(1);
         }
         core.interactions.cancel_generation(expected_generation);
@@ -429,8 +439,8 @@ impl SessionInner {
             self.deps.clock.now_ms(),
             EngineEvent::TurnFinished {
                 turn_id,
-                reason,
-                error,
+                reason: final_reason,
+                error: final_error,
             },
         );
     }
@@ -556,6 +566,8 @@ impl SessionInner {
 
         let updated_metadata = {
             let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+            let extra_event =
+                extra_event.filter(|_| core.is_turn_active_uncancelled(expected_generation));
             self.commit_appended_record_locked(&mut core, record, extra_event);
             core.metadata.clone()
         };
@@ -605,13 +617,12 @@ impl SessionInner {
 
         let updated_metadata = {
             let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
-            self.commit_appended_record_locked(
-                &mut core,
-                record,
-                Some(EngineEvent::ToolFinished {
+            let tool_finished = core
+                .is_turn_active_uncancelled(expected_generation)
+                .then(|| EngineEvent::ToolFinished {
                     execution: Box::new(execution),
-                }),
-            );
+                });
+            self.commit_appended_record_locked(&mut core, record, tool_finished);
             core.metadata.clone()
         };
 

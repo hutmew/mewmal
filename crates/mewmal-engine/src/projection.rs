@@ -31,16 +31,6 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
         });
     }
 
-    let mut pending_tool_results: Vec<InputPart> = Vec::new();
-    let flush_tool_results = |pending: &mut Vec<InputPart>, out: &mut Vec<InputMessage>| {
-        if !pending.is_empty() {
-            out.push(InputMessage {
-                role: Role::User,
-                parts: std::mem::take(pending),
-            });
-        }
-    };
-
     let mut index = 0;
     while index < slice.len() {
         let record = &slice[index];
@@ -49,14 +39,7 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
             continue;
         }
         match record {
-            Record::Tool(tool) => {
-                pending_tool_results.push(InputPart::ToolResult(tool.result.clone()));
-            }
-            Record::Process(process) => {
-                pending_tool_results.push(InputPart::ToolResult(process.result.clone()));
-            }
             Record::User(user) => {
-                flush_tool_results(&mut pending_tool_results, &mut messages);
                 if !user.parts.is_empty() {
                     messages.push(InputMessage {
                         role: Role::User,
@@ -65,7 +48,6 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                 }
             }
             Record::Assistant(assistant) => {
-                flush_tool_results(&mut pending_tool_results, &mut messages);
                 if assistant.status == ResponseStatus::Incomplete {
                     let parts: Vec<InputPart> = assistant
                         .parts
@@ -108,7 +90,6 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                     let expected_ids: HashSet<&CallId> =
                         expected_calls.iter().map(|call| &call.id).collect();
                     let mut matched: HashMap<&CallId, &ToolResult> = HashMap::new();
-                    let mut extra: Vec<&ToolResult> = Vec::new();
 
                     while index < slice.len() {
                         let next = &slice[index];
@@ -121,8 +102,6 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                                 index += 1;
                                 if expected_ids.contains(&tool.result.call_id) {
                                     matched.entry(&tool.result.call_id).or_insert(&tool.result);
-                                } else {
-                                    extra.push(&tool.result);
                                 }
                             }
                             Record::Process(process) => {
@@ -131,15 +110,13 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                                     matched
                                         .entry(&process.result.call_id)
                                         .or_insert(&process.result);
-                                } else {
-                                    extra.push(&process.result);
                                 }
                             }
                             _ => break,
                         }
                     }
 
-                    let mut result_parts = Vec::with_capacity(expected_calls.len() + extra.len());
+                    let mut result_parts = Vec::with_capacity(expected_calls.len());
                     for call in expected_calls {
                         if let Some(actual) = matched.get(&call.id) {
                             result_parts.push(InputPart::ToolResult((*actual).clone()));
@@ -155,9 +132,6 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                             }));
                         }
                     }
-                    for other in extra {
-                        result_parts.push(InputPart::ToolResult(other.clone()));
-                    }
                     messages.push(InputMessage {
                         role: Role::User,
                         parts: result_parts,
@@ -165,7 +139,6 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                 }
             }
             Record::Shell(shell) => {
-                flush_tool_results(&mut pending_tool_results, &mut messages);
                 messages.push(InputMessage {
                     role: Role::User,
                     parts: vec![InputPart::Content(ContentPart::Text {
@@ -173,7 +146,9 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                     })],
                 });
             }
-            Record::Compaction(_)
+            Record::Tool(_)
+            | Record::Process(_)
+            | Record::Compaction(_)
             | Record::Rewind(_)
             | Record::Session(_)
             | Record::Selection(_)
@@ -184,7 +159,6 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
             | Record::Extension { .. } => {}
         }
     }
-    flush_tool_results(&mut pending_tool_results, &mut messages);
     messages
 }
 
@@ -252,11 +226,65 @@ pub(crate) fn estimate_context_tokens(records: &[Record], system_prompt: &str) -
     if let Some(text) = summary {
         bytes = bytes.saturating_add(text.len() as u64);
     }
-    for record in slice {
+    let mut index = 0;
+    while index < slice.len() {
+        let record = &slice[index];
+        index += 1;
         if !record.is_model_visible() {
             continue;
         }
-        bytes = bytes.saturating_add(estimate_record_bytes(record));
+        match record {
+            Record::Assistant(assistant) => {
+                bytes = bytes.saturating_add(estimate_record_bytes(record));
+                if assistant.status == ResponseStatus::Incomplete {
+                    continue;
+                }
+                let expected_ids: HashSet<&CallId> = assistant
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        AssistantPart::ToolCall(call) => Some(&call.id),
+                        _ => None,
+                    })
+                    .collect();
+                if expected_ids.is_empty() {
+                    continue;
+                }
+                let mut seen: HashSet<&CallId> = HashSet::new();
+                while index < slice.len() {
+                    let next = &slice[index];
+                    if !next.is_model_visible() {
+                        index += 1;
+                        continue;
+                    }
+                    match next {
+                        Record::Tool(tool) => {
+                            index += 1;
+                            if expected_ids.contains(&tool.result.call_id)
+                                && seen.insert(&tool.result.call_id)
+                            {
+                                bytes =
+                                    bytes.saturating_add(estimate_tool_result_bytes(&tool.result));
+                            }
+                        }
+                        Record::Process(process) => {
+                            index += 1;
+                            if expected_ids.contains(&process.result.call_id)
+                                && seen.insert(&process.result.call_id)
+                            {
+                                bytes = bytes
+                                    .saturating_add(estimate_tool_result_bytes(&process.result));
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            Record::Tool(_) | Record::Process(_) => {}
+            _ => {
+                bytes = bytes.saturating_add(estimate_record_bytes(record));
+            }
+        }
     }
     bytes.div_ceil(4)
 }
@@ -514,6 +542,105 @@ mod tests {
             })
             .collect();
         assert_eq!(fallback_texts, vec!["valid summary", "middle", "latest"]);
+    }
+
+    #[test]
+    fn compaction_boundary_splitting_tool_exchange_drops_orphan_tool_results() {
+        let turn_id = TurnId::new();
+        let c1 = ToolCall {
+            id: CallId::parse("c-split-1").unwrap(),
+            name: "tool_a".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let records = vec![
+            user_record("run tool", 1),
+            Record::Assistant(AssistantResponse {
+                turn_id,
+                attempt: 1,
+                selection: sample_selection(),
+                api_format: ApiFormat::Responses,
+                parts: vec![AssistantPart::ToolCall(c1.clone())],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: 2,
+            }),
+            Record::Tool(ToolExecution {
+                turn_id,
+                call: c1.clone(),
+                result: ToolResult {
+                    call_id: c1.id.clone(),
+                    tool_name: c1.name.clone(),
+                    status: ToolStatus::Succeeded,
+                    content: vec![ContentPart::Text {
+                        text: "orphan payload".into(),
+                    }],
+                    metadata: None,
+                },
+                created_at_ms: 3,
+            }),
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "summary across split".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: 2,
+                    fingerprint: None,
+                },
+                wait_duration_ms: 0,
+                completed_in_background: false,
+                created_at_ms: 4,
+            }),
+            user_record("middle", 5),
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "   ".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: 4,
+                    fingerprint: None,
+                },
+                wait_duration_ms: 0,
+                completed_in_background: false,
+                created_at_ms: 6,
+            }),
+            user_record("after", 7),
+        ];
+
+        let projected = project_messages(&records);
+        assert!(!projected.iter().any(|msg| {
+            msg.parts
+                .iter()
+                .any(|part| matches!(part, InputPart::ToolResult(_)))
+        }));
+        let texts: Vec<&str> = projected
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["summary across split", "middle", "after"]);
+
+        let without_orphan = vec![
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "summary across split".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: 0,
+                    fingerprint: None,
+                },
+                wait_duration_ms: 0,
+                completed_in_background: false,
+                created_at_ms: 4,
+            }),
+            user_record("middle", 5),
+            user_record("after", 7),
+        ];
+        assert_eq!(
+            estimate_context_tokens(&records, "sys"),
+            estimate_context_tokens(&without_orphan, "sys")
+        );
     }
 
     #[test]
