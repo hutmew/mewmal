@@ -151,8 +151,8 @@ impl EngineBuilder {
             deps,
             oauth_providers: self.oauth_providers,
             credential_store: self.credential_store,
-            sessions: Mutex::new(HashMap::new()),
-            session_ops: tokio::sync::Mutex::new(()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            session_ops: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 }
@@ -162,8 +162,8 @@ pub struct DefaultEngine {
     deps: Arc<EngineDeps>,
     oauth_providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
     credential_store: Option<Arc<dyn CredentialStore>>,
-    sessions: Mutex<HashMap<SessionId, Arc<SessionRuntime>>>,
-    session_ops: tokio::sync::Mutex<()>,
+    sessions: Arc<Mutex<HashMap<SessionId, Arc<SessionRuntime>>>>,
+    session_ops: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DefaultEngine {
@@ -203,78 +203,120 @@ impl Engine for DefaultEngine {
         &self,
         request: CreateSessionRequest,
     ) -> Result<Arc<dyn SessionHandle>> {
-        let _op_guard = self.session_ops.lock().await;
-        let now = self.deps.clock.now_ms();
-        let header = SessionHeader {
-            id: SessionId::new(),
-            cwd: request.cwd,
-            parent_session_id: None,
-            created_at_ms: now,
-            version: RECORD_FORMAT_VERSION,
-        };
-        let mut writer = self.store.create(header.clone()).await?;
+        let op_guard = Arc::clone(&self.session_ops).lock_owned().await;
+        let store = Arc::clone(&self.store);
+        let deps = Arc::clone(&self.deps);
+        let sessions = Arc::clone(&self.sessions);
+        let (tx, rx) = tokio::sync::oneshot::channel();
 
-        let mut config = request.config;
-        if config.selection.is_none() {
-            config.selection = self.deps.config.default_selection.clone();
-        }
-        let init_result: Result<Vec<InstructionEntry>> = async {
-            if config.read_only || config.system_prompt.is_some() {
-                writer
-                    .append(Record::Config(SessionConfigChange {
-                        system_prompt: config.system_prompt.clone(),
-                        selection: config.selection.clone(),
-                        read_only: config.read_only,
-                        created_at_ms: now,
-                    }))
-                    .await?;
-            } else if let Some(selection) = &config.selection {
-                writer
-                    .append(Record::Selection(SelectionChange {
-                        selection: selection.clone(),
-                        created_at_ms: now,
-                    }))
-                    .await?;
+        tokio::spawn(async move {
+            let now = deps.clock.now_ms();
+            let header = SessionHeader {
+                id: SessionId::new(),
+                cwd: request.cwd,
+                parent_session_id: None,
+                created_at_ms: now,
+                version: RECORD_FORMAT_VERSION,
+            };
+            let mut writer = match store.create(header.clone()).await {
+                Ok(writer) => writer,
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            };
+            if tx.is_closed() {
+                drop(writer);
+                let _ = store.delete(header.id).await;
+                return;
             }
 
-            if let Some(provider) = &self.deps.instruction_provider {
-                let entries = provider.load_initial(&header.cwd).await?;
-                let directories = collect_instruction_directories(&entries);
-                if !directories.is_empty() {
+            let mut config = request.config;
+            if config.selection.is_none() {
+                config.selection = deps.config.default_selection.clone();
+            }
+            let init_result: Result<Vec<InstructionEntry>> = async {
+                if config.read_only || config.system_prompt.is_some() {
                     writer
-                        .append(Record::Instructions(InstructionDiscovery {
-                            directories,
+                        .append(Record::Config(SessionConfigChange {
+                            system_prompt: config.system_prompt.clone(),
+                            selection: config.selection.clone(),
+                            read_only: config.read_only,
+                            created_at_ms: now,
+                        }))
+                        .await?;
+                } else if let Some(selection) = &config.selection {
+                    writer
+                        .append(Record::Selection(SelectionChange {
+                            selection: selection.clone(),
                             created_at_ms: now,
                         }))
                         .await?;
                 }
-                Ok(entries)
-            } else {
-                Ok(Vec::new())
-            }
-        }
-        .await;
 
-        let instructions = match init_result {
-            Ok(instructions) => instructions,
-            Err(err) => {
-                drop(writer);
-                let _ = self.store.delete(header.id).await;
-                return Err(err);
+                if let Some(provider) = &deps.instruction_provider {
+                    let entries = provider.load_initial(&header.cwd).await?;
+                    let directories = collect_instruction_directories(&entries);
+                    if !directories.is_empty() {
+                        writer
+                            .append(Record::Instructions(InstructionDiscovery {
+                                directories,
+                                created_at_ms: now,
+                            }))
+                            .await?;
+                    }
+                    Ok(entries)
+                } else {
+                    Ok(Vec::new())
+                }
             }
-        };
+            .await;
 
-        let runtime = Arc::new(SessionRuntime::from_writer(
-            writer,
-            config,
-            instructions,
-            Arc::clone(&self.deps),
-        ));
-        {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-            sessions.insert(header.id, Arc::clone(&runtime));
-        }
-        Ok(runtime)
+            let instructions = match init_result {
+                Ok(instructions) if !tx.is_closed() => instructions,
+                Ok(_) => {
+                    drop(writer);
+                    let _ = store.delete(header.id).await;
+                    return;
+                }
+                Err(err) => {
+                    drop(writer);
+                    let _ = store.delete(header.id).await;
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            };
+
+            let runtime = Arc::new(SessionRuntime::from_writer(
+                writer,
+                config,
+                instructions,
+                deps,
+            ));
+            let handle = Arc::clone(&runtime) as Arc<dyn SessionHandle>;
+            {
+                let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
+                active.insert(header.id, Arc::clone(&runtime));
+            }
+            if tx.send(Ok(handle)).is_err() {
+                {
+                    let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
+                    active.remove(&header.id);
+                }
+                let (_, observer_task) = runtime.close_state_and_writer(|| {}).await;
+                drop(runtime);
+                let _ = store.delete(header.id).await;
+                drop(op_guard);
+                SessionRuntime::finish_close_observers(observer_task).await;
+            }
+        });
+
+        rx.await.unwrap_or_else(|_| {
+            Err(EngineError::new(
+                ErrorCode::Internal,
+                "session creation task terminated unexpectedly",
+            ))
+        })
     }
 
     async fn resume_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {

@@ -6808,3 +6808,145 @@ fn resume_session_preserves_explicitly_cleared_selection_despite_engine_default(
         assert_eq!(err.code, ErrorCode::InvalidConfiguration);
     });
 }
+
+#[test]
+fn cancelled_read_only_create_session_deletes_incomplete_session() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+
+        struct GatedCancelCreateWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedCancelCreateWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Config(_)) {
+                    let id = self.inner.header().id;
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(id);
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedCancelCreateStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedCancelCreateStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedCancelCreateWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel::<SessionId>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let store = Arc::new(GatedCancelCreateStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(entered_tx))),
+            release: Arc::new(Mutex::new(Some(release_rx))),
+        });
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine = Arc::new(
+            EngineBuilder::new(store)
+                .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+                .with_api_adapter(adapter)
+                .build()
+                .unwrap(),
+        );
+
+        let mut create_fut = Box::pin(engine.create_session(CreateSessionRequest {
+            cwd: PathBuf::from("/workspace"),
+            config: SessionConfig {
+                system_prompt: Some("strict read-only".into()),
+                selection: Some(sample_selection("conn-a", "model-a")),
+                read_only: true,
+            },
+        }));
+
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(create_fut.as_mut().poll(cx))).await;
+        assert!(matches!(first_poll, std::task::Poll::Pending));
+
+        let session_id = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for create_session config append")
+            .expect("entered channel dropped");
+
+        drop(create_fut);
+        let _ = release_tx.send(());
+
+        let resume_err = engine
+            .resume_session(session_id)
+            .await
+            .err()
+            .expect("cancelled create_session must not leave a resumable session");
+        assert_eq!(resume_err.code, ErrorCode::NotFound);
+        assert!(
+            engine
+                .list_sessions(SessionFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
