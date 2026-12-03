@@ -1,31 +1,40 @@
+use std::collections::{HashMap, HashSet};
+
 use mewmal_core::{
-    AssistantPart, AssistantResponse, ContentPart, ImageAvailability, ModelSelection, Record,
-    ResponseStatus, ShellExecution, ToolCall, Usage,
+    AssistantPart, AssistantResponse, CallId, ContentPart, ImageAvailability, ModelSelection,
+    Record, ResponseStatus, ShellExecution, ToolCall, ToolResult, ToolStatus, Usage,
     ports::{InputMessage, InputPart, InstructionEntry, Role},
 };
 
+fn active_slice(records: &[Record]) -> (Option<&str>, &[Record]) {
+    match records.iter().rev().find_map(|record| match record {
+        Record::Compaction(compaction) => Some(compaction),
+        _ => None,
+    }) {
+        Some(compaction) => {
+            let summary = if compaction.summary.is_empty() {
+                None
+            } else {
+                Some(compaction.summary.as_str())
+            };
+            let start = compaction.boundary.covered_record_count.min(records.len());
+            (summary, &records[start..])
+        }
+        None => (None, records),
+    }
+}
+
 pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
     let mut messages = Vec::new();
-    let start_index = match records.iter().enumerate().rev().find_map(|(idx, record)| {
-        if let Record::Compaction(compaction) = record {
-            Some((idx, compaction))
-        } else {
-            None
-        }
-    }) {
-        Some((_compaction_idx, compaction)) => {
-            if !compaction.summary.is_empty() {
-                messages.push(InputMessage {
-                    role: Role::User,
-                    parts: vec![InputPart::Content(ContentPart::Text {
-                        text: compaction.summary.clone(),
-                    })],
-                });
-            }
-            compaction.boundary.covered_record_count.min(records.len())
-        }
-        None => 0,
-    };
+    let (summary, slice) = active_slice(records);
+    if let Some(text) = summary {
+        messages.push(InputMessage {
+            role: Role::User,
+            parts: vec![InputPart::Content(ContentPart::Text {
+                text: text.to_string(),
+            })],
+        });
+    }
 
     let mut pending_tool_results: Vec<InputPart> = Vec::new();
     let flush_tool_results = |pending: &mut Vec<InputPart>, out: &mut Vec<InputMessage>| {
@@ -37,7 +46,10 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
         }
     };
 
-    for record in &records[start_index..] {
+    let mut index = 0;
+    while index < slice.len() {
+        let record = &slice[index];
+        index += 1;
         if !record.is_model_visible() {
             continue;
         }
@@ -59,6 +71,23 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
             }
             Record::Assistant(assistant) => {
                 flush_tool_results(&mut pending_tool_results, &mut messages);
+                if assistant.status == ResponseStatus::Incomplete {
+                    let parts: Vec<InputPart> = assistant
+                        .parts
+                        .iter()
+                        .filter(|part| !matches!(part, AssistantPart::ToolCall(_)))
+                        .cloned()
+                        .map(InputPart::Assistant)
+                        .collect();
+                    if !parts.is_empty() {
+                        messages.push(InputMessage {
+                            role: Role::Assistant,
+                            parts,
+                        });
+                    }
+                    continue;
+                }
+
                 if !assistant.parts.is_empty() {
                     messages.push(InputMessage {
                         role: Role::Assistant,
@@ -68,6 +97,75 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                             .cloned()
                             .map(InputPart::Assistant)
                             .collect(),
+                    });
+                }
+
+                let expected_calls: Vec<&ToolCall> = assistant
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        AssistantPart::ToolCall(call) => Some(call),
+                        _ => None,
+                    })
+                    .collect();
+
+                if !expected_calls.is_empty() {
+                    let expected_ids: HashSet<&CallId> =
+                        expected_calls.iter().map(|call| &call.id).collect();
+                    let mut matched: HashMap<&CallId, &ToolResult> = HashMap::new();
+                    let mut extra: Vec<&ToolResult> = Vec::new();
+
+                    while index < slice.len() {
+                        let next = &slice[index];
+                        if !next.is_model_visible() {
+                            index += 1;
+                            continue;
+                        }
+                        match next {
+                            Record::Tool(tool) => {
+                                index += 1;
+                                if expected_ids.contains(&tool.result.call_id) {
+                                    matched.entry(&tool.result.call_id).or_insert(&tool.result);
+                                } else {
+                                    extra.push(&tool.result);
+                                }
+                            }
+                            Record::Process(process) => {
+                                index += 1;
+                                if expected_ids.contains(&process.result.call_id) {
+                                    matched
+                                        .entry(&process.result.call_id)
+                                        .or_insert(&process.result);
+                                } else {
+                                    extra.push(&process.result);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+
+                    let mut result_parts = Vec::with_capacity(expected_calls.len() + extra.len());
+                    for call in expected_calls {
+                        if let Some(actual) = matched.get(&call.id) {
+                            result_parts.push(InputPart::ToolResult((*actual).clone()));
+                        } else {
+                            result_parts.push(InputPart::ToolResult(ToolResult {
+                                call_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                status: ToolStatus::Interrupted,
+                                content: vec![ContentPart::Text {
+                                    text: "tool execution did not complete".into(),
+                                }],
+                                metadata: None,
+                            }));
+                        }
+                    }
+                    for other in extra {
+                        result_parts.push(InputPart::ToolResult(other.clone()));
+                    }
+                    messages.push(InputMessage {
+                        role: Role::User,
+                        parts: result_parts,
                     });
                 }
             }
@@ -155,42 +253,67 @@ pub(crate) fn compute_total_usage(records: &[Record]) -> Usage {
 
 pub(crate) fn estimate_context_tokens(records: &[Record], system_prompt: &str) -> u64 {
     let mut bytes: u64 = system_prompt.len() as u64;
-    for message in project_messages(records) {
-        for part in &message.parts {
-            bytes = bytes.saturating_add(estimate_input_part_bytes(part));
+    let (summary, slice) = active_slice(records);
+    if let Some(text) = summary {
+        bytes = bytes.saturating_add(text.len() as u64);
+    }
+    for record in slice {
+        if !record.is_model_visible() {
+            continue;
         }
+        bytes = bytes.saturating_add(estimate_record_bytes(record));
     }
     bytes.div_ceil(4)
 }
 
-fn estimate_input_part_bytes(part: &InputPart) -> u64 {
+fn estimate_record_bytes(record: &Record) -> u64 {
+    match record {
+        Record::User(user) => user.parts.iter().fold(0u64, |acc, part| {
+            acc.saturating_add(estimate_content_part_bytes(part))
+        }),
+        Record::Assistant(assistant) => assistant
+            .parts
+            .iter()
+            .filter(|part| {
+                assistant.status != ResponseStatus::Incomplete
+                    || !matches!(part, AssistantPart::ToolCall(_))
+            })
+            .fold(0u64, |acc, part| {
+                acc.saturating_add(estimate_assistant_part_bytes(part))
+            }),
+        Record::Tool(tool) => estimate_tool_result_bytes(&tool.result),
+        Record::Process(process) => estimate_tool_result_bytes(&process.result),
+        Record::Shell(shell) => format_shell_execution(shell).len() as u64,
+        _ => 0,
+    }
+}
+
+fn estimate_assistant_part_bytes(part: &AssistantPart) -> u64 {
     match part {
-        InputPart::Content(content) => estimate_content_part_bytes(content),
-        InputPart::Assistant(assistant) => match assistant {
-            AssistantPart::Text { text, .. } => text.len() as u64,
-            AssistantPart::Reasoning { summary, .. } => {
-                summary.as_ref().map_or(0, |text| text.len() as u64)
-            }
-            AssistantPart::ToolCall(call) => {
-                let args_len = serde_json::to_string(&call.arguments).map_or(0, |s| s.len()) as u64;
-                (call.name.len() as u64).saturating_add(args_len)
-            }
-            AssistantPart::Opaque { provider_state } => {
-                serde_json::to_string(&provider_state.data).map_or(0, |s| s.len()) as u64
-            }
-        },
-        InputPart::ToolResult(result) => {
-            let mut total = result.tool_name.len() as u64;
-            for content in &result.content {
-                total = total.saturating_add(estimate_content_part_bytes(content));
-            }
-            if let Some(metadata) = &result.metadata {
-                let meta_len = serde_json::to_string(metadata).map_or(0, |s| s.len()) as u64;
-                total = total.saturating_add(meta_len);
-            }
-            total
+        AssistantPart::Text { text, .. } => text.len() as u64,
+        AssistantPart::Reasoning { summary, .. } => {
+            summary.as_ref().map_or(0, |text| text.len() as u64)
+        }
+        AssistantPart::ToolCall(call) => {
+            let args_len = serde_json::to_string(&call.arguments).map_or(0, |s| s.len()) as u64;
+            (call.name.len() as u64).saturating_add(args_len)
+        }
+        AssistantPart::Opaque { provider_state } => {
+            serde_json::to_string(&provider_state.data).map_or(0, |s| s.len()) as u64
         }
     }
+}
+
+fn estimate_tool_result_bytes(result: &ToolResult) -> u64 {
+    let mut total = result.tool_name.len() as u64;
+    for content in &result.content {
+        total = total.saturating_add(estimate_content_part_bytes(content));
+    }
+    if let Some(metadata) = &result.metadata {
+        let meta_len = serde_json::to_string(metadata).map_or(0, |s| s.len()) as u64;
+        total = total.saturating_add(meta_len);
+    }
+    total
 }
 
 fn estimate_content_part_bytes(part: &ContentPart) -> u64 {
@@ -232,6 +355,10 @@ pub(crate) fn extract_completed_tool_calls(response: &AssistantResponse) -> Vec<
         .collect()
 }
 
+pub(crate) fn parts_contain_images(parts: &[ContentPart]) -> bool {
+    parts.iter().any(is_available_image)
+}
+
 pub(crate) fn messages_contain_images(messages: &[InputMessage]) -> bool {
     messages.iter().any(|message| {
         message.parts.iter().any(|part| match part {
@@ -252,17 +379,21 @@ fn is_available_image(part: &ContentPart) -> bool {
     )
 }
 
+pub(crate) fn is_counted_message(record: &Record) -> bool {
+    match record {
+        Record::User(_) => true,
+        Record::Assistant(response) => matches!(
+            response.status,
+            ResponseStatus::Completed | ResponseStatus::Incomplete
+        ),
+        _ => false,
+    }
+}
+
 pub(crate) fn count_messages(records: &[Record]) -> usize {
     records
         .iter()
-        .filter(|record| match record {
-            Record::User(_) => true,
-            Record::Assistant(response) => matches!(
-                response.status,
-                ResponseStatus::Completed | ResponseStatus::Incomplete
-            ),
-            _ => false,
-        })
+        .filter(|record| is_counted_message(record))
         .count()
 }
 
@@ -270,8 +401,9 @@ pub(crate) fn count_messages(records: &[Record]) -> usize {
 mod tests {
     use mewmal_core::{
         ApiFormat, CompactionBoundary, CompactionId, CompactionRecord, ConnectionId, ModelId,
-        RequestOptions, TurnId, UsageArchive, UserMessage,
+        RequestOptions, ToolExecution, TurnId, UsageArchive, UserMessage,
     };
+    use serde_json::json;
 
     use super::*;
 
@@ -281,6 +413,14 @@ mod tests {
             parts: vec![ContentPart::Text { text: text.into() }],
             created_at_ms: ts,
         })
+    }
+
+    fn sample_selection() -> ModelSelection {
+        ModelSelection {
+            connection_id: ConnectionId::parse("conn-a").unwrap(),
+            model_id: ModelId::parse("model-a").unwrap(),
+            options: RequestOptions::default(),
+        }
     }
 
     #[test]
@@ -315,12 +455,110 @@ mod tests {
     }
 
     #[test]
-    fn total_usage_accumulates_archives_assistants_and_compaction_attempts() {
-        let selection = ModelSelection {
-            connection_id: ConnectionId::parse("conn-a").unwrap(),
-            model_id: ModelId::parse("model-a").unwrap(),
-            options: RequestOptions::default(),
+    fn unresolved_and_partial_tool_calls_receive_synthetic_interrupted_results() {
+        let turn_id = TurnId::new();
+        let c1 = ToolCall {
+            id: CallId::parse("c1").unwrap(),
+            name: "tool_a".into(),
+            arguments: json!({}),
+            provider_state: None,
         };
+        let c2 = ToolCall {
+            id: CallId::parse("c2").unwrap(),
+            name: "tool_b".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let records = vec![
+            user_record("run tools", 1),
+            Record::Assistant(AssistantResponse {
+                turn_id,
+                attempt: 1,
+                selection: sample_selection(),
+                api_format: ApiFormat::Responses,
+                parts: vec![
+                    AssistantPart::ToolCall(c1.clone()),
+                    AssistantPart::ToolCall(c2.clone()),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: 2,
+            }),
+            Record::Tool(ToolExecution {
+                turn_id,
+                call: c1.clone(),
+                result: ToolResult {
+                    call_id: c1.id.clone(),
+                    tool_name: c1.name.clone(),
+                    status: ToolStatus::Succeeded,
+                    content: vec![ContentPart::Text { text: "ok".into() }],
+                    metadata: None,
+                },
+                created_at_ms: 3,
+            }),
+            user_record("follow up", 4),
+        ];
+
+        let projected = project_messages(&records);
+        assert_eq!(projected.len(), 4);
+        assert_eq!(projected[2].role, Role::User);
+        assert_eq!(projected[2].parts.len(), 2);
+        assert!(matches!(
+            &projected[2].parts[0],
+            InputPart::ToolResult(r) if r.call_id == c1.id && r.status == ToolStatus::Succeeded
+        ));
+        assert!(matches!(
+            &projected[2].parts[1],
+            InputPart::ToolResult(r) if r.call_id == c2.id && r.status == ToolStatus::Interrupted
+        ));
+    }
+
+    #[test]
+    fn incomplete_assistant_tool_calls_are_omitted_from_projection() {
+        let turn_id = TurnId::new();
+        let c1 = ToolCall {
+            id: CallId::parse("c-partial").unwrap(),
+            name: "tool_a".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let records = vec![
+            user_record("go", 1),
+            Record::Assistant(AssistantResponse {
+                turn_id,
+                attempt: 1,
+                selection: sample_selection(),
+                api_format: ApiFormat::Responses,
+                parts: vec![
+                    AssistantPart::Text {
+                        text: "partial text".into(),
+                        provider_state: None,
+                    },
+                    AssistantPart::ToolCall(c1),
+                ],
+                status: ResponseStatus::Incomplete,
+                reason: Some("max_output_tokens".into()),
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: 2,
+            }),
+            user_record("continue", 3),
+        ];
+
+        let projected = project_messages(&records);
+        assert_eq!(projected.len(), 3);
+        assert_eq!(projected[1].parts.len(), 1);
+        assert!(matches!(
+            &projected[1].parts[0],
+            InputPart::Assistant(AssistantPart::Text { text, .. }) if text == "partial text"
+        ));
+    }
+
+    #[test]
+    fn total_usage_accumulates_archives_assistants_and_compaction_attempts() {
+        let selection = sample_selection();
         let records = vec![
             Record::UsageArchive(UsageArchive {
                 usage: Usage {

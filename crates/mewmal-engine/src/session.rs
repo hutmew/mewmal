@@ -27,7 +27,7 @@ use crate::locks::ResourceLockTable;
 use crate::projection;
 use crate::race_cancel;
 use crate::tools::{
-    BatchOutcome, ToolBatchContext, ToolRuntimeBridge, collect_tool_definitions,
+    BatchOutcome, CollectedTools, ToolBatchContext, ToolRuntimeBridge, collect_tool_definitions,
     collect_tool_instructions, execute_tool_batch,
 };
 
@@ -83,6 +83,23 @@ impl Drop for ConfiguringGuard<'_> {
                 core.lifecycle = TurnLifecycle::Idle;
             }
         }
+    }
+}
+
+struct TurnExitGuard {
+    inner: Arc<SessionInner>,
+    turn_id: TurnId,
+    generation: u64,
+}
+
+impl Drop for TurnExitGuard {
+    fn drop(&mut self) {
+        self.inner.finish_turn_if_active(
+            self.turn_id,
+            self.generation,
+            TurnFinishReason::Interrupted,
+            None,
+        );
     }
 }
 
@@ -176,7 +193,7 @@ impl SessionRuntime {
         }
     }
 
-    pub(crate) async fn close(&self) -> Result<()> {
+    pub(crate) async fn close_state_and_writer(&self) -> (Result<()>, Option<JoinHandle<()>>) {
         {
             let core = self
                 .inner
@@ -197,7 +214,7 @@ impl SessionRuntime {
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
                 if matches!(core.lifecycle, TurnLifecycle::Closed) {
-                    return Ok(());
+                    return (Ok(()), None);
                 }
                 let previous = std::mem::replace(&mut core.lifecycle, TurnLifecycle::Closed);
                 core.generation = core.generation.saturating_add(1);
@@ -227,10 +244,16 @@ impl SessionRuntime {
         if let Some(handle) = active_task {
             handle.abort();
         }
-        if let Some(handle) = self.inner.observer_task.lock().await.take() {
+        let observer_task = self.inner.observer_task.lock().await.take();
+        (flush_result, observer_task)
+    }
+
+    pub(crate) async fn finish_close_observers(observer_task: Option<JoinHandle<()>>) {
+        if let Some(handle) = observer_task
+            && tokio::task::try_id() != Some(handle.id())
+        {
             let _ = handle.await;
         }
-        flush_result
     }
 }
 
@@ -367,6 +390,9 @@ impl SessionInner {
             return;
         }
         core.lifecycle = TurnLifecycle::Idle;
+        if matches!(reason, TurnFinishReason::Interrupted) {
+            core.generation = core.generation.saturating_add(1);
+        }
         core.interactions.cancel_generation(expected_generation);
         core.events.emit(
             Some(self.id),
@@ -463,9 +489,11 @@ impl SessionInner {
         let updated_metadata = {
             let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
             let record_ts = record.created_at_ms();
+            if projection::is_counted_message(&record) {
+                core.metadata.message_count = core.metadata.message_count.saturating_add(1);
+            }
             core.records.push(record.clone());
             core.metadata.updated_at_ms = core.metadata.updated_at_ms.max(record_ts);
-            core.metadata.message_count = projection::count_messages(&core.records);
             let now = self.deps.clock.now_ms();
             core.events.emit(
                 Some(self.id),
@@ -480,30 +508,10 @@ impl SessionInner {
             core.metadata.clone()
         };
 
-        writer.update_metadata(updated_metadata).await?;
+        if let Err(err) = writer.update_metadata(updated_metadata).await {
+            let _ = self.emit_fenced(expected_generation, EngineEvent::Warning { error: err });
+        }
         Ok(true)
-    }
-
-    async fn persist_steers(
-        &self,
-        turn_id: TurnId,
-        generation: u64,
-        steers: Vec<TurnInput>,
-    ) -> Result<bool> {
-        if steers.is_empty() {
-            return Ok(true);
-        }
-        for steer in steers {
-            let record = Record::User(UserMessage {
-                turn_id,
-                parts: steer.parts,
-                created_at_ms: self.deps.clock.now_ms(),
-            });
-            if !self.persist_record_fenced(generation, record, None).await? {
-                return Ok(false);
-            }
-        }
-        Ok(self.emit_fenced(generation, EngineEvent::SteerApplied { turn_id }))
     }
 
     async fn run_turn(
@@ -513,31 +521,18 @@ impl SessionInner {
         input: TurnInput,
         cancel: CancellationToken,
     ) {
+        let _exit_guard = TurnExitGuard {
+            inner: Arc::clone(&self),
+            turn_id,
+            generation,
+        };
+
         if !self.emit_fenced(generation, EngineEvent::TurnStarted { turn_id }) {
             return;
         }
 
-        let user_record = Record::User(UserMessage {
-            turn_id,
-            parts: input.parts,
-            created_at_ms: self.deps.clock.now_ms(),
-        });
-        match self
-            .persist_record_fenced(generation, user_record, None)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(err) => {
-                self.finish_turn_if_active(
-                    turn_id,
-                    generation,
-                    TurnFinishReason::Failed,
-                    Some(err),
-                );
-                return;
-            }
-        }
+        let mut pending_inputs = vec![input];
+        let mut pending_from_steer = false;
 
         for _step in 0..self.deps.config.max_turn_steps {
             if cancel.is_cancelled() || !self.is_generation_active(generation) {
@@ -570,15 +565,7 @@ impl SessionInner {
                     require_tool_call: false,
                 };
                 match race_cancel(&cancel, catalog.resolve(&query)).await {
-                    None => {
-                        self.finish_turn_if_active(
-                            turn_id,
-                            generation,
-                            TurnFinishReason::Interrupted,
-                            None,
-                        );
-                        return;
-                    }
+                    None => return,
                     Some(Ok(models)) => select_resolved_model(
                         &models,
                         &step.selection.model_id,
@@ -621,11 +608,14 @@ impl SessionInner {
                 return;
             };
 
-            let messages = projection::project_messages(&step.records);
+            let mut messages = projection::project_messages(&step.records);
 
             if let Some(cap) = capabilities {
+                let pending_has_images = pending_inputs
+                    .iter()
+                    .any(|item| projection::parts_contain_images(&item.parts));
                 if cap.image_input == ImageInputSupport::Unsupported
-                    && projection::messages_contain_images(&messages)
+                    && (projection::messages_contain_images(&messages) || pending_has_images)
                 {
                     let err = EngineError::new(
                         ErrorCode::UnsupportedCapability,
@@ -660,6 +650,49 @@ impl SessionInner {
                 }
             }
 
+            if !pending_inputs.is_empty() {
+                let to_persist = std::mem::take(&mut pending_inputs);
+                let was_steer = std::mem::take(&mut pending_from_steer);
+                for user_input in to_persist {
+                    let parts = user_input.parts;
+                    let user_record = Record::User(UserMessage {
+                        turn_id,
+                        parts: parts.clone(),
+                        created_at_ms: self.deps.clock.now_ms(),
+                    });
+                    match self
+                        .persist_record_fenced(generation, user_record, None)
+                        .await
+                    {
+                        Ok(true) => {
+                            if !parts.is_empty() {
+                                messages.push(mewmal_core::ports::InputMessage {
+                                    role: mewmal_core::ports::Role::User,
+                                    parts: parts
+                                        .into_iter()
+                                        .map(mewmal_core::ports::InputPart::Content)
+                                        .collect(),
+                                });
+                            }
+                        }
+                        Ok(false) => return,
+                        Err(err) => {
+                            self.finish_turn_if_active(
+                                turn_id,
+                                generation,
+                                TurnFinishReason::Failed,
+                                Some(err),
+                            );
+                            return;
+                        }
+                    }
+                }
+                if was_steer && !self.emit_fenced(generation, EngineEvent::SteerApplied { turn_id })
+                {
+                    return;
+                }
+            }
+
             let tool_ctx = ToolContext {
                 session_id: self.id,
                 turn_id,
@@ -668,23 +701,15 @@ impl SessionInner {
                 env: Arc::clone(&self.deps.execution_env),
             };
             let allow_tools = capabilities.is_none_or(|cap| cap.tool_call);
-            let (tools, tool_instructions) = if allow_tools {
-                let definitions = match race_cancel(
+            let (collected_tools, tool_instructions) = if allow_tools {
+                let collected = match race_cancel(
                     &cancel,
                     collect_tool_definitions(&self.deps.tool_providers, &tool_ctx),
                 )
                 .await
                 {
-                    None => {
-                        self.finish_turn_if_active(
-                            turn_id,
-                            generation,
-                            TurnFinishReason::Interrupted,
-                            None,
-                        );
-                        return;
-                    }
-                    Some(Ok(defs)) => defs,
+                    None => return,
+                    Some(Ok(collected)) => collected,
                     Some(Err(err)) => {
                         self.finish_turn_if_active(
                             turn_id,
@@ -701,15 +726,7 @@ impl SessionInner {
                 )
                 .await
                 {
-                    None => {
-                        self.finish_turn_if_active(
-                            turn_id,
-                            generation,
-                            TurnFinishReason::Interrupted,
-                            None,
-                        );
-                        return;
-                    }
+                    None => return,
                     Some(Ok(insts)) => insts,
                     Some(Err(err)) => {
                         self.finish_turn_if_active(
@@ -721,9 +738,15 @@ impl SessionInner {
                         return;
                     }
                 };
-                (definitions, instructions)
+                (collected, instructions)
             } else {
-                (Vec::new(), Vec::new())
+                (
+                    CollectedTools {
+                        definitions: Vec::new(),
+                        owners: HashMap::new(),
+                    },
+                    Vec::new(),
+                )
             };
 
             let system_prompt = projection::compose_system_prompt(
@@ -739,7 +762,7 @@ impl SessionInner {
                 model: step.selection.model_id.clone(),
                 system_prompt,
                 messages,
-                tools,
+                tools: collected_tools.definitions,
                 reasoning_method: capabilities
                     .map(|cap| cap.reasoning.method)
                     .unwrap_or_default(),
@@ -755,6 +778,7 @@ impl SessionInner {
                 api_format,
                 adapter: &adapter,
                 request: &request,
+                allow_tools,
             };
             let response = match self.generate_with_retries(&gen_params, &cancel).await {
                 GenerationAttempt::Succeeded(response) => *response,
@@ -790,7 +814,11 @@ impl SessionInner {
                 ResponseStatus::Completed | ResponseStatus::Incomplete => {}
             }
 
-            let tool_calls = projection::extract_completed_tool_calls(&response);
+            let tool_calls = if allow_tools {
+                projection::extract_completed_tool_calls(&response)
+            } else {
+                Vec::new()
+            };
             if !tool_calls.is_empty() {
                 let history_snapshot = {
                     let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
@@ -800,7 +828,7 @@ impl SessionInner {
                     core.records.clone()
                 };
                 let batch_ctx = ToolBatchContext {
-                    providers: self.deps.tool_providers.clone(),
+                    advertised_tools: collected_tools.owners,
                     approval_policy: Arc::clone(&self.deps.approval_policy),
                     locks: Arc::clone(&self.locks),
                     tool_ctx,
@@ -815,15 +843,7 @@ impl SessionInner {
                 };
 
                 match execute_tool_batch(tool_calls, batch_ctx).await {
-                    BatchOutcome::Cancelled => {
-                        self.finish_turn_if_active(
-                            turn_id,
-                            generation,
-                            TurnFinishReason::Interrupted,
-                            None,
-                        );
-                        return;
-                    }
+                    BatchOutcome::Cancelled => return,
                     BatchOutcome::Failed(err) => {
                         self.finish_turn_if_active(
                             turn_id,
@@ -885,36 +905,18 @@ impl SessionInner {
                 }
 
                 let steers = self.take_queued_steers(turn_id, generation);
-                match self.persist_steers(turn_id, generation, steers).await {
-                    Ok(true) => continue,
-                    Ok(false) => return,
-                    Err(err) => {
-                        self.finish_turn_if_active(
-                            turn_id,
-                            generation,
-                            TurnFinishReason::Failed,
-                            Some(err),
-                        );
-                        return;
-                    }
+                if !steers.is_empty() {
+                    pending_inputs = steers;
+                    pending_from_steer = true;
                 }
+                continue;
             }
 
             match self.drain_steer_or_finish_completed(turn_id, generation) {
                 PostStepAction::DrainSteer(steers) => {
-                    match self.persist_steers(turn_id, generation, steers).await {
-                        Ok(true) => continue,
-                        Ok(false) => return,
-                        Err(err) => {
-                            self.finish_turn_if_active(
-                                turn_id,
-                                generation,
-                                TurnFinishReason::Failed,
-                                Some(err),
-                            );
-                            return;
-                        }
-                    }
+                    pending_inputs = steers;
+                    pending_from_steer = true;
+                    continue;
                 }
                 PostStepAction::Finished | PostStepAction::Superseded => return,
             }
@@ -977,6 +979,60 @@ impl SessionInner {
                     return GenerationAttempt::Terminal;
                 }
                 Some(Ok(outcome)) => {
+                    let unexpected_tool_calls = !params.allow_tools
+                        && outcome.status == ResponseStatus::Completed
+                        && outcome
+                            .parts
+                            .iter()
+                            .any(|part| matches!(part, mewmal_core::AssistantPart::ToolCall(_)));
+                    if unexpected_tool_calls {
+                        let err = EngineError::new(
+                            ErrorCode::ProtocolError,
+                            "model emitted tool calls despite tool_call capability being disabled",
+                        )
+                        .with_detail("model_id", params.selection.model_id.as_str());
+                        let failed = AssistantResponse {
+                            turn_id,
+                            attempt,
+                            selection: params.selection.clone(),
+                            api_format: params.api_format,
+                            parts: Vec::new(),
+                            status: ResponseStatus::Failed,
+                            reason: Some(err.message.clone()),
+                            usage: outcome.usage,
+                            effective_service_tier: outcome.effective_service_tier,
+                            created_at_ms: self.deps.clock.now_ms(),
+                        };
+                        match self
+                            .persist_record_fenced(
+                                generation,
+                                Record::Assistant(failed.clone()),
+                                Some(EngineEvent::AttemptFinished {
+                                    response: Box::new(failed),
+                                }),
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                self.finish_turn_if_active(
+                                    turn_id,
+                                    generation,
+                                    TurnFinishReason::Failed,
+                                    Some(err),
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(store_err) => {
+                                self.finish_turn_if_active(
+                                    turn_id,
+                                    generation,
+                                    TurnFinishReason::Failed,
+                                    Some(store_err),
+                                );
+                            }
+                        }
+                        return GenerationAttempt::Terminal;
+                    }
                     let response = AssistantResponse {
                         turn_id,
                         attempt,
@@ -1124,6 +1180,7 @@ struct GenerationParams<'a> {
     api_format: ApiFormat,
     adapter: &'a Arc<dyn ApiAdapter>,
     request: &'a PreparedRequest,
+    allow_tools: bool,
 }
 
 fn select_resolved_model(
@@ -1131,16 +1188,20 @@ fn select_resolved_model(
     model_id: &ModelId,
     provider_id: Option<&ProviderId>,
 ) -> Option<ResolvedModel> {
-    if let Some(exact) = models.iter().find(|candidate| {
-        candidate.model.id == *model_id
-            && (provider_id.is_none() || candidate.provider_id.as_ref() == provider_id)
-    }) {
-        return Some(exact.clone());
+    if let Some(pid) = provider_id {
+        if let Some(exact) = models.iter().find(|candidate| {
+            candidate.model.id == *model_id && candidate.provider_id.as_ref() == Some(pid)
+        }) {
+            return Some(exact.clone());
+        }
+        return models
+            .iter()
+            .find(|candidate| candidate.model.id == *model_id && candidate.provider_id.is_none())
+            .cloned();
     }
     models
         .iter()
         .find(|candidate| candidate.model.id == *model_id)
-        .or_else(|| models.first())
         .cloned()
 }
 
@@ -1193,7 +1254,7 @@ impl SessionHandle for SessionRuntime {
             .core
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        Ok(core.events.subscribe(after_seq))
+        core.events.subscribe(after_seq)
     }
 
     async fn submit_turn(&self, input: TurnInput) -> Result<TurnId> {
@@ -1321,7 +1382,7 @@ impl SessionHandle for SessionRuntime {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        {
+        let target_turn = {
             let core = self
                 .inner
                 .core
@@ -1337,9 +1398,10 @@ impl SessionHandle for SessionRuntime {
                 }
                 TurnLifecycle::Running(active) => {
                     active.cancel.cancel();
+                    active.turn_id
                 }
             }
-        }
+        };
 
         let _writer = self.inner.writer.lock().await;
         let mut core = self
@@ -1353,6 +1415,7 @@ impl SessionHandle for SessionRuntime {
                 ErrorCode::InvalidState,
                 "session is closed",
             )),
+            TurnLifecycle::Running(active) if active.turn_id != target_turn => Ok(()),
             TurnLifecycle::Running(_) => {
                 let previous = std::mem::replace(&mut core.lifecycle, TurnLifecycle::Idle);
                 let TurnLifecycle::Running(active) = previous else {
@@ -1502,8 +1565,21 @@ impl SessionHandle for SessionRuntime {
             }
         };
 
-        if let Some(metadata) = updated_metadata {
-            writer.update_metadata(metadata).await?;
+        if let Some(metadata) = updated_metadata
+            && let Err(err) = writer.update_metadata(metadata).await
+        {
+            let mut core = self
+                .inner
+                .core
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                core.events.emit(
+                    Some(self.inner.id),
+                    self.inner.deps.clock.now_ms(),
+                    EngineEvent::Warning { error: err },
+                );
+            }
         }
         Ok(())
     }

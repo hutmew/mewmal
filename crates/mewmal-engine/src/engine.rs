@@ -315,16 +315,20 @@ impl Engine for DefaultEngine {
     }
 
     async fn close_session(&self, session_id: SessionId) -> Result<()> {
-        let _op_guard = self.session_ops.lock().await;
-        let runtime = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-            sessions.remove(&session_id)
-        }
-        .ok_or_else(|| {
-            EngineError::new(ErrorCode::NotFound, "session is not active")
-                .with_detail("session_id", session_id.to_string())
-        })?;
-        runtime.close().await
+        let (flush_result, observer_task) = {
+            let _op_guard = self.session_ops.lock().await;
+            let runtime = {
+                let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+                sessions.remove(&session_id)
+            }
+            .ok_or_else(|| {
+                EngineError::new(ErrorCode::NotFound, "session is not active")
+                    .with_detail("session_id", session_id.to_string())
+            })?;
+            runtime.close_state_and_writer().await
+        };
+        SessionRuntime::finish_close_observers(observer_task).await;
+        flush_result
     }
 
     async fn start_auth_flow(

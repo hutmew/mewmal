@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,8 +30,13 @@ pub(crate) trait ToolRuntimeBridge: Send + Sync {
     ) -> Result<InteractionResponse>;
 }
 
+pub(crate) struct CollectedTools {
+    pub definitions: Vec<ToolDefinition>,
+    pub owners: HashMap<String, Arc<dyn ToolProvider>>,
+}
+
 pub(crate) struct ToolBatchContext {
-    pub providers: Vec<Arc<dyn ToolProvider>>,
+    pub advertised_tools: HashMap<String, Arc<dyn ToolProvider>>,
     pub approval_policy: Arc<dyn ApprovalPolicy>,
     pub locks: Arc<ResourceLockTable>,
     pub tool_ctx: ToolContext,
@@ -77,17 +82,21 @@ impl ToolOutputSink for FencedToolOutputSink {
 pub(crate) async fn collect_tool_definitions(
     providers: &[Arc<dyn ToolProvider>],
     ctx: &ToolContext,
-) -> Result<Vec<ToolDefinition>> {
-    let mut seen = HashSet::new();
+) -> Result<CollectedTools> {
+    let mut owners = HashMap::new();
     let mut definitions = Vec::new();
     for provider in providers {
         for def in provider.definitions(ctx).await? {
-            if seen.insert(def.name.clone()) {
+            if !owners.contains_key(&def.name) {
+                owners.insert(def.name.clone(), Arc::clone(provider));
                 definitions.push(def);
             }
         }
     }
-    Ok(definitions)
+    Ok(CollectedTools {
+        definitions,
+        owners,
+    })
 }
 
 pub(crate) async fn collect_tool_instructions(
@@ -105,17 +114,15 @@ pub(crate) async fn collect_tool_instructions(
     Ok(instructions)
 }
 
-async fn resolve_tool(
-    providers: &[Arc<dyn ToolProvider>],
+async fn resolve_advertised_tool(
+    advertised_tools: &HashMap<String, Arc<dyn ToolProvider>>,
     name: &str,
     ctx: &ToolContext,
 ) -> Result<Option<Arc<dyn Tool>>> {
-    for provider in providers {
-        if let Some(tool) = provider.resolve(name, ctx).await? {
-            return Ok(Some(tool));
-        }
-    }
-    Ok(None)
+    let Some(provider) = advertised_tools.get(name) else {
+        return Ok(None);
+    };
+    provider.resolve(name, ctx).await
 }
 
 pub(crate) async fn execute_tool_batch(
@@ -175,7 +182,7 @@ async fn execute_single_call(
 
     let tool = match race_cancel(
         &ctx.cancel,
-        resolve_tool(&ctx.providers, &call.name, &ctx.tool_ctx),
+        resolve_advertised_tool(&ctx.advertised_tools, &call.name, &ctx.tool_ctx),
     )
     .await
     {

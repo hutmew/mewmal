@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_core::Stream;
-use mewmal_core::{BoxEventStream, EngineEvent, EventEnvelope, SessionId, ports::SessionObserver};
+use mewmal_core::{
+    BoxEventStream, EngineError, EngineEvent, ErrorCode, EventEnvelope, Result, SessionId,
+    ports::SessionObserver,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -12,8 +15,8 @@ pub(crate) struct EventHub {
     next_seq: u64,
     capacity: usize,
     buffer: VecDeque<EventEnvelope>,
-    subscribers: Vec<mpsc::UnboundedSender<EventEnvelope>>,
-    observer_tx: Option<mpsc::UnboundedSender<EventEnvelope>>,
+    subscribers: Vec<mpsc::Sender<EventEnvelope>>,
+    observer_tx: Option<mpsc::Sender<EventEnvelope>>,
     closed: bool,
 }
 
@@ -26,7 +29,7 @@ impl EventHub {
         let (observer_tx, observer_task) = if observers.is_empty() {
             (None, None)
         } else {
-            let (tx, mut rx) = mpsc::unbounded_channel::<EventEnvelope>();
+            let (tx, mut rx) = mpsc::channel::<EventEnvelope>(capacity);
             let handle = tokio::spawn(async move {
                 while let Some(envelope) = rx.recv().await {
                     for observer in &observers {
@@ -67,14 +70,37 @@ impl EventHub {
         }
         self.buffer.push_back(envelope.clone());
         self.subscribers
-            .retain(|tx| tx.send(envelope.clone()).is_ok());
+            .retain(|tx| tx.try_send(envelope.clone()).is_ok());
         if let Some(tx) = &self.observer_tx {
-            let _ = tx.send(envelope.clone());
+            let _ = tx.try_send(envelope.clone());
         }
         envelope
     }
 
-    pub(crate) fn subscribe(&mut self, after_seq: Option<u64>) -> BoxEventStream {
+    pub(crate) fn subscribe(&mut self, after_seq: Option<u64>) -> Result<BoxEventStream> {
+        let current_seq = self.current_seq();
+        if let Some(cursor) = after_seq {
+            if cursor > current_seq {
+                return Err(EngineError::new(
+                    ErrorCode::InvalidState,
+                    "event cursor is ahead of current session sequence; fetch a fresh snapshot",
+                )
+                .with_detail("after_seq", cursor)
+                .with_detail("current_seq", current_seq));
+            }
+            if let Some(first) = self.buffer.front()
+                && cursor.saturating_add(1) < first.seq
+            {
+                return Err(EngineError::new(
+                    ErrorCode::InvalidState,
+                    "event cursor predates retained replay buffer; fetch a fresh snapshot",
+                )
+                .with_detail("after_seq", cursor)
+                .with_detail("earliest_seq", first.seq)
+                .with_detail("current_seq", current_seq));
+            }
+        }
+
         let cutoff = after_seq.unwrap_or(0);
         let replay: VecDeque<EventEnvelope> = self
             .buffer
@@ -83,16 +109,16 @@ impl EventHub {
             .cloned()
             .collect();
         let last_emitted_seq = replay.back().map(|envelope| envelope.seq).unwrap_or(cutoff);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(self.capacity);
         if !self.closed {
             self.subscribers.push(tx);
         }
 
-        Box::pin(EventStream {
+        Ok(Box::pin(EventStream {
             replay,
             live: rx,
             last_emitted_seq,
-        })
+        }))
     }
 
     pub(crate) fn current_seq(&self) -> u64 {
@@ -108,7 +134,7 @@ impl EventHub {
 
 struct EventStream {
     replay: VecDeque<EventEnvelope>,
-    live: mpsc::UnboundedReceiver<EventEnvelope>,
+    live: mpsc::Receiver<EventEnvelope>,
     last_emitted_seq: u64,
 }
 
@@ -134,5 +160,76 @@ impl Stream for EventStream {
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mewmal_core::TurnId;
+
+    use super::*;
+
+    #[test]
+    fn lagged_subscriber_disconnects_cleanly_without_unbounded_growth() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut hub, _) = EventHub::new(2, Vec::new());
+            let mut stream = hub.subscribe(None).unwrap();
+            let session_id = SessionId::new();
+
+            for i in 0..5 {
+                hub.emit(
+                    Some(session_id),
+                    i,
+                    EngineEvent::TurnStarted {
+                        turn_id: TurnId::new(),
+                    },
+                );
+            }
+
+            let mut received = Vec::new();
+            while let Some(envelope) =
+                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+            {
+                received.push(envelope.seq);
+            }
+            assert_eq!(received, vec![1, 2]);
+        });
+    }
+
+    #[test]
+    fn subscribe_rejects_cursors_ahead_of_seq_or_evicted_from_buffer() {
+        let (mut hub, _) = EventHub::new(2, Vec::new());
+        let session_id = SessionId::new();
+
+        assert!(hub.subscribe(Some(0)).is_ok());
+        assert_eq!(
+            hub.subscribe(Some(1)).err().unwrap().code,
+            ErrorCode::InvalidState
+        );
+
+        for i in 1..=4 {
+            hub.emit(
+                Some(session_id),
+                i,
+                EngineEvent::TurnStarted {
+                    turn_id: TurnId::new(),
+                },
+            );
+        }
+
+        assert_eq!(
+            hub.subscribe(Some(1)).err().unwrap().code,
+            ErrorCode::InvalidState
+        );
+        assert_eq!(
+            hub.subscribe(Some(5)).err().unwrap().code,
+            ErrorCode::InvalidState
+        );
+        assert!(hub.subscribe(Some(2)).is_ok());
+        assert!(hub.subscribe(Some(4)).is_ok());
     }
 }
