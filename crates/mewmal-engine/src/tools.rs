@@ -166,6 +166,29 @@ enum BatchEvent {
     AllTasksDone,
 }
 
+async fn drain_ready_completed_outcomes(
+    join_set: &mut JoinSet<SingleCallOutcome>,
+    ctx: &ToolBatchContext,
+) -> bool {
+    while let Some(res) = join_set.try_join_next() {
+        if ctx.cancel.is_cancelled() {
+            return false;
+        }
+        if let Ok(SingleCallOutcome::Completed(item)) = res {
+            match ctx
+                .bridge
+                .persist_tool_outcome(item.audit, item.execution)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(_) => {}
+            }
+        }
+    }
+    true
+}
+
 pub(crate) async fn execute_tool_batch(
     calls: Vec<ToolCall>,
     ctx: ToolBatchContext,
@@ -189,14 +212,17 @@ pub(crate) async fn execute_tool_batch(
                 if ctx.cancel.is_cancelled() || cancelled.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(BatchEvent::Cancelled);
                 }
+                match join_set.poll_join_next(cx) {
+                    Poll::Ready(Some(outcome)) => {
+                        return Poll::Ready(BatchEvent::TaskFinished(outcome));
+                    }
+                    Poll::Ready(None) => return Poll::Ready(BatchEvent::AllTasksDone),
+                    Poll::Pending => {}
+                }
                 if let Poll::Ready(Some(req)) = approval_rx.poll_recv(cx) {
                     return Poll::Ready(BatchEvent::Approval(req));
                 }
-                match join_set.poll_join_next(cx) {
-                    Poll::Ready(Some(outcome)) => Poll::Ready(BatchEvent::TaskFinished(outcome)),
-                    Poll::Ready(None) => Poll::Ready(BatchEvent::AllTasksDone),
-                    Poll::Pending => Poll::Pending,
-                }
+                Poll::Pending
             })
             .await
         };
@@ -216,7 +242,12 @@ pub(crate) async fn execute_tool_batch(
                     return BatchOutcome::Cancelled;
                 }
                 Err(err) => {
+                    drop(req.reply);
+                    let not_cancelled = drain_ready_completed_outcomes(&mut join_set, &ctx).await;
                     join_set.abort_all();
+                    if !not_cancelled || ctx.cancel.is_cancelled() {
+                        return BatchOutcome::Cancelled;
+                    }
                     return BatchOutcome::Failed(err);
                 }
             },
@@ -232,7 +263,12 @@ pub(crate) async fn execute_tool_batch(
                         return BatchOutcome::Cancelled;
                     }
                     Err(err) => {
+                        let not_cancelled =
+                            drain_ready_completed_outcomes(&mut join_set, &ctx).await;
                         join_set.abort_all();
+                        if !not_cancelled || ctx.cancel.is_cancelled() {
+                            return BatchOutcome::Cancelled;
+                        }
                         return BatchOutcome::Failed(err);
                     }
                 }

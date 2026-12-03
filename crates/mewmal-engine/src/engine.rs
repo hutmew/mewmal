@@ -217,38 +217,50 @@ impl Engine for DefaultEngine {
         if config.selection.is_none() {
             config.selection = self.deps.config.default_selection.clone();
         }
-        if config.read_only || config.system_prompt.is_some() {
-            writer
-                .append(Record::Config(SessionConfigChange {
-                    system_prompt: config.system_prompt.clone(),
-                    read_only: config.read_only,
-                    created_at_ms: now,
-                }))
-                .await?;
-        }
-        if let Some(selection) = &config.selection {
-            writer
-                .append(Record::Selection(SelectionChange {
-                    selection: selection.clone(),
-                    created_at_ms: now,
-                }))
-                .await?;
-        }
-
-        let instructions = if let Some(provider) = &self.deps.instruction_provider {
-            let entries = provider.load_initial(&header.cwd).await?;
-            let directories = collect_instruction_directories(&entries);
-            if !directories.is_empty() {
+        let init_result: Result<Vec<InstructionEntry>> = async {
+            if config.read_only || config.system_prompt.is_some() {
                 writer
-                    .append(Record::Instructions(InstructionDiscovery {
-                        directories,
+                    .append(Record::Config(SessionConfigChange {
+                        system_prompt: config.system_prompt.clone(),
+                        selection: config.selection.clone(),
+                        read_only: config.read_only,
+                        created_at_ms: now,
+                    }))
+                    .await?;
+            } else if let Some(selection) = &config.selection {
+                writer
+                    .append(Record::Selection(SelectionChange {
+                        selection: selection.clone(),
                         created_at_ms: now,
                     }))
                     .await?;
             }
-            entries
-        } else {
-            Vec::new()
+
+            if let Some(provider) = &self.deps.instruction_provider {
+                let entries = provider.load_initial(&header.cwd).await?;
+                let directories = collect_instruction_directories(&entries);
+                if !directories.is_empty() {
+                    writer
+                        .append(Record::Instructions(InstructionDiscovery {
+                            directories,
+                            created_at_ms: now,
+                        }))
+                        .await?;
+                }
+                Ok(entries)
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        .await;
+
+        let instructions = match init_result {
+            Ok(instructions) => instructions,
+            Err(err) => {
+                drop(writer);
+                let _ = self.store.delete(header.id).await;
+                return Err(err);
+            }
         };
 
         let runtime = Arc::new(SessionRuntime::from_writer(

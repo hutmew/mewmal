@@ -256,10 +256,16 @@ impl SessionStore for InMemorySessionStore {
                     && (filter.include_children || entry.header.parent_session_id.is_none())
             })
             .map(|entry| {
-                let selection = entry.records.iter().rev().find_map(|r| match r {
-                    Record::Selection(change) => Some(change.selection.clone()),
-                    _ => None,
-                });
+                let selection = entry
+                    .records
+                    .iter()
+                    .rev()
+                    .find_map(|r| match r {
+                        Record::Selection(change) => Some(Some(change.selection.clone())),
+                        Record::Config(change) => Some(change.selection.clone()),
+                        _ => None,
+                    })
+                    .flatten();
                 SessionSummary {
                     id: entry.header.id,
                     cwd: entry.header.cwd.clone(),
@@ -1655,13 +1661,18 @@ fn invariant_2_human_approval_interaction_handles_invalid_reply_deny_and_approve
         assert_eq!(allow_exec.load(Ordering::SeqCst), 1);
 
         let snap = session.snapshot().await.unwrap();
-        let audits: HashMap<&str, &ApprovalAudit> = snap
+        let raw_audits: Vec<&ApprovalAudit> = snap
             .records
             .iter()
             .filter_map(|r| match r {
-                Record::Approval(a) => Some((a.call_id.as_str(), a)),
+                Record::Approval(a) => Some(a),
                 _ => None,
             })
+            .collect();
+        assert_eq!(raw_audits.len(), 2);
+        let audits: HashMap<&str, &ApprovalAudit> = raw_audits
+            .into_iter()
+            .map(|a| (a.call_id.as_str(), a))
             .collect();
         assert_eq!(audits.len(), 2);
         let deny_audit = audits["call-deny"];
@@ -5822,7 +5833,13 @@ fn duplicate_tool_name_across_providers_keeps_first_and_emits_conflict_warning()
 
 #[test]
 fn engine_shared_resource_locks_serialize_mutations_across_concurrent_sessions() {
-    block_on(async {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+
         let store = Arc::new(InMemorySessionStore::default());
         let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
 
@@ -5886,14 +5903,17 @@ fn engine_shared_resource_locks_serialize_mutations_across_concurrent_sessions()
         let total_runs = Arc::new(AtomicUsize::new(0));
         let (first_entered_tx, first_entered_rx) = oneshot::channel::<()>();
         let (first_release_tx, first_release_rx) = oneshot::channel::<()>();
+        let (second_entered_tx, mut second_entered_rx) = oneshot::channel::<()>();
         let first_entered = Arc::new(Mutex::new(Some(first_entered_tx)));
         let first_release = Arc::new(Mutex::new(Some(first_release_rx)));
+        let second_entered = Arc::new(Mutex::new(Some(second_entered_tx)));
 
         let ac = Arc::clone(&active_count);
         let ma = Arc::clone(&max_active);
         let tr = Arc::clone(&total_runs);
         let fe = Arc::clone(&first_entered);
         let fr = Arc::clone(&first_release);
+        let se = Arc::clone(&second_entered);
         let edit_tool = Arc::new(FakeTool::new(
             "edit_shared",
             false,
@@ -5905,6 +5925,7 @@ fn engine_shared_resource_locks_serialize_mutations_across_concurrent_sessions()
                 let tr = Arc::clone(&tr);
                 let fe = Arc::clone(&fe);
                 let fr = Arc::clone(&fr);
+                let se = Arc::clone(&se);
                 Box::pin(async move {
                     let current = ac.fetch_add(1, Ordering::SeqCst) + 1;
                     ma.fetch_max(current, Ordering::SeqCst);
@@ -5915,6 +5936,9 @@ fn engine_shared_resource_locks_serialize_mutations_across_concurrent_sessions()
                             let _ = tx.send(());
                             fr.lock().unwrap().take()
                         } else {
+                            if let Some(tx2) = se.lock().unwrap().take() {
+                                let _ = tx2.send(());
+                            }
                             None
                         }
                     };
@@ -5978,10 +6002,13 @@ fn engine_shared_resource_locks_serialize_mutations_across_concurrent_sessions()
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let blocked = tokio::time::timeout(Duration::from_secs(10), &mut second_entered_rx).await;
+        assert!(blocked.is_err());
         assert_eq!(active_count.load(Ordering::SeqCst), 1);
 
         let _ = first_release_tx.send(());
+        wait_signal("second_entered", second_entered_rx).await;
         let (_, ra, erra) = collect_until_turn_finished(&mut stream_a, turn_a).await;
         let (_, rb, errb) = collect_until_turn_finished(&mut stream_b, turn_b).await;
         assert_eq!(ra, TurnFinishReason::Completed);
@@ -5990,5 +6017,585 @@ fn engine_shared_resource_locks_serialize_mutations_across_concurrent_sessions()
         assert!(errb.is_none());
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
         assert_eq!(total_runs.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn failed_read_only_create_session_cleans_up_incomplete_store_entry() {
+    block_on(async {
+        struct FailConfigAppendWriter {
+            inner: Box<dyn SessionWriter>,
+            fail_config: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for FailConfigAppendWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if self.fail_config.load(Ordering::SeqCst) && matches!(record, Record::Config(_)) {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "config record append failed",
+                    ));
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct FailConfigAppendStore {
+            inner: Arc<InMemorySessionStore>,
+            fail_config: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SessionStore for FailConfigAppendStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(FailConfigAppendWriter {
+                    inner: self.inner.create(header).await?,
+                    fail_config: Arc::clone(&self.fail_config),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let fail_config = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let inner_store = Arc::new(InMemorySessionStore::default());
+        let store = Arc::new(FailConfigAppendStore {
+            inner: Arc::clone(&inner_store),
+            fail_config: Arc::clone(&fail_config),
+        });
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .build()
+            .unwrap();
+
+        let err = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: Some("strict read-only".into()),
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    read_only: true,
+                },
+            })
+            .await
+            .err()
+            .expect("create_session must fail when Record::Config append fails");
+        assert_eq!(err.code, ErrorCode::StorageFailure);
+
+        let summaries = engine
+            .list_sessions(SessionFilter::default())
+            .await
+            .unwrap();
+        assert!(summaries.is_empty());
+    });
+}
+
+#[test]
+fn failed_configure_changing_read_only_and_selection_preserves_original_state() {
+    block_on(async {
+        struct FailConfigAfterCreateWriter {
+            inner: Box<dyn SessionWriter>,
+            armed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for FailConfigAfterCreateWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if self.armed.load(Ordering::SeqCst) && matches!(record, Record::Config(_)) {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "atomic config append failed",
+                    ));
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct FailConfigAfterCreateStore {
+            inner: Arc<InMemorySessionStore>,
+            armed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SessionStore for FailConfigAfterCreateStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(FailConfigAfterCreateWriter {
+                    inner: self.inner.create(header).await?,
+                    armed: Arc::clone(&self.armed),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner_store = Arc::new(InMemorySessionStore::default());
+        let store = Arc::new(FailConfigAfterCreateStore {
+            inner: Arc::clone(&inner_store),
+            armed: Arc::clone(&armed),
+        });
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(ToolCall {
+                    id: CallId::parse("call-still-ro").unwrap(),
+                    name: "mutate_file".into(),
+                    arguments: json!({}),
+                    provider_state: None,
+                })],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "still read-only".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let mutate_tool = Arc::new(FakeTool::new(
+            "mutate_file",
+            false,
+            false,
+            vec![],
+            |_p, _c, _s, _k| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let mutate_exec = mutate_tool.execute_count();
+
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(FakeToolProvider::new(
+                "p",
+                None,
+                vec![mutate_tool],
+            )))
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: Some("plan".into()),
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    read_only: true,
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+
+        armed.store(true, Ordering::SeqCst);
+        let err = session
+            .configure(SessionConfig {
+                system_prompt: Some("plan".into()),
+                selection: Some(sample_selection("conn-a", "model-b")),
+                read_only: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StorageFailure);
+
+        let snap = session.snapshot().await.unwrap();
+        assert!(snap.read_only);
+        assert_eq!(snap.selection, Some(sample_selection("conn-a", "model-a")));
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let turn_id = session
+            .submit_turn(TurnInput::text("try mutate"))
+            .await
+            .unwrap();
+        let (_, reason, turn_err) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Completed);
+        assert!(turn_err.is_none());
+        assert_eq!(mutate_exec.load(Ordering::SeqCst), 0);
+
+        engine.close_session(session_id).await.unwrap();
+
+        let engine2 = EngineBuilder::new(inner_store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .build()
+            .unwrap();
+        let resumed = engine2.resume_session(session_id).await.unwrap();
+        let resumed_snap = resumed.snapshot().await.unwrap();
+        assert!(resumed_snap.read_only);
+        assert_eq!(
+            resumed_snap.selection,
+            Some(sample_selection("conn-a", "model-a"))
+        );
+    });
+}
+
+#[test]
+fn approval_audit_failure_preserves_already_completed_sibling_result() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+        struct GatedFailApprovalWriter {
+            inner: Box<dyn SessionWriter>,
+            approval_entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            approval_release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedFailApprovalWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Approval(_)) {
+                    if let Some(tx) = self.approval_entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = self.approval_release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "approval audit append rejected",
+                    ));
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedFailApprovalStore {
+            inner: Arc<InMemorySessionStore>,
+            approval_entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            approval_release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedFailApprovalStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedFailApprovalWriter {
+                    inner: self.inner.create(header).await?,
+                    approval_entered: Arc::clone(&self.approval_entered),
+                    approval_release: Arc::clone(&self.approval_release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (approval_entered_tx, approval_entered_rx) = oneshot::channel::<()>();
+        let (approval_release_tx, approval_release_rx) = oneshot::channel::<()>();
+        let (sibling_release_tx, sibling_release_rx) = oneshot::channel::<()>();
+        let (sibling_done_tx, sibling_done_rx) = oneshot::channel::<()>();
+
+        let inner_store = Arc::new(InMemorySessionStore::default());
+        let store = Arc::new(GatedFailApprovalStore {
+            inner: Arc::clone(&inner_store),
+            approval_entered: Arc::new(Mutex::new(Some(approval_entered_tx))),
+            approval_release: Arc::new(Mutex::new(Some(approval_release_rx))),
+        });
+
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let sibling_call = ToolCall {
+            id: CallId::parse("call-completed-sibling").unwrap(),
+            name: "sibling_side_effect".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let approved_call = ToolCall {
+            id: CallId::parse("call-failing-audit").unwrap(),
+            name: "audit_gated_tool".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        adapter.push_sync(move |_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![
+                    AssistantPart::ToolCall(sibling_call),
+                    AssistantPart::ToolCall(approved_call),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "saw completed sibling after audit failure".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let sr = Arc::new(Mutex::new(Some(sibling_release_rx)));
+        let sd = Arc::new(Mutex::new(Some(sibling_done_tx)));
+        let sibling_tool = Arc::new(FakeTool::new(
+            "sibling_side_effect",
+            false,
+            false,
+            vec!["res-sib"],
+            move |_p, _c, _s, _k| {
+                let sr = Arc::clone(&sr);
+                let sd = Arc::clone(&sd);
+                Box::pin(async move {
+                    let rx = sr.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    if let Some(tx) = sd.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "sibling-side-effect-done".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let audit_gated_tool = Arc::new(FakeTool::new(
+            "audit_gated_tool",
+            false,
+            true,
+            vec!["res-gated"],
+            |_p, _c, _s, _k| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+        let audit_gated_exec = audit_gated_tool.execute_count();
+
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(FakeToolProvider::new(
+                "p",
+                None,
+                vec![sibling_tool, audit_gated_tool],
+            )))
+            .with_approval_policy(Arc::new(StaticApprovalPolicy {
+                name: "auto-policy".into(),
+                decision: ApprovalDecision::Allow {
+                    reason: None,
+                    evidence: Map::new(),
+                },
+            }))
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let t1 = session
+            .submit_turn(TurnInput::text("run both"))
+            .await
+            .unwrap();
+
+        wait_signal("approval_entered", approval_entered_rx).await;
+        let _ = sibling_release_tx.send(());
+        wait_signal("sibling_done", sibling_done_rx).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let _ = approval_release_tx.send(());
+
+        let (_, r1, err1) = collect_until_turn_finished(&mut stream, t1).await;
+        assert_eq!(r1, TurnFinishReason::Failed);
+        assert_eq!(err1.unwrap().code, ErrorCode::StorageFailure);
+        assert_eq!(audit_gated_exec.load(Ordering::SeqCst), 0);
+
+        let backed = inner_store.open(session_id).await.unwrap();
+        assert!(backed.records().iter().any(|r| matches!(
+            r,
+            Record::Tool(t)
+                if t.call.id.as_str() == "call-completed-sibling"
+                    && t.result.status == ToolStatus::Succeeded
+        )));
+
+        let t2 = session
+            .submit_turn(TurnInput::text("recover"))
+            .await
+            .unwrap();
+        let (_, r2, err2) = collect_until_turn_finished(&mut stream, t2).await;
+        assert_eq!(r2, TurnFinishReason::Completed);
+        assert!(err2.is_none());
+
+        let reqs = adapter.recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        let tool_results = reqs[1]
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == Role::User
+                    && m.parts
+                        .iter()
+                        .any(|p| matches!(p, InputPart::ToolResult(_)))
+            })
+            .expect("projected tool results");
+        assert_eq!(tool_results.parts.len(), 2);
+        assert!(matches!(
+            &tool_results.parts[0],
+            InputPart::ToolResult(r)
+                if r.call_id.as_str() == "call-completed-sibling"
+                    && r.status == ToolStatus::Succeeded
+        ));
+        assert!(matches!(
+            &tool_results.parts[1],
+            InputPart::ToolResult(r)
+                if r.call_id.as_str() == "call-failing-audit"
+                    && r.status == ToolStatus::Interrupted
+        ));
     });
 }

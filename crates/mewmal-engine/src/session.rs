@@ -1588,7 +1588,7 @@ impl SessionHandle for SessionRuntime {
 
     async fn configure(&self, config: SessionConfig) -> Result<()> {
         let mut writer = self.inner.writer.lock().await;
-        let (config_record, selection_record) = {
+        let (record_to_append, selection_changed) = {
             let mut core = self
                 .inner
                 .core
@@ -1617,73 +1617,33 @@ impl SessionHandle for SessionRuntime {
             }
             core.lifecycle = TurnLifecycle::Configuring;
             let now = self.inner.deps.clock.now_ms();
-            let config_record = if config.read_only != core.config.read_only
-                || config.system_prompt != core.config.system_prompt
-            {
-                Some(Record::Config(SessionConfigChange {
-                    system_prompt: config.system_prompt.clone(),
-                    read_only: config.read_only,
-                    created_at_ms: now,
-                }))
-            } else {
-                None
-            };
-            let selection_record = if config.selection != core.config.selection {
-                config.selection.as_ref().map(|selection| {
-                    Record::Selection(SelectionChange {
-                        selection: selection.clone(),
+            let config_changed = config.read_only != core.config.read_only
+                || config.system_prompt != core.config.system_prompt;
+            let selection_changed = config.selection != core.config.selection;
+            let record_to_append =
+                if config_changed || (selection_changed && config.selection.is_none()) {
+                    Some(Record::Config(SessionConfigChange {
+                        system_prompt: config.system_prompt.clone(),
+                        selection: config.selection.clone(),
+                        read_only: config.read_only,
                         created_at_ms: now,
+                    }))
+                } else if selection_changed {
+                    config.selection.as_ref().map(|selection| {
+                        Record::Selection(SelectionChange {
+                            selection: selection.clone(),
+                            created_at_ms: now,
+                        })
                     })
-                })
-            } else {
-                None
-            };
-            (config_record, selection_record)
+                } else {
+                    None
+                };
+            (record_to_append, selection_changed)
         };
         let mut guard = ConfiguringGuard::new(&self.inner.core);
-        let mut metadata_dirty = false;
 
-        if let Some(record) = config_record {
+        if let Some(record) = &record_to_append {
             writer.append(record.clone()).await?;
-            let mut core = self
-                .inner
-                .core
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            core.config.read_only = config.read_only;
-            core.config.system_prompt = config.system_prompt.clone();
-            self.inner
-                .commit_appended_record_locked(&mut core, record, None);
-            metadata_dirty = true;
-        }
-
-        if let Some(record) = selection_record {
-            if let Err(err) = writer.append(record.clone()).await {
-                if metadata_dirty {
-                    let metadata = self
-                        .inner
-                        .core
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .metadata
-                        .clone();
-                    let _ = writer.update_metadata(metadata).await;
-                }
-                return Err(err);
-            }
-            let mut core = self
-                .inner
-                .core
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            core.config.selection = config.selection.clone();
-            let selection_event = config
-                .selection
-                .clone()
-                .map(|selection| EngineEvent::SelectionChanged { selection });
-            self.inner
-                .commit_appended_record_locked(&mut core, record, selection_event);
-            metadata_dirty = true;
         }
 
         let updated_metadata = {
@@ -1695,7 +1655,21 @@ impl SessionHandle for SessionRuntime {
             core.lifecycle = TurnLifecycle::Idle;
             guard.disarm();
             core.config = config;
-            metadata_dirty.then(|| core.metadata.clone())
+            if let Some(record) = record_to_append {
+                let selection_event = if selection_changed {
+                    core.config
+                        .selection
+                        .clone()
+                        .map(|selection| EngineEvent::SelectionChanged { selection })
+                } else {
+                    None
+                };
+                self.inner
+                    .commit_appended_record_locked(&mut core, record, selection_event);
+                Some(core.metadata.clone())
+            } else {
+                None
+            }
         };
 
         if let Some(metadata) = updated_metadata

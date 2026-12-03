@@ -19,10 +19,12 @@ pub struct SessionHeader {
     pub version: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionConfigChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<ModelSelection>,
     #[serde(default)]
     pub read_only: bool,
     pub created_at_ms: u64,
@@ -398,6 +400,7 @@ mod tests {
 
         let config = Record::Config(SessionConfigChange {
             system_prompt: Some("plan mode only".into()),
+            selection: Some(sample_selection()),
             read_only: true,
             created_at_ms: 40,
         });

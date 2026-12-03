@@ -107,9 +107,9 @@ EngineError {
 
 ### 5.1 Snapshot + 連番 Event ストリーム
 
-- すべての状態通知は `EventEnvelope { seq, timestamp_ms, session_id, event }` として単調増加する `seq` 付きで発行します。
+- すべての状態通知は `EventEnvelope { seq, timestamp_ms, session_id, event }` としてアクティブなランタイム単位で単調増加する `seq` 付きで発行します。
 - クライアントは `snapshot()` で現在状態を取得し、`subscribe(after_seq)` で指定番号以降のイベントを購読できます。これにより途中参加、再接続、複数クライアント同時接続、ワンショット完走ストリームを同一モデルで扱えます。
-- リプレイバッファおよびライブ購読キューは有界（`event_buffer_capacity`）とします。消費が追いつかずライブキューが満杯になった購読者はエンジンを止めずに切断し、クライアントは再接続時の `subscribe(after_seq)`（保持範囲外やランタイム再起動後のカーソルには `ErrorCode::InvalidState` を返却）から `snapshot()` による再同期へフォールバックします。
+- リプレイバッファおよびライブ購読キューは有界（`event_buffer_capacity`）とします。消費が追いつかずライブキューが満杯になった購読者はエンジンを止めずに切断し、クライアントは再接続時の `subscribe(after_seq)`（現在 `seq` を超えるカーソルや保持範囲外のカーソルには `ErrorCode::InvalidState` を返却）から `snapshot()` による再同期へフォールバックします。セッション閉鎖やエンジン再起動後の新しいランタイムへ再接続する際は、旧ランタイムの `after_seq` を使い回さず `snapshot()` で基準 `seq` を取り直します。
 
 ### 5.2 統一された双方向インタラクション（`Interaction`）
 
