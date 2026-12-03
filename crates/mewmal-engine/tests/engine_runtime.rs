@@ -6599,3 +6599,212 @@ fn approval_audit_failure_preserves_already_completed_sibling_result() {
         ));
     });
 }
+
+#[test]
+fn concurrent_resume_waits_for_read_only_create_session_initialization() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+
+        struct GatedCreateConfigWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedCreateConfigWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Config(_)) {
+                    let id = self.inner.header().id;
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(id);
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedCreateConfigStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedCreateConfigStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedCreateConfigWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel::<SessionId>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let store = Arc::new(GatedCreateConfigStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(entered_tx))),
+            release: Arc::new(Mutex::new(Some(release_rx))),
+        });
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine = Arc::new(
+            EngineBuilder::new(store)
+                .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+                .with_api_adapter(adapter)
+                .build()
+                .unwrap(),
+        );
+
+        let create_task = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move {
+                engine
+                    .create_session(CreateSessionRequest {
+                        cwd: PathBuf::from("/workspace"),
+                        config: SessionConfig {
+                            system_prompt: Some("plan only".into()),
+                            selection: Some(sample_selection("conn-a", "model-a")),
+                            read_only: true,
+                        },
+                    })
+                    .await
+            }
+        });
+
+        let session_id = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for create_session config append")
+            .expect("entered channel dropped");
+
+        let mut resume_task = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.resume_session(session_id).await }
+        });
+
+        let still_waiting = tokio::time::timeout(Duration::from_secs(10), &mut resume_task).await;
+        assert!(still_waiting.is_err());
+
+        let _ = release_tx.send(());
+        let created = create_task.await.unwrap().unwrap();
+        let resumed = resume_task.await.unwrap().unwrap();
+
+        let created_snap = created.snapshot().await.unwrap();
+        let resumed_snap = resumed.snapshot().await.unwrap();
+        assert!(created_snap.read_only);
+        assert!(resumed_snap.read_only);
+        assert_eq!(resumed_snap.system_prompt.as_deref(), Some("plan only"));
+    });
+}
+
+#[test]
+fn resume_session_preserves_explicitly_cleared_selection_despite_engine_default() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let default_sel = sample_selection("conn-a", "model-default");
+        let explicit_sel = sample_selection("conn-a", "model-explicit");
+
+        let adapter1 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine1 = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_config(EngineConfig {
+                default_selection: Some(default_sel.clone()),
+                ..Default::default()
+            })
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter1)
+            .build()
+            .unwrap();
+
+        let session = engine1
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: None,
+                    selection: Some(explicit_sel),
+                    read_only: false,
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+
+        session
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: None,
+                read_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(session.snapshot().await.unwrap().selection, None);
+        engine1.close_session(session_id).await.unwrap();
+
+        let adapter2 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine2 = EngineBuilder::new(store)
+            .with_config(EngineConfig {
+                default_selection: Some(default_sel),
+                ..Default::default()
+            })
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter2)
+            .build()
+            .unwrap();
+
+        let resumed = engine2.resume_session(session_id).await.unwrap();
+        assert_eq!(resumed.snapshot().await.unwrap().selection, None);
+        let err = resumed
+            .submit_turn(TurnInput::text("should require selection"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidConfiguration);
+    });
+}

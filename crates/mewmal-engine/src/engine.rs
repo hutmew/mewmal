@@ -203,6 +203,7 @@ impl Engine for DefaultEngine {
         &self,
         request: CreateSessionRequest,
     ) -> Result<Arc<dyn SessionHandle>> {
+        let _op_guard = self.session_ops.lock().await;
         let now = self.deps.clock.now_ms();
         let header = SessionHeader {
             id: SessionId::new(),
@@ -286,8 +287,10 @@ impl Engine for DefaultEngine {
         }
 
         let writer = self.store.open(session_id).await?;
-        let selection = projection::last_selection(writer.records())
-            .or_else(|| self.deps.config.default_selection.clone());
+        let selection = match projection::last_selection(writer.records()) {
+            Some(persisted) => persisted,
+            None => self.deps.config.default_selection.clone(),
+        };
         let (system_prompt, read_only) = projection::last_session_config(writer.records());
         let config = SessionConfig {
             system_prompt,

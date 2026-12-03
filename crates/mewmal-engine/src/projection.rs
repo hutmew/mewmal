@@ -351,12 +351,12 @@ fn estimate_content_part_bytes(part: &ContentPart) -> u64 {
     }
 }
 
-pub(crate) fn last_selection(records: &[Record]) -> Option<ModelSelection> {
+pub(crate) fn last_selection(records: &[Record]) -> Option<Option<ModelSelection>> {
     records.iter().rev().find_map(|record| match record {
         Record::Selection(change) => Some(Some(change.selection.clone())),
         Record::Config(change) => Some(change.selection.clone()),
         _ => None,
-    })?
+    })
 }
 
 pub(crate) fn last_session_config(records: &[Record]) -> (Option<String>, bool) {
