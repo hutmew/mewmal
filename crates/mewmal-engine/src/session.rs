@@ -1516,7 +1516,7 @@ impl SessionInner {
             return CompactionStepOutcome::Continue(updated_messages);
         };
 
-        let current_records = {
+        let mut current_records = {
             let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
             if !core.is_turn_active_uncancelled(generation) {
                 return CompactionStepOutcome::StopTurn;
@@ -1525,11 +1525,9 @@ impl SessionInner {
         };
 
         let estimated_tokens = projection::estimate_context_tokens(&current_records, system_prompt);
-        let context_limit = capabilities.map_or(0, |cap| cap.context_limit);
-        let max_summary_tokens = capabilities
-            .and_then(|cap| cap.output_limit)
-            .unwrap_or(4_096)
-            .clamp(1, 4_096);
+        let context_limit =
+            capabilities.and_then(|cap| (cap.context_limit > 0).then_some(cap.context_limit));
+        let max_summary_tokens = self.deps.config.max_summary_tokens;
 
         match strategy.plan(&current_records, estimated_tokens, context_limit) {
             CompactionPlan::None => CompactionStepOutcome::Continue(updated_messages),
@@ -1658,31 +1656,31 @@ impl SessionInner {
                                         }
                                         Ok(None) => return CompactionStepOutcome::StopTurn,
                                         Err(err) => {
-                                            let _ = self.emit_fenced(
+                                            if !self.emit_fenced(
                                                 generation,
                                                 EngineEvent::CompactionFailed {
                                                     automatic: true,
                                                     error: err,
                                                 },
-                                            );
-                                            return CompactionStepOutcome::Continue(
-                                                updated_messages,
-                                            );
+                                            ) {
+                                                return CompactionStepOutcome::StopTurn;
+                                            }
                                         }
                                     }
                                 }
                                 Ok(Err(err)) => {
-                                    let _ = self.emit_fenced(
+                                    if !self.emit_fenced(
                                         generation,
                                         EngineEvent::CompactionFailed {
                                             automatic: true,
                                             error: err,
                                         },
-                                    );
-                                    return CompactionStepOutcome::Continue(updated_messages);
+                                    ) {
+                                        return CompactionStepOutcome::StopTurn;
+                                    }
                                 }
                                 Err(_) => {
-                                    let _ = self.emit_fenced(
+                                    if !self.emit_fenced(
                                         generation,
                                         EngineEvent::CompactionFailed {
                                             automatic: true,
@@ -1691,12 +1689,20 @@ impl SessionInner {
                                                 "background compaction task terminated unexpectedly",
                                             ),
                                         },
-                                    );
-                                    return CompactionStepOutcome::Continue(updated_messages);
+                                    ) {
+                                        return CompactionStepOutcome::StopTurn;
+                                    }
                                 }
                             }
                         }
                     }
+                    current_records = {
+                        let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+                        if !core.is_turn_active_uncancelled(generation) {
+                            return CompactionStepOutcome::StopTurn;
+                        }
+                        core.records.clone()
+                    };
                 }
 
                 if let Err(err) = history::validate_planned_boundary(&current_records, &boundary) {
@@ -2511,10 +2517,7 @@ impl SessionHandle for SessionRuntime {
             profile.auto_api_format,
             capabilities.and_then(|cap| cap.api_format),
         );
-        let max_summary_tokens = capabilities
-            .and_then(|cap| cap.output_limit)
-            .unwrap_or(4_096)
-            .clamp(1, 4_096);
+        let max_summary_tokens = self.inner.deps.config.max_summary_tokens;
         let system_prompt =
             projection::compose_system_prompt(base_prompt.as_deref(), &instructions, &[]);
         let project_instructions = projection::compose_system_prompt(None, &instructions, &[]);

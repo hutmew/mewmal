@@ -107,12 +107,20 @@ fn parse_non_neg_secs_as_ms(value: &Value) -> Option<u64> {
     Some(millis.min(u64::MAX as f64) as u64)
 }
 
+pub const DEFAULT_MAX_SUMMARY_TOKENS: u64 = 30_000;
+
+fn default_max_summary_tokens() -> u64 {
+    DEFAULT_MAX_SUMMARY_TOKENS
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EngineConfig {
     #[serde(default)]
     pub retry: RetryPolicy,
     pub max_turn_steps: usize,
     pub event_buffer_capacity: usize,
+    #[serde(default = "default_max_summary_tokens")]
+    pub max_summary_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_selection: Option<ModelSelection>,
 }
@@ -123,6 +131,7 @@ impl Default for EngineConfig {
             retry: RetryPolicy::default(),
             max_turn_steps: 64,
             event_buffer_capacity: 1_024,
+            max_summary_tokens: DEFAULT_MAX_SUMMARY_TOKENS,
             default_selection: None,
         }
     }
@@ -144,6 +153,13 @@ impl EngineConfig {
                 "event_buffer_capacity must be positive",
             )
             .with_detail("field", "event_buffer_capacity"));
+        }
+        if self.max_summary_tokens == 0 {
+            return Err(EngineError::new(
+                ErrorCode::InvalidConfiguration,
+                "max_summary_tokens must be positive",
+            )
+            .with_detail("field", "max_summary_tokens"));
         }
         Ok(())
     }
@@ -293,6 +309,22 @@ mod tests {
             zero_buffer.validate().unwrap_err().code,
             ErrorCode::InvalidConfiguration
         );
+
+        let zero_summary = EngineConfig {
+            max_summary_tokens: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            zero_summary.validate().unwrap_err().code,
+            ErrorCode::InvalidConfiguration
+        );
+
+        let deserialized: EngineConfig = serde_json::from_value(serde_json::json!({
+            "max_turn_steps": 16,
+            "event_buffer_capacity": 64
+        }))
+        .unwrap();
+        assert_eq!(deserialized.max_summary_tokens, DEFAULT_MAX_SUMMARY_TOKENS);
 
         let inverted_backoff = EngineConfig {
             retry: RetryPolicy {

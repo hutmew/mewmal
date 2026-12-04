@@ -242,8 +242,13 @@ pub(crate) fn project_compaction_records(
     covered_record_count: usize,
 ) -> Vec<Record> {
     let prefix = &records[..covered_record_count.min(records.len())];
-    let latest_compaction = prefix.iter().rev().find_map(|record| match record {
-        Record::Compaction(compaction) if !compaction.summary.trim().is_empty() => Some(compaction),
+    let latest_compaction = records.iter().rev().find_map(|record| match record {
+        Record::Compaction(compaction)
+            if !compaction.summary.trim().is_empty()
+                && compaction.boundary.covered_record_count <= prefix.len() =>
+        {
+            Some(compaction)
+        }
         _ => None,
     });
 
@@ -251,7 +256,7 @@ pub(crate) fn project_compaction_records(
     let start = match latest_compaction {
         Some(compaction) => {
             projected.push(Record::Compaction(compaction.clone()));
-            compaction.boundary.covered_record_count.min(prefix.len())
+            compaction.boundary.covered_record_count
         }
         None => 0,
     };
@@ -827,6 +832,17 @@ mod tests {
         ));
         assert!(matches!(&projected[1], Record::User(u) if u.turn_id == t2));
         assert!(matches!(&projected[2], Record::Assistant(a) if a.turn_id == t2));
+
+        let partial_before_compaction_record = project_compaction_records(&records, 3);
+        assert_eq!(partial_before_compaction_record.len(), 2);
+        assert!(matches!(
+            &partial_before_compaction_record[0],
+            Record::Compaction(c) if c.summary == "prior summary"
+        ));
+        assert!(matches!(
+            &partial_before_compaction_record[1],
+            Record::User(u) if u.turn_id == t2
+        ));
     }
 
     #[test]

@@ -8284,7 +8284,7 @@ fn manual_compact_appends_summary_and_usage_rejects_invalid_and_supports_interru
                 &self,
                 _records: &[Record],
                 _estimated_tokens: u64,
-                _context_limit: u64,
+                _context_limit: Option<u64>,
             ) -> CompactionPlan {
                 CompactionPlan::None
             }
@@ -8594,7 +8594,7 @@ fn two_stage_background_compaction_adopts_preserving_post_boundary_records_and_f
                 &self,
                 records: &[Record],
                 _estimated_tokens: u64,
-                _context_limit: u64,
+                _context_limit: Option<u64>,
             ) -> CompactionPlan {
                 match self.plans.lock().unwrap().pop_front() {
                     Some(PlanDirective::PrepareBackground) => CompactionPlan::PrepareBackground {
@@ -9424,7 +9424,7 @@ fn history_ops_review_regressions_cover_timeouts_warnings_aborts_and_mid_commit_
                 &self,
                 records: &[Record],
                 _estimated_tokens: u64,
-                _context_limit: u64,
+                _context_limit: Option<u64>,
             ) -> CompactionPlan {
                 match self.plans.lock().unwrap().pop_front() {
                     Some(CompactionPlan::PrepareBackground { .. }) => {
@@ -9639,7 +9639,7 @@ fn history_ops_review_regressions_cover_timeouts_warnings_aborts_and_mid_commit_
                 &self,
                 _records: &[Record],
                 _estimated_tokens: u64,
-                _context_limit: u64,
+                _context_limit: Option<u64>,
             ) -> CompactionPlan {
                 CompactionPlan::None
             }
@@ -9757,5 +9757,490 @@ fn history_ops_review_regressions_cover_timeouts_warnings_aborts_and_mid_commit_
             }
         }
         assert!(saw_completed);
+    });
+}
+
+#[test]
+fn compaction_projection_fallback_context_limit_and_summary_budget() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+
+        struct ProbeStrategy {
+            seen_limits: Mutex<Vec<Option<u64>>>,
+            seen_inputs: Mutex<Vec<CompactionInput>>,
+        }
+
+        #[async_trait]
+        impl CompactionStrategy for ProbeStrategy {
+            fn name(&self) -> &str {
+                "probe"
+            }
+
+            fn plan(
+                &self,
+                _records: &[Record],
+                _estimated_tokens: u64,
+                context_limit: Option<u64>,
+            ) -> CompactionPlan {
+                self.seen_limits.lock().unwrap().push(context_limit);
+                CompactionPlan::None
+            }
+
+            async fn compact(
+                &self,
+                input: CompactionInput,
+                _cancel: CancellationToken,
+            ) -> Result<CompactionResult> {
+                let boundary = input.boundary.clone();
+                self.seen_inputs.lock().unwrap().push(input);
+                Ok(CompactionResult {
+                    summary: "probed summary".into(),
+                    boundary,
+                    usage: None,
+                    wait_duration_ms: 0,
+                    completed_in_background: false,
+                })
+            }
+        }
+
+        let probe_none = Arc::new(ProbeStrategy {
+            seen_limits: Mutex::new(Vec::new()),
+            seen_inputs: Mutex::new(Vec::new()),
+        });
+        let adapter_none = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter_none.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "ok".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let engine_none = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter_none)
+            .with_compaction_strategy(Arc::clone(&probe_none) as _)
+            .build()
+            .unwrap();
+        let session_none = engine_none
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut stream_none = session_none.subscribe(None).await.unwrap();
+        let tn = session_none
+            .submit_turn(TurnInput::text("no catalog"))
+            .await
+            .unwrap();
+        let (_, rn, _) = collect_until_turn_finished(&mut stream_none, tn).await;
+        assert_eq!(rn, TurnFinishReason::Completed);
+        session_none.compact().await.unwrap();
+        assert_eq!(*probe_none.seen_limits.lock().unwrap(), vec![None]);
+        assert_eq!(
+            probe_none.seen_inputs.lock().unwrap()[0].max_summary_tokens,
+            mewmal_engine::DEFAULT_MAX_SUMMARY_TOKENS
+        );
+
+        let catalog_known = Arc::new(FakeCatalog {
+            models: vec![
+                ResolvedModel {
+                    provider_id: Some(ProviderId::parse("prov-a").unwrap()),
+                    model: CatalogModel {
+                        id: ModelId::parse("model-known").unwrap(),
+                        name: "Known".into(),
+                        description: None,
+                        capabilities: ModelCapabilities {
+                            api_format: Some(ApiFormat::Responses),
+                            context_limit: 128_000,
+                            output_limit: Some(65_536),
+                            tool_call: true,
+                            image_input: ImageInputSupport::Unsupported,
+                            reasoning: ReasoningSpec::default(),
+                        },
+                        cost: None,
+                        provider_metadata: serde_json::Map::new(),
+                    },
+                    context_is_default: true,
+                    inferred: false,
+                },
+                ResolvedModel {
+                    provider_id: Some(ProviderId::parse("prov-a").unwrap()),
+                    model: CatalogModel {
+                        id: ModelId::parse("model-zero").unwrap(),
+                        name: "Zero".into(),
+                        description: None,
+                        capabilities: ModelCapabilities {
+                            api_format: Some(ApiFormat::Responses),
+                            context_limit: 0,
+                            output_limit: Some(8_192),
+                            tool_call: true,
+                            image_input: ImageInputSupport::Unsupported,
+                            reasoning: ReasoningSpec::default(),
+                        },
+                        cost: None,
+                        provider_metadata: serde_json::Map::new(),
+                    },
+                    context_is_default: false,
+                    inferred: false,
+                },
+            ],
+        });
+        let probe_known = Arc::new(ProbeStrategy {
+            seen_limits: Mutex::new(Vec::new()),
+            seen_inputs: Mutex::new(Vec::new()),
+        });
+        let adapter_known = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        for reply in ["k1", "k2"] {
+            let reply_text = reply.to_string();
+            adapter_known.push_sync(move |_req, _sink| {
+                Ok(GenerationOutcome {
+                    parts: vec![AssistantPart::Text {
+                        text: reply_text.clone(),
+                        provider_state: None,
+                    }],
+                    status: ResponseStatus::Completed,
+                    reason: None,
+                    usage: None,
+                    effective_service_tier: None,
+                })
+            });
+        }
+        let engine_known = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_config(EngineConfig {
+                max_summary_tokens: 18_000,
+                ..Default::default()
+            })
+            .with_connection(ConnectionProfile {
+                id: ConnectionId::parse("conn-a").unwrap(),
+                provider_id: Some(ProviderId::parse("prov-a").unwrap()),
+                default_api_format: ApiFormat::Responses,
+                auto_api_format: false,
+            })
+            .with_api_adapter(adapter_known)
+            .with_catalog(catalog_known)
+            .with_compaction_strategy(Arc::clone(&probe_known) as _)
+            .build()
+            .unwrap();
+        let session_known = engine_known
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-known")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut stream_known = session_known.subscribe(None).await.unwrap();
+        let tk1 = session_known
+            .submit_turn(TurnInput::text("known limit"))
+            .await
+            .unwrap();
+        let (_, rk1, _) = collect_until_turn_finished(&mut stream_known, tk1).await;
+        assert_eq!(rk1, TurnFinishReason::Completed);
+        session_known.compact().await.unwrap();
+
+        session_known
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: Some(sample_selection("conn-a", "model-zero")),
+                read_only: false,
+            })
+            .await
+            .unwrap();
+        let tk2 = session_known
+            .submit_turn(TurnInput::text("zero limit"))
+            .await
+            .unwrap();
+        let (_, rk2, _) = collect_until_turn_finished(&mut stream_known, tk2).await;
+        assert_eq!(rk2, TurnFinishReason::Completed);
+        assert_eq!(
+            *probe_known.seen_limits.lock().unwrap(),
+            vec![Some(128_000), None]
+        );
+        assert_eq!(
+            probe_known.seen_inputs.lock().unwrap()[0].max_summary_tokens,
+            18_000
+        );
+
+        enum FallbackPlan {
+            PrepareBgAtFull,
+            CompactNowAtFull {
+                planned: Mutex<Option<oneshot::Sender<()>>>,
+            },
+            CompactNowBeforeLatestCompactionRecord,
+            None,
+        }
+
+        enum FallbackCompact {
+            GatedFail {
+                entered: oneshot::Sender<()>,
+                release: oneshot::Receiver<()>,
+            },
+            Succeed {
+                summary: String,
+                done: Option<oneshot::Sender<()>>,
+            },
+        }
+
+        struct FallbackAndProjectionStrategy {
+            plans: Mutex<VecDeque<FallbackPlan>>,
+            compacts: Mutex<VecDeque<FallbackCompact>>,
+            seen_inputs: Mutex<Vec<CompactionInput>>,
+        }
+
+        #[async_trait]
+        impl CompactionStrategy for FallbackAndProjectionStrategy {
+            fn name(&self) -> &str {
+                "fallback-and-projection"
+            }
+
+            fn plan(
+                &self,
+                records: &[Record],
+                _estimated_tokens: u64,
+                _context_limit: Option<u64>,
+            ) -> CompactionPlan {
+                match self.plans.lock().unwrap().pop_front() {
+                    Some(FallbackPlan::PrepareBgAtFull) => CompactionPlan::PrepareBackground {
+                        boundary: CompactionBoundary {
+                            covered_record_count: records.len(),
+                            fingerprint: None,
+                        },
+                    },
+                    Some(FallbackPlan::CompactNowAtFull { planned }) => {
+                        if let Some(tx) = planned.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        CompactionPlan::CompactNow {
+                            boundary: CompactionBoundary {
+                                covered_record_count: records.len(),
+                                fingerprint: None,
+                            },
+                        }
+                    }
+                    Some(FallbackPlan::CompactNowBeforeLatestCompactionRecord) => {
+                        let compaction_idx = records
+                            .iter()
+                            .rposition(|r| matches!(r, Record::Compaction(_)))
+                            .expect("prior compaction record must exist");
+                        CompactionPlan::CompactNow {
+                            boundary: CompactionBoundary {
+                                covered_record_count: compaction_idx,
+                                fingerprint: None,
+                            },
+                        }
+                    }
+                    _ => CompactionPlan::None,
+                }
+            }
+
+            async fn compact(
+                &self,
+                input: CompactionInput,
+                _cancel: CancellationToken,
+            ) -> Result<CompactionResult> {
+                let boundary = input.boundary.clone();
+                self.seen_inputs.lock().unwrap().push(input);
+                let action = self.compacts.lock().unwrap().pop_front().unwrap();
+                match action {
+                    FallbackCompact::GatedFail { entered, release } => {
+                        let _ = entered.send(());
+                        let _ = release.await;
+                        Err(EngineError::new(
+                            ErrorCode::ProviderUnavailable,
+                            "bg compaction failed",
+                        ))
+                    }
+                    FallbackCompact::Succeed { summary, done } => {
+                        if let Some(tx) = done {
+                            let _ = tx.send(());
+                        }
+                        Ok(CompactionResult {
+                            summary,
+                            boundary,
+                            usage: None,
+                            wait_duration_ms: 0,
+                            completed_in_background: false,
+                        })
+                    }
+                }
+            }
+        }
+
+        let (bg_entered_tx, bg_entered_rx) = oneshot::channel();
+        let (bg_release_tx, bg_release_rx) = oneshot::channel();
+        let (compact_now_planned_tx, compact_now_planned_rx) = oneshot::channel();
+        let (bg_prior_done_tx, bg_prior_done_rx) = oneshot::channel();
+        let fb_strategy = Arc::new(FallbackAndProjectionStrategy {
+            plans: Mutex::new(VecDeque::from([
+                FallbackPlan::PrepareBgAtFull,
+                FallbackPlan::CompactNowAtFull {
+                    planned: Mutex::new(Some(compact_now_planned_tx)),
+                },
+                FallbackPlan::PrepareBgAtFull,
+                FallbackPlan::None,
+                FallbackPlan::CompactNowBeforeLatestCompactionRecord,
+            ])),
+            compacts: Mutex::new(VecDeque::from([
+                FallbackCompact::GatedFail {
+                    entered: bg_entered_tx,
+                    release: bg_release_rx,
+                },
+                FallbackCompact::Succeed {
+                    summary: "sync fallback summary".into(),
+                    done: None,
+                },
+                FallbackCompact::Succeed {
+                    summary: "bg prior summary".into(),
+                    done: Some(bg_prior_done_tx),
+                },
+                FallbackCompact::Succeed {
+                    summary: "chained incremental summary".into(),
+                    done: None,
+                },
+            ])),
+            seen_inputs: Mutex::new(Vec::new()),
+        });
+        let fb_adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        for reply in ["r1", "r2", "r3", "r4", "r5"] {
+            let reply_text = reply.to_string();
+            fb_adapter.push_sync(move |_req, _sink| {
+                Ok(GenerationOutcome {
+                    parts: vec![AssistantPart::Text {
+                        text: reply_text.clone(),
+                        provider_state: None,
+                    }],
+                    status: ResponseStatus::Completed,
+                    reason: None,
+                    usage: None,
+                    effective_service_tier: None,
+                })
+            });
+        }
+        let fb_engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_config(EngineConfig {
+                max_summary_tokens: 24_000,
+                ..Default::default()
+            })
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&fb_adapter) as _)
+            .with_compaction_strategy(Arc::clone(&fb_strategy) as _)
+            .build()
+            .unwrap();
+        let fb_session = fb_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut fb_stream = fb_session.subscribe(None).await.unwrap();
+
+        let f1 = fb_session
+            .submit_turn(TurnInput::text("raw oldest turn 1"))
+            .await
+            .unwrap();
+        let (_, fr1, _) = collect_until_turn_finished(&mut fb_stream, f1).await;
+        assert_eq!(fr1, TurnFinishReason::Completed);
+        wait_signal("fb_bg_entered", bg_entered_rx).await;
+
+        let f2 = fb_session
+            .submit_turn(TurnInput::text("turn 2 triggers fallback"))
+            .await
+            .unwrap();
+        wait_signal("fb_compact_now_planned", compact_now_planned_rx).await;
+        let _ = bg_release_tx.send(());
+        let (ev2, fr2, _) = collect_until_turn_finished(&mut fb_stream, f2).await;
+        assert_eq!(fr2, TurnFinishReason::Completed);
+        let compaction_sequence: Vec<&str> = ev2
+            .iter()
+            .filter_map(|e| match &e.event {
+                EngineEvent::CompactionFailed {
+                    automatic: true,
+                    error,
+                } if error.code == ErrorCode::ProviderUnavailable => Some("failed"),
+                EngineEvent::CompactionStarted { automatic: true } => Some("started"),
+                EngineEvent::CompactionCompleted { record }
+                    if record.summary == "sync fallback summary"
+                        && !record.completed_in_background =>
+                {
+                    Some("completed")
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(compaction_sequence, vec!["failed", "started", "completed"]);
+        let req2 = &fb_adapter.recorded_requests()[1];
+        let req2_texts: Vec<String> = req2
+            .messages
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(req2_texts, vec!["sync fallback summary"]);
+
+        let f3 = fb_session
+            .submit_turn(TurnInput::text("turn 3 starts bg"))
+            .await
+            .unwrap();
+        let (_, fr3, _) = collect_until_turn_finished(&mut fb_stream, f3).await;
+        assert_eq!(fr3, TurnFinishReason::Completed);
+        wait_signal("fb_bg_prior_done", bg_prior_done_rx).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let f4 = fb_session
+            .submit_turn(TurnInput::text(
+                "turn 4 adopts bg leaving delta before record",
+            ))
+            .await
+            .unwrap();
+        let (_, fr4, _) = collect_until_turn_finished(&mut fb_stream, f4).await;
+        assert_eq!(fr4, TurnFinishReason::Completed);
+
+        let f5 = fb_session
+            .submit_turn(TurnInput::text("turn 5 keeps tail"))
+            .await
+            .unwrap();
+        let (_, fr5, _) = collect_until_turn_finished(&mut fb_stream, f5).await;
+        assert_eq!(fr5, TurnFinishReason::Completed);
+
+        let seen = fb_strategy.seen_inputs.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(
+            seen.iter()
+                .all(|input| input.max_summary_tokens == 24_000)
+        );
+        let chained = &seen[3].records;
+        assert!(matches!(
+            chained.first(),
+            Some(Record::Compaction(c)) if c.summary == "bg prior summary"
+        ));
+        assert!(!chained.iter().any(|r| matches!(
+            r,
+            Record::User(u) if u.parts.iter().any(|p| matches!(p, ContentPart::Text { text } if text == "turn 3 starts bg"))
+        )));
+        assert!(chained.iter().any(|r| matches!(
+            r,
+            Record::User(u) if u.parts.iter().any(|p| matches!(p, ContentPart::Text { text } if text == "turn 4 adopts bg leaving delta before record"))
+        )));
     });
 }
