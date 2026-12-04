@@ -7585,6 +7585,20 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
             .unwrap();
         assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(!session.snapshot().await.unwrap().read_only);
+        let stored_read_only = backing
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .expect("session must exist in backing store")
+            .records
+            .iter()
+            .rev()
+            .find_map(|record| match record {
+                Record::Config(change) => Some(change.read_only),
+                _ => None,
+            });
+        assert_eq!(stored_read_only, Some(false));
 
         let (entered2_tx, entered2_rx) = oneshot::channel();
         let (release2_tx, release2_rx) = oneshot::channel();
@@ -7639,5 +7653,144 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
             .unwrap();
         let resumed = engine2.resume_session(session_id).await.unwrap();
         assert!(resumed.snapshot().await.unwrap().read_only);
+    });
+}
+
+#[test]
+fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume() {
+    block_on(async {
+        struct FailConfigWriter {
+            inner: Box<dyn SessionWriter>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for FailConfigWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Config(_)) {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "config append failed",
+                    ));
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct FailCreateAndDeleteStore {
+            inner: Arc<InMemorySessionStore>,
+            fail_delete: Arc<std::sync::atomic::AtomicBool>,
+            created_id: Arc<Mutex<Option<SessionId>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for FailCreateAndDeleteStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                *self.created_id.lock().unwrap() = Some(header.id);
+                Ok(Box::new(FailConfigWriter {
+                    inner: self.inner.create(header).await?,
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "cleanup delete failed",
+                    ));
+                }
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let backing = Arc::new(InMemorySessionStore::default());
+        let fail_delete = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let created_id = Arc::new(Mutex::new(None));
+        let store = Arc::new(FailCreateAndDeleteStore {
+            inner: Arc::clone(&backing),
+            fail_delete: Arc::clone(&fail_delete),
+            created_id: Arc::clone(&created_id),
+        });
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .build()
+            .unwrap();
+
+        let err = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: Some("strict".into()),
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    read_only: true,
+                },
+            })
+            .await
+            .err()
+            .expect("create_session must fail when initial config append fails");
+        assert_eq!(err.code, ErrorCode::StorageFailure);
+        assert!(err.details.get("cleanup_error").is_some());
+
+        let orphaned_id = created_id.lock().unwrap().expect("header was created");
+        assert!(
+            engine
+                .list_sessions(SessionFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let resume_err = engine
+            .resume_session(orphaned_id)
+            .await
+            .err()
+            .expect("resume_session must fail closed while incomplete cleanup is pending");
+        assert_eq!(resume_err.code, ErrorCode::StorageFailure);
+
+        fail_delete.store(false, std::sync::atomic::Ordering::SeqCst);
+        let recovered_err = engine
+            .resume_session(orphaned_id)
+            .await
+            .err()
+            .expect("recovered retry delete must reject incomplete session");
+        assert_eq!(recovered_err.code, ErrorCode::NotFound);
+        assert!(backing.sessions.lock().unwrap().is_empty());
     });
 }

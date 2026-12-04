@@ -153,6 +153,7 @@ impl EngineBuilder {
             oauth_providers: self.oauth_providers,
             credential_store: self.credential_store,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            incomplete_cleanups: Arc::new(Mutex::new(HashSet::new())),
             session_ops: SessionOpLocks::default(),
         })
     }
@@ -186,7 +187,25 @@ pub struct DefaultEngine {
     oauth_providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
     credential_store: Option<Arc<dyn CredentialStore>>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<SessionRuntime>>>>,
+    incomplete_cleanups: Arc<Mutex<HashSet<SessionId>>>,
     session_ops: SessionOpLocks,
+}
+
+async fn cleanup_incomplete_session(
+    store: &Arc<dyn SessionStore>,
+    incomplete_cleanups: &Mutex<HashSet<SessionId>>,
+    session_id: SessionId,
+) -> Option<EngineError> {
+    match store.delete(session_id).await {
+        Ok(_) => None,
+        Err(err) => {
+            let mut incomplete = incomplete_cleanups
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            incomplete.insert(session_id);
+            Some(err)
+        }
+    }
 }
 
 impl DefaultEngine {
@@ -250,6 +269,7 @@ impl Engine for DefaultEngine {
         let store = Arc::clone(&self.store);
         let deps = Arc::clone(&self.deps);
         let sessions = Arc::clone(&self.sessions);
+        let incomplete_cleanups = Arc::clone(&self.incomplete_cleanups);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         tokio::spawn(async move {
@@ -262,7 +282,7 @@ impl Engine for DefaultEngine {
             };
             if tx.is_closed() {
                 drop(writer);
-                let _ = store.delete(header.id).await;
+                cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
                 return;
             }
 
@@ -307,12 +327,16 @@ impl Engine for DefaultEngine {
                 Ok(()) if !tx.is_closed() => {}
                 Ok(()) => {
                     drop(writer);
-                    let _ = store.delete(header.id).await;
+                    cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
                     return;
                 }
-                Err(err) => {
+                Err(mut err) => {
                     drop(writer);
-                    let _ = store.delete(header.id).await;
+                    if let Some(cleanup_err) =
+                        cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await
+                    {
+                        err = err.with_detail("cleanup_error", cleanup_err.to_string());
+                    }
                     let _ = tx.send(Err(err));
                     return;
                 }
@@ -333,7 +357,7 @@ impl Engine for DefaultEngine {
             drop(active);
             let (_, observer_task) = runtime.close_state_and_writer(|| {}).await;
             drop(runtime);
-            let _ = store.delete(header.id).await;
+            cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
             drop(op_guard);
             SessionRuntime::finish_close_observers(observer_task).await;
         });
@@ -352,6 +376,34 @@ impl Engine for DefaultEngine {
             let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(existing) = sessions.get(&session_id) {
                 return Ok(Arc::clone(existing) as Arc<dyn SessionHandle>);
+            }
+        }
+        let is_incomplete = self
+            .incomplete_cleanups
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains(&session_id);
+        if is_incomplete {
+            match self.store.delete(session_id).await {
+                Ok(_) => {
+                    self.incomplete_cleanups
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .remove(&session_id);
+                    return Err(EngineError::new(
+                        ErrorCode::NotFound,
+                        "session creation did not complete",
+                    )
+                    .with_detail("session_id", session_id.to_string()));
+                }
+                Err(cleanup_err) => {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "incomplete session cleanup failed",
+                    )
+                    .with_detail("session_id", session_id.to_string())
+                    .with_detail("cleanup_error", cleanup_err.to_string()));
+                }
             }
         }
 
@@ -407,7 +459,15 @@ impl Engine for DefaultEngine {
     }
 
     async fn list_sessions(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
-        self.store.list(filter).await
+        let mut summaries = self.store.list(filter).await?;
+        let incomplete = self
+            .incomplete_cleanups
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if !incomplete.is_empty() {
+            summaries.retain(|summary| !incomplete.contains(&summary.id));
+        }
+        Ok(summaries)
     }
 
     async fn close_session(&self, session_id: SessionId) -> Result<()> {

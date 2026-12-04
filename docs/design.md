@@ -140,7 +140,7 @@ EngineError {
 | `ApiAdapter` | `PreparedRequest` から各 LLM API へのリクエスト変換、SSE 復元、usage 正規化、不透明 `ProviderState` の再送判定 | API 形式追加時にコアの会話ループ・永続化・UI アダプタを変更しない |
 | `OAuthProvider` | OAuth フロー開始・交換・ポーリング・更新・HTTP 認証適用・任意のモデル一覧/アカウント情報取得 | コアに特定ベンダー型を持たせない。認証レコードは共通トークン＋不透明 `metadata` とする |
 | `CredentialStore` | API キー・OAuth 資格情報の永続化と更新ロック | 既定は `0600` ファイル（パス注入可）とし、Keychain や外部シークレット管理へ差し替え可能 |
-| `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能 |
+| `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能。`SessionWriter::append` がエラーを返したときは可視レコードを残さない原子契約とし、エンジンはエラーを未コミットとして扱う |
 | `ModelCatalogSource` | モデル定義・能力・料金メタデータの供給 | 同梱・リモート配信・ユーザー上書き・ローカル実行時取得を合成可能にする |
 | `InstructionProvider` | グローバル／ワークスペース／パス発見時の指示テキスト供給 | `AGENTS.md` / `CLAUDE.md` や `@path` 展開を差し替え可能にする |
 | `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | 境界の整合性検証と採用はコアが担い、要約生成戦略を差し替え可能にする |
