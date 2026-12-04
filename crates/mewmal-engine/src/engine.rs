@@ -459,13 +459,27 @@ impl Engine for DefaultEngine {
     }
 
     async fn list_sessions(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
-        let mut summaries = self.store.list(filter).await?;
+        let has_incomplete = !self
+            .incomplete_cleanups
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_empty();
+        if !has_incomplete {
+            return self.store.list(filter).await;
+        }
+        let requested_limit = filter.limit;
+        let mut store_filter = filter;
+        store_filter.limit = None;
+        let mut summaries = self.store.list(store_filter).await?;
         let incomplete = self
             .incomplete_cleanups
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         if !incomplete.is_empty() {
             summaries.retain(|summary| !incomplete.contains(&summary.id));
+        }
+        if let Some(limit) = requested_limit {
+            summaries.truncate(limit);
         }
         Ok(summaries)
     }

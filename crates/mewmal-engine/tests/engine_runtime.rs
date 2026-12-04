@@ -7575,14 +7575,13 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
         drop(drop_cfg);
         let _ = release1_tx.send(());
 
-        session
-            .configure(SessionConfig {
-                system_prompt: None,
-                selection: Some(sel.clone()),
-                read_only: false,
-            })
-            .await
-            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while session.snapshot().await.unwrap().read_only {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for dropped configure to commit");
         assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(!session.snapshot().await.unwrap().read_only);
         let stored_read_only = backing
@@ -7599,6 +7598,16 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
                 _ => None,
             });
         assert_eq!(stored_read_only, Some(false));
+
+        session
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: Some(sel.clone()),
+                read_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let (entered2_tx, entered2_rx) = oneshot::channel();
         let (release2_tx, release2_rx) = oneshot::channel();
@@ -7713,7 +7722,12 @@ fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume()
         #[async_trait]
         impl SessionStore for FailCreateAndDeleteStore {
             async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-                *self.created_id.lock().unwrap() = Some(header.id);
+                {
+                    let mut slot = self.created_id.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(header.id);
+                    }
+                }
                 Ok(Box::new(FailConfigWriter {
                     inner: self.inner.create(header).await?,
                 }))
@@ -7724,7 +7738,16 @@ fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume()
             }
 
             async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
-                self.inner.list(filter).await
+                let limit = filter.limit;
+                let mut unlimited = filter;
+                unlimited.limit = None;
+                let mut summaries = self.inner.list(unlimited).await?;
+                let failed_id = *self.created_id.lock().unwrap();
+                summaries.sort_by_key(|summary| usize::from(Some(summary.id) != failed_id));
+                if let Some(limit) = limit {
+                    summaries.truncate(limit);
+                }
+                Ok(summaries)
             }
 
             async fn delete(&self, session_id: SessionId) -> Result<bool> {
@@ -7777,6 +7800,28 @@ fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume()
                 .is_empty()
         );
 
+        let healthy = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: None,
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    read_only: false,
+                },
+            })
+            .await
+            .unwrap();
+        let healthy_id = healthy.id();
+        let limited = engine
+            .list_sessions(SessionFilter {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id, healthy_id);
+
         let resume_err = engine
             .resume_session(orphaned_id)
             .await
@@ -7791,6 +7836,8 @@ fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume()
             .err()
             .expect("recovered retry delete must reject incomplete session");
         assert_eq!(recovered_err.code, ErrorCode::NotFound);
-        assert!(backing.sessions.lock().unwrap().is_empty());
+        let remaining_ids: Vec<SessionId> =
+            backing.sessions.lock().unwrap().keys().copied().collect();
+        assert_eq!(remaining_ids, vec![healthy_id]);
     });
 }
