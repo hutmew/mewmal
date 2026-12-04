@@ -14,9 +14,9 @@ use mewmal_core::{
     GenerationPhase, ImageAvailability, ImageData, ImageInputSupport, InteractionKind,
     InteractionResponse, ModelCapabilities, ModelId, ModelSelection, ProviderId, ProviderState,
     ReasoningMethod, ReasoningSpec, Record, RequestOptions, ResponseStatus, Result, RewindTarget,
-    SelectionChange, SessionConfig, SessionHeader, SessionId, SessionMetadata, ShellCommandRequest,
-    ShellExecution, ToolApprovalDecision, ToolApprovalPreview, ToolCall, ToolStatus,
-    TurnFinishReason, TurnId, TurnInput, Usage, UserMessage,
+    SelectionChange, SelectionPatch, SessionConfig, SessionHeader, SessionId, SessionMetadata,
+    ShellCommandRequest, ShellExecution, ToolApprovalDecision, ToolApprovalPreview, ToolCall,
+    ToolStatus, TurnFinishReason, TurnId, TurnInput, Usage, UserMessage,
     ports::{
         ApiAdapter, ApprovalContext, ApprovalDecision, ApprovalPolicy, CatalogModel,
         CatalogProvider, Engine, ExecutionEnvironment, GenerationOutcome, GenerationSink,
@@ -262,7 +262,11 @@ impl SessionStore for InMemorySessionStore {
                     .rev()
                     .find_map(|r| match r {
                         Record::Selection(change) => Some(Some(change.selection.clone())),
-                        Record::Config(change) => Some(change.selection.clone()),
+                        Record::Config(change) => match &change.selection {
+                            SelectionPatch::Unchanged => None,
+                            SelectionPatch::Set { selection } => Some(Some(selection.clone())),
+                            SelectionPatch::Clear => Some(None),
+                        },
                         _ => None,
                     })
                     .flatten();
@@ -7258,5 +7262,382 @@ fn pending_and_abandoned_create_session_do_not_block_unrelated_session_ops() {
                 .iter()
                 .all(|summary| summary.id != blocked_id)
         );
+    });
+}
+
+#[test]
+fn read_only_config_without_selection_still_applies_default_selection_on_resume() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let adapter1 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine1 = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter1)
+            .build()
+            .unwrap();
+
+        let created_read_only = engine1
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: Some("plan".into()),
+                    selection: None,
+                    read_only: true,
+                },
+            })
+            .await
+            .unwrap();
+        let created_read_only_id = created_read_only.id();
+        engine1.close_session(created_read_only_id).await.unwrap();
+
+        let configured_read_only = engine1
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let configured_read_only_id = configured_read_only.id();
+        configured_read_only
+            .configure(SessionConfig {
+                system_prompt: Some("strict".into()),
+                selection: None,
+                read_only: true,
+            })
+            .await
+            .unwrap();
+        engine1
+            .close_session(configured_read_only_id)
+            .await
+            .unwrap();
+
+        let explicit_clear_then_toggle = engine1
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: None,
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    read_only: false,
+                },
+            })
+            .await
+            .unwrap();
+        let explicit_clear_id = explicit_clear_then_toggle.id();
+        explicit_clear_then_toggle
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: None,
+                read_only: false,
+            })
+            .await
+            .unwrap();
+        explicit_clear_then_toggle
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: None,
+                read_only: true,
+            })
+            .await
+            .unwrap();
+        engine1.close_session(explicit_clear_id).await.unwrap();
+
+        let preserve_existing_selection = engine1
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: None,
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    read_only: false,
+                },
+            })
+            .await
+            .unwrap();
+        let preserve_existing_id = preserve_existing_selection.id();
+        preserve_existing_selection
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: Some(sample_selection("conn-a", "model-a")),
+                read_only: true,
+            })
+            .await
+            .unwrap();
+        engine1.close_session(preserve_existing_id).await.unwrap();
+
+        let default_selection = sample_selection("conn-a", "model-default");
+        let adapter2 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine2 = EngineBuilder::new(store)
+            .with_config(EngineConfig {
+                default_selection: Some(default_selection.clone()),
+                ..EngineConfig::default()
+            })
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter2)
+            .build()
+            .unwrap();
+
+        let resumed_created = engine2
+            .resume_session(created_read_only_id)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert!(resumed_created.read_only);
+        assert_eq!(resumed_created.system_prompt.as_deref(), Some("plan"));
+        assert_eq!(resumed_created.selection, Some(default_selection.clone()));
+
+        let resumed_configured = engine2
+            .resume_session(configured_read_only_id)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert!(resumed_configured.read_only);
+        assert_eq!(resumed_configured.system_prompt.as_deref(), Some("strict"));
+        assert_eq!(resumed_configured.selection, Some(default_selection));
+
+        let resumed_cleared = engine2
+            .resume_session(explicit_clear_id)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert!(resumed_cleared.read_only);
+        assert_eq!(resumed_cleared.selection, None);
+
+        let resumed_preserved = engine2
+            .resume_session(preserve_existing_id)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert!(resumed_preserved.read_only);
+        assert_eq!(
+            resumed_preserved.selection,
+            Some(sample_selection("conn-a", "model-a"))
+        );
+    });
+}
+
+#[test]
+fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+
+        struct GatedConfigureWriter {
+            inner: Box<dyn SessionWriter>,
+            armed: Arc<std::sync::atomic::AtomicBool>,
+            config_appends: Arc<std::sync::atomic::AtomicUsize>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedConfigureWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                let is_config = matches!(record, Record::Config(_));
+                if is_config && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                let result = self.inner.append(record).await;
+                if is_config && result.is_ok() {
+                    self.config_appends
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                result
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedConfigureStore {
+            inner: Arc<InMemorySessionStore>,
+            armed: Arc<std::sync::atomic::AtomicBool>,
+            config_appends: Arc<std::sync::atomic::AtomicUsize>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedConfigureStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedConfigureWriter {
+                    inner: self.inner.create(header).await?,
+                    armed: Arc::clone(&self.armed),
+                    config_appends: Arc::clone(&self.config_appends),
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let backing = Arc::new(InMemorySessionStore::default());
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config_appends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered1_tx, entered1_rx) = oneshot::channel();
+        let (release1_tx, release1_rx) = oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered1_tx)));
+        let release = Arc::new(Mutex::new(Some(release1_rx)));
+        let store = Arc::new(GatedConfigureStore {
+            inner: Arc::clone(&backing),
+            armed: Arc::clone(&armed),
+            config_appends: Arc::clone(&config_appends),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .build()
+            .unwrap();
+
+        let sel = sample_selection("conn-a", "model-a");
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: None,
+                    selection: Some(sel.clone()),
+                    read_only: true,
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut drop_cfg = Box::pin(session.configure(SessionConfig {
+            system_prompt: None,
+            selection: Some(sel.clone()),
+            read_only: false,
+        }));
+        let poll_cfg =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(drop_cfg.as_mut().poll(cx))).await;
+        assert!(matches!(poll_cfg, std::task::Poll::Pending));
+        tokio::time::timeout(Duration::from_secs(1), entered1_rx)
+            .await
+            .expect("timed out waiting for configure append")
+            .expect("entered channel dropped");
+
+        drop(drop_cfg);
+        let _ = release1_tx.send(());
+
+        session
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: Some(sel.clone()),
+                read_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!session.snapshot().await.unwrap().read_only);
+
+        let (entered2_tx, entered2_rx) = oneshot::channel();
+        let (release2_tx, release2_rx) = oneshot::channel();
+        *entered.lock().unwrap() = Some(entered2_tx);
+        *release.lock().unwrap() = Some(release2_rx);
+        session
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: Some(sel.clone()),
+                read_only: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(session.snapshot().await.unwrap().read_only);
+
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut drop_unlock = Box::pin(session.configure(SessionConfig {
+            system_prompt: None,
+            selection: Some(sel.clone()),
+            read_only: false,
+        }));
+        let poll_unlock =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(drop_unlock.as_mut().poll(cx))).await;
+        assert!(matches!(poll_unlock, std::task::Poll::Pending));
+        tokio::time::timeout(Duration::from_secs(1), entered2_rx)
+            .await
+            .expect("timed out waiting for second configure append")
+            .expect("entered2 channel dropped");
+
+        drop(drop_unlock);
+        let _ = release2_tx.send(());
+
+        session
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: Some(sel.clone()),
+                read_only: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert!(session.snapshot().await.unwrap().read_only);
+
+        engine.close_session(session_id).await.unwrap();
+
+        let adapter2 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let engine2 = EngineBuilder::new(backing)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter2)
+            .build()
+            .unwrap();
+        let resumed = engine2.resume_session(session_id).await.unwrap();
+        assert!(resumed.snapshot().await.unwrap().read_only);
     });
 }

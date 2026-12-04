@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, Weak};
 use async_trait::async_trait;
 use mewmal_core::{
     ApiFormat, ConnectionId, CreateSessionRequest, EngineError, ErrorCode, ProviderId, Record,
-    Result, SelectionChange, SessionConfig, SessionConfigChange, SessionHeader, SessionId,
+    Result, SelectionChange, SelectionPatch, SessionConfig, SessionConfigChange, SessionHeader,
+    SessionId,
     ports::{
         ApiAdapter, ApprovalPolicy, CompactionStrategy, CredentialStore, Engine,
         ExecutionEnvironment, InstructionEntry, InstructionProvider, InstructionScope,
@@ -267,10 +268,16 @@ impl Engine for DefaultEngine {
 
             let init_result: Result<()> = async {
                 if config.read_only || config.system_prompt.is_some() {
+                    let selection = match &config.selection {
+                        Some(selection) => SelectionPatch::Set {
+                            selection: selection.clone(),
+                        },
+                        None => SelectionPatch::Unchanged,
+                    };
                     writer
                         .append(Record::Config(SessionConfigChange {
                             system_prompt: config.system_prompt.clone(),
-                            selection: config.selection.clone(),
+                            selection,
                             read_only: config.read_only,
                             created_at_ms: now,
                         }))

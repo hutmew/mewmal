@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use mewmal_core::{
     AssistantPart, AssistantResponse, CallId, ContentPart, ImageAvailability, ModelSelection,
-    Record, ResponseStatus, ShellExecution, ToolCall, ToolResult, ToolStatus, Usage,
+    Record, ResponseStatus, SelectionPatch, ShellExecution, ToolCall, ToolResult, ToolStatus,
+    Usage,
     ports::{InputMessage, InputPart, InstructionEntry, Role},
 };
 
@@ -354,7 +355,11 @@ fn estimate_content_part_bytes(part: &ContentPart) -> u64 {
 pub(crate) fn last_selection(records: &[Record]) -> Option<Option<ModelSelection>> {
     records.iter().rev().find_map(|record| match record {
         Record::Selection(change) => Some(Some(change.selection.clone())),
-        Record::Config(change) => Some(change.selection.clone()),
+        Record::Config(change) => match &change.selection {
+            SelectionPatch::Unchanged => None,
+            SelectionPatch::Set { selection } => Some(Some(selection.clone())),
+            SelectionPatch::Clear => Some(None),
+        },
         _ => None,
     })
 }

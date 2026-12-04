@@ -19,12 +19,29 @@ pub struct SessionHeader {
     pub version: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SelectionPatch {
+    #[default]
+    Unchanged,
+    Set {
+        selection: ModelSelection,
+    },
+    Clear,
+}
+
+impl SelectionPatch {
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionConfigChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selection: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "SelectionPatch::is_unchanged")]
+    pub selection: SelectionPatch,
     #[serde(default)]
     pub read_only: bool,
     pub created_at_ms: u64,
@@ -400,7 +417,9 @@ mod tests {
 
         let config = Record::Config(SessionConfigChange {
             system_prompt: Some("plan mode only".into()),
-            selection: Some(sample_selection()),
+            selection: SelectionPatch::Set {
+                selection: sample_selection(),
+            },
             read_only: true,
             created_at_ms: 40,
         });
@@ -409,5 +428,26 @@ mod tests {
         let encoded = serde_json::to_string(&config).unwrap();
         let decoded: Record = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, config);
+
+        let unchanged = Record::Config(SessionConfigChange {
+            system_prompt: None,
+            selection: SelectionPatch::Unchanged,
+            read_only: true,
+            created_at_ms: 41,
+        });
+        let unchanged_json: Value = serde_json::to_value(&unchanged).unwrap();
+        assert!(unchanged_json["data"].get("selection").is_none());
+        let decoded_unchanged: Record = serde_json::from_value(unchanged_json).unwrap();
+        assert_eq!(decoded_unchanged, unchanged);
+
+        let cleared = Record::Config(SessionConfigChange {
+            system_prompt: None,
+            selection: SelectionPatch::Clear,
+            read_only: false,
+            created_at_ms: 42,
+        });
+        let cleared_json = serde_json::to_string(&cleared).unwrap();
+        let decoded_cleared: Record = serde_json::from_str(&cleared_json).unwrap();
+        assert_eq!(decoded_cleared, cleared);
     }
 }
