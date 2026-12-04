@@ -1,0 +1,732 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use mewmal_core::{
+    CompactionBoundary, ConnectionId, EngineError, ErrorCode, ModelCost, ModelId, ModelSelection,
+    Record, Result, RewindRecord, RewindTarget, SelectionChange, SelectionPatch, SessionConfig,
+    SessionConfigChange, TurnId, Usage, UsageArchive, ports::CompactionResult,
+    record::InstructionDiscovery,
+};
+
+use crate::projection;
+
+pub(crate) fn record_turn_id(record: &Record) -> Option<TurnId> {
+    match record {
+        Record::User(user) => Some(user.turn_id),
+        Record::Assistant(assistant) => Some(assistant.turn_id),
+        Record::Tool(tool) => Some(tool.turn_id),
+        Record::Process(process) => Some(process.turn_id),
+        Record::Approval(audit) => Some(audit.turn_id),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_rewind_cut(records: &[Record], target: RewindTarget) -> Result<usize> {
+    let min_prefix = usize::from(matches!(records.first(), Some(Record::Session(_))));
+    match target {
+        RewindTarget::RecordCount { count } => {
+            if count > records.len() {
+                return Err(EngineError::new(
+                    ErrorCode::InvalidInput,
+                    "rewind record count exceeds history length",
+                )
+                .with_detail("count", count)
+                .with_detail("record_count", records.len()));
+            }
+            if count < min_prefix {
+                return Err(EngineError::new(
+                    ErrorCode::InvalidInput,
+                    "cannot rewind past session header",
+                )
+                .with_detail("count", count));
+            }
+            Ok(count)
+        }
+        RewindTarget::BeforeTurn { turn_id } => {
+            let cut = records
+                .iter()
+                .position(|record| record_turn_id(record) == Some(turn_id))
+                .ok_or_else(|| {
+                    EngineError::new(ErrorCode::NotFound, "turn not found in session history")
+                        .with_detail("turn_id", turn_id.to_string())
+                })?;
+            if cut < min_prefix {
+                return Err(EngineError::new(
+                    ErrorCode::InvalidInput,
+                    "cannot rewind past session header",
+                )
+                .with_detail("turn_id", turn_id.to_string()));
+            }
+            Ok(cut)
+        }
+    }
+}
+
+pub(crate) fn collect_usage_model_keys(records: &[Record]) -> Vec<(ConnectionId, ModelId)> {
+    let mut seen = HashSet::new();
+    let mut keys = Vec::new();
+    for record in records {
+        let selection = match record {
+            Record::Assistant(response) | Record::CompactionAttempt(response)
+                if response.usage.is_some() =>
+            {
+                &response.selection
+            }
+            _ => continue,
+        };
+        let key = (selection.connection_id.clone(), selection.model_id.clone());
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+pub(crate) fn build_usage_archive(
+    removed: &[Record],
+    cost_lookup: &HashMap<(ConnectionId, ModelId), Option<ModelCost>>,
+    now: u64,
+) -> Option<UsageArchive> {
+    let mut usage = Usage::default();
+    let mut compaction_usage = Usage::default();
+    let mut cost_usd = 0.0_f64;
+    let mut cost_partly_unknown = false;
+    let mut has_any = false;
+
+    for record in removed {
+        match record {
+            Record::UsageArchive(previous) => {
+                usage.accumulate(previous.usage);
+                compaction_usage.accumulate(previous.compaction_usage);
+                cost_usd += previous.cost_usd;
+                cost_partly_unknown |= previous.cost_partly_unknown;
+                has_any = true;
+            }
+            Record::Assistant(response) => {
+                if let Some(entry_usage) = response.usage {
+                    usage.accumulate(entry_usage);
+                    has_any = true;
+                    accumulate_cost(
+                        &response.selection,
+                        &entry_usage,
+                        cost_lookup,
+                        &mut cost_usd,
+                        &mut cost_partly_unknown,
+                    );
+                }
+            }
+            Record::CompactionAttempt(response) => {
+                if let Some(entry_usage) = response.usage {
+                    compaction_usage.accumulate(entry_usage);
+                    has_any = true;
+                    accumulate_cost(
+                        &response.selection,
+                        &entry_usage,
+                        cost_lookup,
+                        &mut cost_usd,
+                        &mut cost_partly_unknown,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    has_any.then_some(UsageArchive {
+        usage,
+        compaction_usage,
+        cost_usd,
+        cost_partly_unknown,
+        created_at_ms: now,
+    })
+}
+
+fn accumulate_cost(
+    selection: &ModelSelection,
+    usage: &Usage,
+    cost_lookup: &HashMap<(ConnectionId, ModelId), Option<ModelCost>>,
+    cost_usd: &mut f64,
+    cost_partly_unknown: &mut bool,
+) {
+    let key = (selection.connection_id.clone(), selection.model_id.clone());
+    match cost_lookup.get(&key).and_then(|cost| cost.as_ref()) {
+        Some(cost) => match cost.calculate_usd(usage) {
+            Some(usd) if usd.is_finite() => *cost_usd += usd,
+            _ => *cost_partly_unknown = true,
+        },
+        None => *cost_partly_unknown = true,
+    }
+}
+
+pub(crate) fn build_rewound_records(
+    records: &[Record],
+    cut: usize,
+    live_config: &SessionConfig,
+    archive: Option<UsageArchive>,
+    new_generation: u64,
+    now: u64,
+) -> Vec<Record> {
+    let mut rewound = records[..cut].to_vec();
+    if let Some(archive) = archive {
+        rewound.push(Record::UsageArchive(archive));
+    }
+
+    let (projected_prompt, projected_read_only) = projection::last_session_config(&rewound);
+    let projected_selection = projection::last_selection(&rewound);
+    let old_selection = projection::last_selection(records);
+    let target_selection = if live_config.selection.is_some() {
+        Some(live_config.selection.clone())
+    } else if matches!(old_selection, Some(None)) {
+        Some(None)
+    } else {
+        None
+    };
+
+    let need_config_fields = projected_prompt != live_config.system_prompt
+        || projected_read_only != live_config.read_only;
+    let need_selection = projected_selection != target_selection;
+
+    if need_config_fields || (need_selection && matches!(target_selection, Some(None))) {
+        let selection = if need_selection {
+            match &live_config.selection {
+                Some(selection) => SelectionPatch::Set {
+                    selection: selection.clone(),
+                },
+                None => SelectionPatch::Clear,
+            }
+        } else {
+            SelectionPatch::Unchanged
+        };
+        rewound.push(Record::Config(SessionConfigChange {
+            system_prompt: live_config.system_prompt.clone(),
+            selection,
+            read_only: live_config.read_only,
+            created_at_ms: now,
+        }));
+    } else if need_selection && let Some(selection) = &live_config.selection {
+        rewound.push(Record::Selection(SelectionChange {
+            selection: selection.clone(),
+            created_at_ms: now,
+        }));
+    }
+
+    rewound.push(Record::Rewind(RewindRecord {
+        generation: new_generation,
+        created_at_ms: now,
+    }));
+    rewound
+}
+
+pub(crate) fn latest_compaction_covered_count(records: &[Record]) -> usize {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::Compaction(compaction) if !compaction.summary.trim().is_empty() => {
+                Some(compaction.boundary.covered_record_count.min(records.len()))
+            }
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn has_compactable_records(records: &[Record]) -> bool {
+    let start = latest_compaction_covered_count(records);
+    records[start..].iter().any(|record| {
+        record.is_model_visible() && !matches!(record, Record::Compaction(_) | Record::Rewind(_))
+    })
+}
+
+pub(crate) fn project_compaction_records(
+    records: &[Record],
+    covered_record_count: usize,
+) -> Vec<Record> {
+    let prefix = &records[..covered_record_count.min(records.len())];
+    let latest_compaction = prefix.iter().rev().find_map(|record| match record {
+        Record::Compaction(compaction) if !compaction.summary.trim().is_empty() => Some(compaction),
+        _ => None,
+    });
+
+    let mut projected = Vec::new();
+    let start = match latest_compaction {
+        Some(compaction) => {
+            projected.push(Record::Compaction(compaction.clone()));
+            compaction.boundary.covered_record_count.min(prefix.len())
+        }
+        None => 0,
+    };
+
+    for record in &prefix[start..] {
+        if record.is_model_visible() && !matches!(record, Record::Compaction(_) | Record::Rewind(_))
+        {
+            projected.push(record.clone());
+        }
+    }
+    projected
+}
+
+pub(crate) fn validate_planned_boundary(
+    records: &[Record],
+    boundary: &CompactionBoundary,
+) -> Result<()> {
+    let prev_covered = latest_compaction_covered_count(records);
+    if boundary.covered_record_count <= prev_covered
+        || boundary.covered_record_count > records.len()
+    {
+        return Err(EngineError::new(
+            ErrorCode::InvalidState,
+            "compaction boundary is out of range or makes no forward progress",
+        )
+        .with_detail("covered_record_count", boundary.covered_record_count)
+        .with_detail("previous_covered_record_count", prev_covered)
+        .with_detail("record_count", records.len()));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_compaction_result(
+    records: &[Record],
+    snapshot_len: usize,
+    planned: &CompactionBoundary,
+    result: &CompactionResult,
+) -> Result<()> {
+    if result.summary.trim().is_empty() {
+        return Err(EngineError::new(
+            ErrorCode::ProtocolError,
+            "compaction strategy returned an empty summary",
+        ));
+    }
+
+    let prev_covered = latest_compaction_covered_count(records);
+    let max_allowed = planned
+        .covered_record_count
+        .min(snapshot_len)
+        .min(records.len());
+    if result.boundary.covered_record_count <= prev_covered
+        || result.boundary.covered_record_count > max_allowed
+    {
+        return Err(EngineError::new(
+            ErrorCode::ProtocolError,
+            "compaction result boundary is outside the allowed range",
+        )
+        .with_detail("covered_record_count", result.boundary.covered_record_count)
+        .with_detail("previous_covered_record_count", prev_covered)
+        .with_detail("max_allowed_record_count", max_allowed));
+    }
+
+    if let Some(expected_fp) = &planned.fingerprint
+        && result.boundary.fingerprint.as_deref() != Some(expected_fp.as_str())
+    {
+        return Err(EngineError::new(
+            ErrorCode::ProtocolError,
+            "compaction result fingerprint does not match planned boundary",
+        )
+        .with_detail("expected_fingerprint", expected_fp.clone()));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn resolve_fork_config(
+    source_config: &SessionConfig,
+    requested: SessionConfig,
+    default_selection: Option<&ModelSelection>,
+) -> SessionConfig {
+    SessionConfig {
+        system_prompt: requested
+            .system_prompt
+            .or_else(|| source_config.system_prompt.clone()),
+        selection: requested
+            .selection
+            .or_else(|| source_config.selection.clone())
+            .or_else(|| default_selection.cloned()),
+        read_only: source_config.read_only || requested.read_only,
+    }
+}
+
+pub(crate) fn build_initial_session_records(
+    config: &SessionConfig,
+    instruction_directories: Vec<PathBuf>,
+    now: u64,
+) -> Vec<Record> {
+    let mut records = Vec::new();
+    if config.read_only || config.system_prompt.is_some() {
+        let selection = match &config.selection {
+            Some(selection) => SelectionPatch::Set {
+                selection: selection.clone(),
+            },
+            None => SelectionPatch::Unchanged,
+        };
+        records.push(Record::Config(SessionConfigChange {
+            system_prompt: config.system_prompt.clone(),
+            selection,
+            read_only: config.read_only,
+            created_at_ms: now,
+        }));
+    } else if let Some(selection) = &config.selection {
+        records.push(Record::Selection(SelectionChange {
+            selection: selection.clone(),
+            created_at_ms: now,
+        }));
+    }
+
+    if !instruction_directories.is_empty() {
+        records.push(Record::Instructions(InstructionDiscovery {
+            directories: instruction_directories,
+            created_at_ms: now,
+        }));
+    }
+    records
+}
+
+pub(crate) fn build_forked_records(
+    source_records: &[Record],
+    child_config: &SessionConfig,
+    instruction_directories: Vec<PathBuf>,
+    initial_store_len: usize,
+    now: u64,
+) -> Vec<Record> {
+    let mut records = build_initial_session_records(child_config, instruction_directories, now);
+    let base_offset = initial_store_len + records.len();
+
+    let keep: Vec<bool> = source_records
+        .iter()
+        .map(|record| record.is_model_visible() && !matches!(record, Record::Rewind(_)))
+        .collect();
+
+    let mut index_map = Vec::with_capacity(source_records.len() + 1);
+    let mut mapped = base_offset;
+    for &kept in &keep {
+        index_map.push(mapped);
+        if kept {
+            mapped += 1;
+        }
+    }
+    index_map.push(mapped);
+
+    for (record, &kept) in source_records.iter().zip(&keep) {
+        if !kept {
+            continue;
+        }
+        match record {
+            Record::Compaction(compaction) => {
+                let mut cloned = compaction.clone();
+                let old_covered = cloned
+                    .boundary
+                    .covered_record_count
+                    .min(source_records.len());
+                cloned.boundary.covered_record_count = index_map[old_covered];
+                records.push(Record::Compaction(cloned));
+            }
+            other => records.push(other.clone()),
+        }
+    }
+
+    records
+}
+
+#[cfg(test)]
+mod tests {
+    use mewmal_core::{
+        ApiFormat, ApprovalAudit, AssistantPart, AssistantResponse, CallId, CompactionId,
+        CompactionRecord, ContentPart, ExecutionId, ModelRate, RequestOptions, ResponseStatus,
+        SessionHeader, SessionId, ShellExecution, ToolStatus, UserMessage,
+        record::RECORD_FORMAT_VERSION,
+    };
+    use serde_json::Map;
+
+    use super::*;
+
+    fn sample_selection(model: &str) -> ModelSelection {
+        ModelSelection {
+            connection_id: ConnectionId::parse("conn-a").unwrap(),
+            model_id: ModelId::parse(model).unwrap(),
+            options: RequestOptions::default(),
+        }
+    }
+
+    fn header(ts: u64) -> Record {
+        Record::Session(SessionHeader {
+            id: SessionId::new(),
+            cwd: PathBuf::from("/workspace"),
+            parent_session_id: None,
+            created_at_ms: ts,
+            version: RECORD_FORMAT_VERSION,
+        })
+    }
+
+    fn user(turn_id: TurnId, text: &str, ts: u64) -> Record {
+        Record::User(UserMessage {
+            turn_id,
+            parts: vec![ContentPart::Text { text: text.into() }],
+            created_at_ms: ts,
+        })
+    }
+
+    fn assistant(turn_id: TurnId, text: &str, usage: Option<Usage>, ts: u64) -> Record {
+        Record::Assistant(AssistantResponse {
+            turn_id,
+            attempt: 1,
+            selection: sample_selection("model-a"),
+            api_format: ApiFormat::Responses,
+            parts: vec![AssistantPart::Text {
+                text: text.into(),
+                provider_state: None,
+            }],
+            status: ResponseStatus::Completed,
+            reason: None,
+            usage,
+            effective_service_tier: None,
+            created_at_ms: ts,
+        })
+    }
+
+    #[test]
+    fn resolve_rewind_cut_validates_bounds_and_turn_ids() {
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let records = vec![header(1), user(t1, "one", 2), user(t2, "two", 3)];
+
+        assert_eq!(
+            resolve_rewind_cut(&records, RewindTarget::BeforeTurn { turn_id: t2 }).unwrap(),
+            2
+        );
+        assert_eq!(
+            resolve_rewind_cut(&records, RewindTarget::RecordCount { count: 1 }).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_rewind_cut(&records, RewindTarget::RecordCount { count: 3 }).unwrap(),
+            3
+        );
+        assert_eq!(
+            resolve_rewind_cut(&records, RewindTarget::RecordCount { count: 0 })
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            resolve_rewind_cut(&records, RewindTarget::RecordCount { count: 4 })
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            resolve_rewind_cut(
+                &records,
+                RewindTarget::BeforeTurn {
+                    turn_id: TurnId::new(),
+                },
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn build_usage_archive_accumulates_usage_and_marks_unknown_cost() {
+        let t1 = TurnId::new();
+        let removed = vec![
+            Record::UsageArchive(UsageArchive {
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    ..Default::default()
+                },
+                compaction_usage: Usage {
+                    input_tokens: 2,
+                    output_tokens: 1,
+                    ..Default::default()
+                },
+                cost_usd: 0.25,
+                cost_partly_unknown: false,
+                created_at_ms: 1,
+            }),
+            assistant(
+                t1,
+                "hi",
+                Some(Usage {
+                    input_tokens: 1_000_000,
+                    output_tokens: 500_000,
+                    ..Default::default()
+                }),
+                2,
+            ),
+            Record::CompactionAttempt(AssistantResponse {
+                turn_id: TurnId::new(),
+                attempt: 1,
+                selection: sample_selection("unknown-model"),
+                api_format: ApiFormat::Responses,
+                parts: vec![],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: Some(Usage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    ..Default::default()
+                }),
+                effective_service_tier: None,
+                created_at_ms: 3,
+            }),
+        ];
+
+        let mut lookup = HashMap::new();
+        lookup.insert(
+            (
+                ConnectionId::parse("conn-a").unwrap(),
+                ModelId::parse("model-a").unwrap(),
+            ),
+            Some(ModelCost::TokenFixed {
+                rate: ModelRate {
+                    input_tokens_up_to: None,
+                    input_per_million: 2.0,
+                    output_per_million: 4.0,
+                    cache_read_per_million: None,
+                    cache_write_per_million: None,
+                },
+            }),
+        );
+        lookup.insert(
+            (
+                ConnectionId::parse("conn-a").unwrap(),
+                ModelId::parse("unknown-model").unwrap(),
+            ),
+            Some(ModelCost::Variable),
+        );
+
+        let archive = build_usage_archive(&removed, &lookup, 99).unwrap();
+        assert_eq!(archive.usage.input_tokens, 1_000_010);
+        assert_eq!(archive.usage.output_tokens, 500_005);
+        assert_eq!(archive.compaction_usage.input_tokens, 102);
+        assert_eq!(archive.compaction_usage.output_tokens, 51);
+        assert!((archive.cost_usd - 4.25).abs() < 1e-9);
+        assert!(archive.cost_partly_unknown);
+        assert_eq!(archive.created_at_ms, 99);
+    }
+
+    #[test]
+    fn build_forked_records_excludes_non_context_shells_and_remaps_compaction_boundary() {
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let source_records = vec![
+            header(1),
+            Record::Shell(ShellExecution {
+                execution_id: ExecutionId::parse("exec-hidden").unwrap(),
+                command: "secret".into(),
+                cwd: PathBuf::from("/workspace"),
+                include_in_context: false,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                output_preview: "hidden output".into(),
+                full_log_path: None,
+                duration_ms: 5,
+                created_at_ms: 2,
+            }),
+            user(t1, "before compaction", 3),
+            Record::Approval(ApprovalAudit {
+                turn_id: t1,
+                call_id: CallId::parse("c1").unwrap(),
+                tool_name: "Bash".into(),
+                policy_name: "manual".into(),
+                approved: true,
+                reason: None,
+                evidence: Map::new(),
+                created_at_ms: 4,
+            }),
+            assistant(t1, "reply 1", None, 5),
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "summary of t1".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: 5,
+                    fingerprint: Some("fp-1".into()),
+                },
+                wait_duration_ms: 0,
+                completed_in_background: true,
+                created_at_ms: 6,
+            }),
+            Record::Shell(ShellExecution {
+                execution_id: ExecutionId::parse("exec-visible").unwrap(),
+                command: "echo hi".into(),
+                cwd: PathBuf::from("/workspace"),
+                include_in_context: true,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                output_preview: "hi".into(),
+                full_log_path: None,
+                duration_ms: 5,
+                created_at_ms: 7,
+            }),
+            user(t2, "after compaction", 8),
+        ];
+
+        let child_config = SessionConfig {
+            system_prompt: Some("child prompt".into()),
+            selection: Some(sample_selection("model-a")),
+            read_only: true,
+        };
+        let appended = build_forked_records(&source_records, &child_config, vec![], 1, 10);
+        let mut child_records = vec![header(10)];
+        child_records.extend(appended);
+
+        assert!(
+            !child_records
+                .iter()
+                .any(|r| matches!(r, Record::Shell(s) if !s.include_in_context))
+        );
+        assert!(
+            !child_records
+                .iter()
+                .any(|r| matches!(r, Record::Approval(_)))
+        );
+        assert_eq!(
+            projection::project_messages(&child_records),
+            projection::project_messages(&source_records)
+        );
+    }
+
+    #[test]
+    fn project_compaction_records_excludes_hidden_shells_and_keeps_prior_summary_first() {
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let records = vec![
+            header(1),
+            user(t1, "superseded", 2),
+            user(t2, "post-boundary", 3),
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "prior summary".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: 2,
+                    fingerprint: None,
+                },
+                wait_duration_ms: 0,
+                completed_in_background: true,
+                created_at_ms: 4,
+            }),
+            Record::Shell(ShellExecution {
+                execution_id: ExecutionId::parse("exec-hidden").unwrap(),
+                command: "env".into(),
+                cwd: PathBuf::from("/workspace"),
+                include_in_context: false,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                output_preview: "SECRET=1".into(),
+                full_log_path: None,
+                duration_ms: 1,
+                created_at_ms: 5,
+            }),
+            assistant(t2, "visible reply", None, 6),
+        ];
+
+        let projected = project_compaction_records(&records, records.len());
+        assert_eq!(projected.len(), 3);
+        assert!(matches!(
+            &projected[0],
+            Record::Compaction(c) if c.summary == "prior summary"
+        ));
+        assert!(matches!(&projected[1], Record::User(u) if u.turn_id == t2));
+        assert!(matches!(&projected[2], Record::Assistant(a) if a.turn_id == t2));
+    }
+}

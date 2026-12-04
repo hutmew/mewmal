@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 pub mod config;
 pub mod engine;
 mod events;
+mod history;
 mod interaction;
 mod locks;
 mod projection;

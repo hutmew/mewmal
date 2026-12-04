@@ -19,12 +19,13 @@ use mewmal_core::{
     ToolStatus, TurnFinishReason, TurnId, TurnInput, Usage, UserMessage,
     ports::{
         ApiAdapter, ApprovalContext, ApprovalDecision, ApprovalPolicy, CatalogModel,
-        CatalogProvider, Engine, ExecutionEnvironment, GenerationOutcome, GenerationSink,
-        GenerationStreamEvent, InputPart, InstructionEntry, InstructionProvider, InstructionScope,
-        ModelCatalogSource, ModelQuery, PreparedRequest, PreparedToolCall, ReplacementResult,
-        ResolvedModel, ResourceLock, Role, SessionFilter, SessionObserver, SessionStore,
-        SessionSummary, SessionWriter, Tool, ToolContext, ToolDefinition, ToolExecutionOutput,
-        ToolOutputSink, ToolProvider,
+        CatalogProvider, CompactionInput, CompactionPlan, CompactionResult, CompactionStrategy,
+        Engine, ExecutionEnvironment, GenerationOutcome, GenerationSink, GenerationStreamEvent,
+        InputPart, InstructionEntry, InstructionProvider, InstructionScope, ModelCatalogSource,
+        ModelQuery, PreparedRequest, PreparedToolCall, ReplacementResult, ResolvedModel,
+        ResourceLock, Role, SessionFilter, SessionObserver, SessionStore, SessionSummary,
+        SessionWriter, Tool, ToolContext, ToolDefinition, ToolExecutionOutput, ToolOutputSink,
+        ToolProvider,
     },
     record::RECORD_FORMAT_VERSION,
 };
@@ -2767,14 +2768,6 @@ fn explicit_placeholders_and_noop_env_return_structured_unsupported_errors() {
             ErrorCode::InvalidConfiguration
         );
         assert_eq!(
-            session
-                .rewind(RewindTarget::RecordCount { count: 0 })
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::UnsupportedCapability
-        );
-        assert_eq!(
             session.compact().await.unwrap_err().code,
             ErrorCode::UnsupportedCapability
         );
@@ -2802,15 +2795,6 @@ fn explicit_placeholders_and_noop_env_return_structured_unsupported_errors() {
         );
 
         let pid = ProviderId::parse("synthetic-oauth").unwrap();
-        assert_eq!(
-            engine
-                .fork_session(session.id(), None, SessionConfig::default())
-                .await
-                .err()
-                .unwrap()
-                .code,
-            ErrorCode::UnsupportedCapability
-        );
         assert_eq!(
             engine.start_auth_flow(&pid, None).await.unwrap_err().code,
             ErrorCode::UnsupportedCapability
@@ -7839,5 +7823,1290 @@ fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume()
         let remaining_ids: Vec<SessionId> =
             backing.sessions.lock().unwrap().keys().copied().collect();
         assert_eq!(remaining_ids, vec![healthy_id]);
+    });
+}
+
+#[test]
+fn rewind_preserves_usage_archive_live_config_and_bumps_generation_across_resume() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let catalog = Arc::new(FakeCatalog {
+            models: vec![ResolvedModel {
+                provider_id: Some(ProviderId::parse("prov-a").unwrap()),
+                model: CatalogModel {
+                    id: ModelId::parse("model-a").unwrap(),
+                    name: "Model A".into(),
+                    description: None,
+                    capabilities: ModelCapabilities {
+                        api_format: Some(ApiFormat::Responses),
+                        context_limit: 128_000,
+                        output_limit: Some(4_096),
+                        tool_call: true,
+                        image_input: ImageInputSupport::Supported,
+                        reasoning: ReasoningSpec::default(),
+                    },
+                    cost: Some(mewmal_core::ModelCost::TokenFixed {
+                        rate: mewmal_core::ModelRate {
+                            input_tokens_up_to: None,
+                            input_per_million: 1.0,
+                            output_per_million: 2.0,
+                            cache_read_per_million: None,
+                            cache_write_per_million: None,
+                        },
+                    }),
+                    provider_metadata: serde_json::Map::new(),
+                },
+                context_is_default: false,
+                inferred: false,
+            }],
+        });
+
+        let adapter1 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter1.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "reply 1".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: Some(Usage {
+                    input_tokens: 1_000_000,
+                    output_tokens: 500_000,
+                    ..Default::default()
+                }),
+                effective_service_tier: None,
+            })
+        });
+        adapter1.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "reply 2".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: Some(Usage {
+                    input_tokens: 2_000_000,
+                    output_tokens: 500_000,
+                    ..Default::default()
+                }),
+                effective_service_tier: None,
+            })
+        });
+
+        let engine1 = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_connection(ConnectionProfile {
+                id: ConnectionId::parse("conn-a").unwrap(),
+                provider_id: Some(ProviderId::parse("prov-a").unwrap()),
+                default_api_format: ApiFormat::Responses,
+                auto_api_format: false,
+            })
+            .with_api_adapter(Arc::clone(&adapter1) as _)
+            .with_catalog(Arc::clone(&catalog) as _)
+            .build()
+            .unwrap();
+
+        let sel_a = sample_selection("conn-a", "model-a");
+        let sel_b = sample_selection("conn-a", "model-b");
+        let session = engine1
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    system_prompt: None,
+                    selection: Some(sel_a.clone()),
+                    read_only: false,
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let t1 = session
+            .submit_turn(TurnInput::text("turn 1"))
+            .await
+            .unwrap();
+        let (_, r1, _) = collect_until_turn_finished(&mut stream, t1).await;
+        assert_eq!(r1, TurnFinishReason::Completed);
+
+        let t2 = session
+            .submit_turn(TurnInput::text("turn 2"))
+            .await
+            .unwrap();
+        let (_, r2, _) = collect_until_turn_finished(&mut stream, t2).await;
+        assert_eq!(r2, TurnFinishReason::Completed);
+
+        session
+            .configure(SessionConfig {
+                system_prompt: Some("strict after turn 2".into()),
+                selection: Some(sel_b.clone()),
+                read_only: true,
+            })
+            .await
+            .unwrap();
+
+        let before_rewind = session.snapshot().await.unwrap();
+        assert_eq!(before_rewind.total_usage.input_tokens, 3_000_000);
+        assert_eq!(before_rewind.total_usage.output_tokens, 1_000_000);
+
+        session
+            .rewind(RewindTarget::RecordCount {
+                count: before_rewind.records.len(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(session.snapshot().await.unwrap().generation, 0);
+
+        assert_eq!(
+            session
+                .rewind(RewindTarget::RecordCount { count: 0 })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            session
+                .rewind(RewindTarget::BeforeTurn {
+                    turn_id: TurnId::new(),
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        let after_seq = session.snapshot().await.unwrap().seq;
+        let mut rewind_stream = session.subscribe(Some(after_seq)).await.unwrap();
+
+        session
+            .rewind(RewindTarget::BeforeTurn { turn_id: t2 })
+            .await
+            .unwrap();
+
+        let ev1 = next_event(&mut rewind_stream)
+            .await
+            .expect("stream closed waiting for Rewound")
+            .event;
+        assert!(matches!(ev1, EngineEvent::Rewound { generation: 1, .. }));
+        let ev2 = next_event(&mut rewind_stream)
+            .await
+            .expect("stream closed waiting for MetadataUpdated")
+            .event;
+        assert!(matches!(ev2, EngineEvent::MetadataUpdated { .. }));
+
+        let after_rewind = session.snapshot().await.unwrap();
+        assert_eq!(after_rewind.generation, 1);
+        assert!(after_rewind.read_only);
+        assert_eq!(
+            after_rewind.system_prompt.as_deref(),
+            Some("strict after turn 2")
+        );
+        assert_eq!(after_rewind.selection, Some(sel_b.clone()));
+        assert_eq!(after_rewind.total_usage.input_tokens, 3_000_000);
+        assert_eq!(after_rewind.total_usage.output_tokens, 1_000_000);
+        let archive = after_rewind
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::UsageArchive(archive) => Some(archive),
+                _ => None,
+            })
+            .expect("rewind must archive removed turn usage");
+        assert_eq!(archive.usage.input_tokens, 2_000_000);
+        assert_eq!(archive.usage.output_tokens, 500_000);
+        assert!((archive.cost_usd - 3.0).abs() < 1e-9);
+        assert!(!archive.cost_partly_unknown);
+
+        engine1.close_session(session_id).await.unwrap();
+
+        let adapter2 = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter2.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "reply 3".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let engine2 = EngineBuilder::new(store)
+            .with_connection(ConnectionProfile {
+                id: ConnectionId::parse("conn-a").unwrap(),
+                provider_id: Some(ProviderId::parse("prov-a").unwrap()),
+                default_api_format: ApiFormat::Responses,
+                auto_api_format: false,
+            })
+            .with_api_adapter(Arc::clone(&adapter2) as _)
+            .with_catalog(catalog)
+            .build()
+            .unwrap();
+
+        let resumed = engine2.resume_session(session_id).await.unwrap();
+        let resumed_snap = resumed.snapshot().await.unwrap();
+        assert_eq!(resumed_snap.generation, 1);
+        assert!(resumed_snap.read_only);
+        assert_eq!(
+            resumed_snap.system_prompt.as_deref(),
+            Some("strict after turn 2")
+        );
+        assert_eq!(resumed_snap.selection, Some(sel_b));
+        assert_eq!(resumed_snap.total_usage.input_tokens, 3_000_000);
+
+        let mut resumed_stream = resumed.subscribe(None).await.unwrap();
+        let t3 = resumed
+            .submit_turn(TurnInput::text("turn 3"))
+            .await
+            .unwrap();
+        let (_, r3, _) = collect_until_turn_finished(&mut resumed_stream, t3).await;
+        assert_eq!(r3, TurnFinishReason::Completed);
+
+        let reqs = adapter2.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        let texts: Vec<String> = reqs[0]
+            .messages
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.clone()),
+                Some(InputPart::Assistant(AssistantPart::Text { text, .. })) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["turn 1", "reply 1", "turn 3"]);
+    });
+}
+
+#[test]
+fn dropped_rewind_future_completes_replace_and_keeps_memory_and_store_in_sync() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+
+        struct GatedReplaceWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedReplaceWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.release.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedReplaceStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedReplaceStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedReplaceWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let backing = Arc::new(InMemorySessionStore::default());
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let store = Arc::new(GatedReplaceStore {
+            inner: Arc::clone(&backing),
+            entered: Arc::new(Mutex::new(Some(entered_tx))),
+            release: Arc::new(Mutex::new(Some(release_rx))),
+        });
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "done".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter)
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+        let mut stream = session.subscribe(None).await.unwrap();
+        let t1 = session.submit_turn(TurnInput::text("hello")).await.unwrap();
+        let (_, r1, _) = collect_until_turn_finished(&mut stream, t1).await;
+        assert_eq!(r1, TurnFinishReason::Completed);
+
+        let mut rewind_fut = Box::pin(session.rewind(RewindTarget::BeforeTurn { turn_id: t1 }));
+        let poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(rewind_fut.as_mut().poll(cx))).await;
+        assert!(matches!(poll, std::task::Poll::Pending));
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("timed out waiting for replace entry")
+            .expect("entered dropped");
+
+        drop(rewind_fut);
+        let _ = release_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while session.snapshot().await.unwrap().generation == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for dropped rewind to commit");
+
+        let live = session.snapshot().await.unwrap();
+        let stored_records = backing
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .unwrap()
+            .records
+            .clone();
+        assert_eq!(live.generation, 1);
+        assert_eq!(live.records, stored_records);
+        assert!(!live.records.iter().any(|r| matches!(r, Record::User(_))));
+    });
+}
+
+#[test]
+fn manual_compact_appends_summary_and_usage_rejects_invalid_and_supports_interrupt() {
+    block_on(async {
+        enum CompactMode {
+            Succeed {
+                summary: String,
+                usage: Option<Usage>,
+            },
+            InvalidBoundary,
+            Gate {
+                entered: Mutex<Option<oneshot::Sender<CancellationToken>>>,
+                dropped: Mutex<Option<oneshot::Sender<()>>>,
+            },
+        }
+
+        struct DropNotify(Option<oneshot::Sender<()>>);
+
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        struct ScriptedCompactionStrategy {
+            modes: Mutex<VecDeque<CompactMode>>,
+            seen_inputs: Mutex<Vec<CompactionInput>>,
+        }
+
+        #[async_trait]
+        impl CompactionStrategy for ScriptedCompactionStrategy {
+            fn name(&self) -> &str {
+                "scripted-manual"
+            }
+
+            fn plan(
+                &self,
+                _records: &[Record],
+                _estimated_tokens: u64,
+                _context_limit: u64,
+            ) -> CompactionPlan {
+                CompactionPlan::None
+            }
+
+            async fn compact(
+                &self,
+                input: CompactionInput,
+                cancel: CancellationToken,
+            ) -> Result<CompactionResult> {
+                self.seen_inputs.lock().unwrap().push(input.clone());
+                let mode = self.modes.lock().unwrap().pop_front().unwrap();
+                match mode {
+                    CompactMode::Succeed { summary, usage } => Ok(CompactionResult {
+                        summary,
+                        boundary: input.boundary,
+                        usage,
+                        wait_duration_ms: 5,
+                        completed_in_background: false,
+                    }),
+                    CompactMode::InvalidBoundary => Ok(CompactionResult {
+                        summary: "bad boundary".into(),
+                        boundary: CompactionBoundary {
+                            covered_record_count: input.boundary.covered_record_count + 10,
+                            fingerprint: None,
+                        },
+                        usage: None,
+                        wait_duration_ms: 0,
+                        completed_in_background: false,
+                    }),
+                    CompactMode::Gate { entered, dropped } => {
+                        let _drop_guard = DropNotify(dropped.lock().unwrap().take());
+                        if let Some(tx) = entered.lock().unwrap().take() {
+                            let _ = tx.send(cancel.clone());
+                        }
+                        cancel.cancelled().await;
+                        Err(EngineError::new(ErrorCode::Cancelled, "cancelled"))
+                    }
+                }
+            }
+        }
+
+        let store = Arc::new(InMemorySessionStore::default());
+        let strategy = Arc::new(ScriptedCompactionStrategy {
+            modes: Mutex::new(VecDeque::from([
+                CompactMode::InvalidBoundary,
+                CompactMode::Succeed {
+                    summary: "compacted turn 1".into(),
+                    usage: Some(Usage {
+                        input_tokens: 40,
+                        output_tokens: 15,
+                        ..Default::default()
+                    }),
+                },
+            ])),
+            seen_inputs: Mutex::new(Vec::new()),
+        });
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "first answer".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: Some(Usage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    ..Default::default()
+                }),
+                effective_service_tier: None,
+            })
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "second answer".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_compaction_strategy(Arc::clone(&strategy) as _)
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let session_id = session.id();
+
+        session.compact().await.unwrap();
+        assert!(strategy.seen_inputs.lock().unwrap().is_empty());
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let t1 = session
+            .submit_turn(TurnInput::text("initial prompt"))
+            .await
+            .unwrap();
+        let (_, r1, _) = collect_until_turn_finished(&mut stream, t1).await;
+        assert_eq!(r1, TurnFinishReason::Completed);
+
+        engine.close_session(session_id).await.unwrap();
+        store
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&session_id)
+            .unwrap()
+            .records
+            .push(Record::Shell(ShellExecution {
+                execution_id: ExecutionId::parse("hidden-shell").unwrap(),
+                command: "printenv".into(),
+                cwd: PathBuf::from("/workspace"),
+                include_in_context: false,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                output_preview: "TOP_SECRET".into(),
+                full_log_path: None,
+                duration_ms: 1,
+                created_at_ms: 99,
+            }));
+
+        let session = engine.resume_session(session_id).await.unwrap();
+        let invalid_err = session.compact().await.unwrap_err();
+        assert_eq!(invalid_err.code, ErrorCode::ProtocolError);
+
+        let before_seq = session.snapshot().await.unwrap().seq;
+        let mut compact_stream = session.subscribe(Some(before_seq)).await.unwrap();
+        session.compact().await.unwrap();
+
+        {
+            let seen = strategy.seen_inputs.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert!(
+                !seen[1]
+                    .records
+                    .iter()
+                    .any(|r| matches!(r, Record::Shell(s) if !s.include_in_context))
+            );
+        }
+
+        let mut saw_started = false;
+        let mut saw_completed = false;
+        while !saw_completed {
+            let env = next_event(&mut compact_stream)
+                .await
+                .expect("stream closed waiting for compaction events");
+            match env.event {
+                EngineEvent::CompactionStarted { automatic: false } => saw_started = true,
+                EngineEvent::CompactionCompleted { record } => {
+                    assert_eq!(record.summary, "compacted turn 1");
+                    assert!(!record.completed_in_background);
+                    saw_completed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_started);
+
+        let snap = session.snapshot().await.unwrap();
+        assert_eq!(snap.total_usage.input_tokens, 140);
+        assert_eq!(snap.total_usage.output_tokens, 35);
+
+        session.compact().await.unwrap();
+        assert_eq!(strategy.seen_inputs.lock().unwrap().len(), 2);
+
+        let mut t2_stream = session.subscribe(None).await.unwrap();
+        let t2 = session
+            .submit_turn(TurnInput::text("after compact"))
+            .await
+            .unwrap();
+        let (_, r2, _) = collect_until_turn_finished(&mut t2_stream, t2).await;
+        assert_eq!(r2, TurnFinishReason::Completed);
+
+        let reqs = adapter.recorded_requests();
+        let second_texts: Vec<String> = reqs[1]
+            .messages
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(second_texts, vec!["compacted turn 1", "after compact"]);
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        strategy.modes.lock().unwrap().push_back(CompactMode::Gate {
+            entered: Mutex::new(Some(entered_tx)),
+            dropped: Mutex::new(Some(dropped_tx)),
+        });
+
+        let compact_task = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.compact().await }
+        });
+        let cancel_token1 = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for compact_entered")
+            .expect("compact_entered dropped");
+        session.interrupt().await.unwrap();
+        wait_signal("compact_dropped", dropped_rx).await;
+        assert!(cancel_token1.is_cancelled());
+        let cancel_err = compact_task.await.unwrap().unwrap_err();
+        assert_eq!(cancel_err.code, ErrorCode::Cancelled);
+
+        let (entered2_tx, entered2_rx) = oneshot::channel();
+        let (dropped2_tx, dropped2_rx) = oneshot::channel();
+        strategy.modes.lock().unwrap().push_back(CompactMode::Gate {
+            entered: Mutex::new(Some(entered2_tx)),
+            dropped: Mutex::new(Some(dropped2_tx)),
+        });
+        let drop_seq = session.snapshot().await.unwrap().seq;
+        let mut drop_stream = session.subscribe(Some(drop_seq)).await.unwrap();
+        let mut dropped_compact = Box::pin(session.compact());
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(dropped_compact.as_mut().poll(cx)))
+                .await;
+        assert!(matches!(first_poll, std::task::Poll::Pending));
+        let cancel_token2 = tokio::time::timeout(Duration::from_secs(5), entered2_rx)
+            .await
+            .expect("timed out waiting for compact_drop_entered")
+            .expect("compact_drop_entered dropped");
+        drop(dropped_compact);
+        wait_signal("compact_drop_unwound", dropped2_rx).await;
+        assert!(cancel_token2.is_cancelled());
+
+        let mut saw_cancel_failed = false;
+        while !saw_cancel_failed {
+            let env = next_event(&mut drop_stream)
+                .await
+                .expect("stream closed waiting for CompactionFailed on drop");
+            if matches!(
+                env.event,
+                EngineEvent::CompactionFailed {
+                    automatic: false,
+                    ref error,
+                } if error.code == ErrorCode::Cancelled
+            ) {
+                saw_cancel_failed = true;
+            }
+        }
+    });
+}
+
+#[test]
+fn two_stage_background_compaction_adopts_preserving_post_boundary_records_and_fences_rewind() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+
+        struct GateDropNotify(Option<oneshot::Sender<()>>);
+
+        impl Drop for GateDropNotify {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        struct BackgroundGate {
+            entered: oneshot::Sender<CancellationToken>,
+            release: oneshot::Receiver<()>,
+            done: oneshot::Sender<()>,
+            summary: String,
+        }
+
+        enum PlanDirective {
+            None,
+            PrepareBackground,
+            CompactNow {
+                planned: Mutex<Option<oneshot::Sender<()>>>,
+            },
+        }
+
+        struct BackgroundGateStrategy {
+            plans: Mutex<VecDeque<PlanDirective>>,
+            gates: Mutex<VecDeque<BackgroundGate>>,
+        }
+
+        #[async_trait]
+        impl CompactionStrategy for BackgroundGateStrategy {
+            fn name(&self) -> &str {
+                "bg-gate"
+            }
+
+            fn plan(
+                &self,
+                records: &[Record],
+                _estimated_tokens: u64,
+                _context_limit: u64,
+            ) -> CompactionPlan {
+                match self.plans.lock().unwrap().pop_front() {
+                    Some(PlanDirective::PrepareBackground) => CompactionPlan::PrepareBackground {
+                        boundary: CompactionBoundary {
+                            covered_record_count: records.len(),
+                            fingerprint: Some(format!("fp-{}", records.len())),
+                        },
+                    },
+                    Some(PlanDirective::CompactNow { planned }) => {
+                        if let Some(tx) = planned.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        CompactionPlan::CompactNow {
+                            boundary: CompactionBoundary {
+                                covered_record_count: records.len(),
+                                fingerprint: Some(format!("fp-{}", records.len())),
+                            },
+                        }
+                    }
+                    _ => CompactionPlan::None,
+                }
+            }
+
+            async fn compact(
+                &self,
+                input: CompactionInput,
+                cancel: CancellationToken,
+            ) -> Result<CompactionResult> {
+                let gate = self.gates.lock().unwrap().pop_front().unwrap();
+                let _done = GateDropNotify(Some(gate.done));
+                let _ = gate.entered.send(cancel.clone());
+                let mut cancelled_fut = Box::pin(cancel.cancelled());
+                let mut release_fut = Box::pin(gate.release);
+                let cancelled = std::future::poll_fn(|cx| {
+                    if cancelled_fut.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(true);
+                    }
+                    if release_fut.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(false);
+                    }
+                    std::task::Poll::Pending
+                })
+                .await;
+                if cancelled {
+                    return Err(EngineError::new(ErrorCode::Cancelled, "bg cancelled"));
+                }
+                Ok(CompactionResult {
+                    summary: gate.summary,
+                    boundary: input.boundary,
+                    usage: Some(Usage {
+                        input_tokens: 15,
+                        output_tokens: 5,
+                        ..Default::default()
+                    }),
+                    wait_duration_ms: 0,
+                    completed_in_background: true,
+                })
+            }
+        }
+
+        let (e1_tx, e1_rx) = oneshot::channel();
+        let (r1_tx, r1_rx) = oneshot::channel();
+        let (d1_tx, d1_rx) = oneshot::channel();
+        let (e2_tx, e2_rx) = oneshot::channel();
+        let (r2_tx, r2_rx) = oneshot::channel();
+        let (d2_tx, d2_rx) = oneshot::channel();
+        let (compact_now_planned_tx, compact_now_planned_rx) = oneshot::channel();
+        let (e3_tx, e3_rx) = oneshot::channel();
+        let (r3_tx, r3_rx) = oneshot::channel();
+        let (d3_tx, d3_rx) = oneshot::channel();
+
+        let strategy = Arc::new(BackgroundGateStrategy {
+            plans: Mutex::new(VecDeque::from([
+                PlanDirective::PrepareBackground,
+                PlanDirective::None,
+                PlanDirective::PrepareBackground,
+                PlanDirective::CompactNow {
+                    planned: Mutex::new(Some(compact_now_planned_tx)),
+                },
+                PlanDirective::PrepareBackground,
+                PlanDirective::None,
+            ])),
+            gates: Mutex::new(VecDeque::from([
+                BackgroundGate {
+                    entered: e1_tx,
+                    release: r1_rx,
+                    done: d1_tx,
+                    summary: "bg summary 1".into(),
+                },
+                BackgroundGate {
+                    entered: e2_tx,
+                    release: r2_rx,
+                    done: d2_tx,
+                    summary: "bg summary 2 waited".into(),
+                },
+                BackgroundGate {
+                    entered: e3_tx,
+                    release: r3_rx,
+                    done: d3_tx,
+                    summary: "stale bg summary 3".into(),
+                },
+            ])),
+        });
+
+        let store = Arc::new(InMemorySessionStore::default());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        for reply in ["r1", "r2", "r3", "r4", "r5", "r6"] {
+            let reply_str = reply.to_string();
+            adapter.push_sync(move |_req, _sink| {
+                Ok(GenerationOutcome {
+                    parts: vec![AssistantPart::Text {
+                        text: reply_str.clone(),
+                        provider_state: None,
+                    }],
+                    status: ResponseStatus::Completed,
+                    reason: None,
+                    usage: None,
+                    effective_service_tier: None,
+                })
+            });
+        }
+
+        let engine = EngineBuilder::new(store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_compaction_strategy(strategy)
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let t1 = session
+            .submit_turn(TurnInput::text("turn 1"))
+            .await
+            .unwrap();
+        let (ev1, reason1, _) = collect_until_turn_finished(&mut stream, t1).await;
+        assert_eq!(reason1, TurnFinishReason::Completed);
+        assert!(
+            ev1.iter()
+                .any(|e| matches!(e.event, EngineEvent::CompactionStarted { automatic: true }))
+        );
+        let _bg1_token = tokio::time::timeout(Duration::from_secs(5), e1_rx)
+            .await
+            .expect("timed out waiting for bg1_entered")
+            .expect("bg1_entered dropped");
+
+        let _ = r1_tx.send(());
+        wait_signal("bg1_done", d1_rx).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let t2 = session
+            .submit_turn(TurnInput::text("turn 2 post-boundary"))
+            .await
+            .unwrap();
+        let (ev2, reason2, _) = collect_until_turn_finished(&mut stream, t2).await;
+        assert_eq!(reason2, TurnFinishReason::Completed);
+        assert!(ev2.iter().any(|e| matches!(
+            &e.event,
+            EngineEvent::CompactionCompleted { record }
+                if record.summary == "bg summary 1" && record.completed_in_background
+        )));
+
+        let reqs_after_t2 = adapter.recorded_requests();
+        assert_eq!(reqs_after_t2.len(), 2);
+        let t2_texts: Vec<String> = reqs_after_t2[1]
+            .messages
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.clone()),
+                Some(InputPart::Assistant(AssistantPart::Text { text, .. })) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(t2_texts, vec!["bg summary 1", "r1", "turn 2 post-boundary"]);
+
+        let t3 = session
+            .submit_turn(TurnInput::text("turn 3"))
+            .await
+            .unwrap();
+        let (_, reason3, _) = collect_until_turn_finished(&mut stream, t3).await;
+        assert_eq!(reason3, TurnFinishReason::Completed);
+        let _bg2_token = tokio::time::timeout(Duration::from_secs(5), e2_rx)
+            .await
+            .expect("timed out waiting for bg2_entered")
+            .expect("bg2_entered dropped");
+
+        let t4 = session
+            .submit_turn(TurnInput::text("turn 4 compact now waits"))
+            .await
+            .unwrap();
+        wait_signal("compact_now_planned", compact_now_planned_rx).await;
+        assert_eq!(
+            session
+                .rewind(RewindTarget::BeforeTurn { turn_id: t4 })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        let _ = r2_tx.send(());
+        wait_signal("bg2_done", d2_rx).await;
+        let (ev4, reason4, _) = collect_until_turn_finished(&mut stream, t4).await;
+        assert_eq!(reason4, TurnFinishReason::Completed);
+        assert!(ev4.iter().any(|e| matches!(
+            &e.event,
+            EngineEvent::CompactionCompleted { record }
+                if record.summary == "bg summary 2 waited" && record.completed_in_background
+        )));
+        let reqs_after_t4 = adapter.recorded_requests();
+        assert_eq!(reqs_after_t4.len(), 4);
+        let t4_texts: Vec<String> = reqs_after_t4[3]
+            .messages
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.clone()),
+                Some(InputPart::Assistant(AssistantPart::Text { text, .. })) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            t4_texts,
+            vec!["bg summary 2 waited", "r3", "turn 4 compact now waits"]
+        );
+
+        let t5 = session
+            .submit_turn(TurnInput::text("turn 5"))
+            .await
+            .unwrap();
+        let (_, reason5, _) = collect_until_turn_finished(&mut stream, t5).await;
+        assert_eq!(reason5, TurnFinishReason::Completed);
+        let bg3_token = tokio::time::timeout(Duration::from_secs(5), e3_rx)
+            .await
+            .expect("timed out waiting for bg3_entered")
+            .expect("bg3_entered dropped");
+
+        session
+            .rewind(RewindTarget::BeforeTurn { turn_id: t5 })
+            .await
+            .unwrap();
+        wait_signal("bg3_cancelled_by_rewind", d3_rx).await;
+        assert!(bg3_token.is_cancelled());
+        let _ = r3_tx.send(());
+
+        let t6 = session
+            .submit_turn(TurnInput::text("turn 6 after rewind"))
+            .await
+            .unwrap();
+        let (ev6, reason6, _) = collect_until_turn_finished(&mut stream, t6).await;
+        assert_eq!(reason6, TurnFinishReason::Completed);
+        assert!(
+            !ev6.iter()
+                .any(|e| matches!(e.event, EngineEvent::CompactionCompleted { .. }))
+        );
+        let final_snap = session.snapshot().await.unwrap();
+        assert!(!final_snap.records.iter().any(|record| matches!(
+            record,
+            Record::Compaction(c) if c.summary == "stale bg summary 3"
+        )));
+    });
+}
+
+#[test]
+fn fork_session_copies_visible_history_remaps_compaction_and_inherits_config_safely() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "child reply".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .build()
+            .unwrap();
+
+        let sel_a = sample_selection("conn-a", "model-a");
+        let sel_b = sample_selection("conn-a", "model-b");
+        let parent = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace/parent"),
+                config: SessionConfig {
+                    system_prompt: Some("parent prompt".into()),
+                    selection: Some(sel_a.clone()),
+                    read_only: true,
+                },
+            })
+            .await
+            .unwrap();
+        let parent_id = parent.id();
+        engine.close_session(parent_id).await.unwrap();
+
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        {
+            let mut entries = store.sessions.lock().unwrap();
+            let entry = entries.get_mut(&parent_id).unwrap();
+            entry.records.push(Record::Shell(ShellExecution {
+                execution_id: ExecutionId::parse("hidden-parent-shell").unwrap(),
+                command: "cat .env".into(),
+                cwd: PathBuf::from("/workspace/parent"),
+                include_in_context: false,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                output_preview: "SECRET_KEY=1".into(),
+                full_log_path: None,
+                duration_ms: 1,
+                created_at_ms: 10,
+            }));
+            entry.records.push(Record::User(UserMessage {
+                turn_id: t1,
+                parts: vec![ContentPart::Text {
+                    text: "covered turn 1".into(),
+                }],
+                created_at_ms: 11,
+            }));
+            entry.records.push(Record::Approval(ApprovalAudit {
+                turn_id: t1,
+                call_id: CallId::parse("parent-call").unwrap(),
+                tool_name: "read_file".into(),
+                policy_name: "auto".into(),
+                approved: true,
+                reason: None,
+                evidence: serde_json::Map::new(),
+                created_at_ms: 12,
+            }));
+            let covered_count = entry.records.len();
+            entry.records.push(Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "parent compacted summary".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: covered_count,
+                    fingerprint: Some("parent-fp".into()),
+                },
+                wait_duration_ms: 0,
+                completed_in_background: true,
+                created_at_ms: 13,
+            }));
+            entry.records.push(Record::Shell(ShellExecution {
+                execution_id: ExecutionId::parse("visible-parent-shell").unwrap(),
+                command: "ls".into(),
+                cwd: PathBuf::from("/workspace/parent"),
+                include_in_context: true,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                output_preview: "Cargo.toml".into(),
+                full_log_path: None,
+                duration_ms: 2,
+                created_at_ms: 14,
+            }));
+            entry.records.push(Record::User(UserMessage {
+                turn_id: t2,
+                parts: vec![ContentPart::Text {
+                    text: "after summary".into(),
+                }],
+                created_at_ms: 15,
+            }));
+        }
+
+        let parent = engine.resume_session(parent_id).await.unwrap();
+        let child_active = engine
+            .fork_session(parent_id, None, SessionConfig::default())
+            .await
+            .unwrap();
+        let child_active_id = child_active.id();
+        assert_ne!(child_active_id, parent_id);
+
+        let child_snap = child_active.snapshot().await.unwrap();
+        assert_eq!(child_snap.header.parent_session_id, Some(parent_id));
+        assert_eq!(child_snap.header.cwd, PathBuf::from("/workspace/parent"));
+        assert!(child_snap.read_only);
+        assert_eq!(child_snap.system_prompt.as_deref(), Some("parent prompt"));
+        assert_eq!(child_snap.selection, Some(sel_a.clone()));
+        assert!(
+            !child_snap
+                .records
+                .iter()
+                .any(|r| matches!(r, Record::Shell(s) if !s.include_in_context))
+        );
+        assert!(
+            !child_snap
+                .records
+                .iter()
+                .any(|r| matches!(r, Record::Approval(_)))
+        );
+
+        let mut child_stream = child_active.subscribe(None).await.unwrap();
+        let child_turn = child_active
+            .submit_turn(TurnInput::text("child follow-up"))
+            .await
+            .unwrap();
+        let (_, child_reason, _) = collect_until_turn_finished(&mut child_stream, child_turn).await;
+        assert_eq!(child_reason, TurnFinishReason::Completed);
+
+        let reqs = adapter.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        let child_texts: Vec<String> = reqs[0]
+            .messages
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            child_texts,
+            vec![
+                "parent compacted summary",
+                "$ ls (cwd: /workspace/parent)\nexit_code: 0\nCargo.toml",
+                "after summary",
+                "child follow-up",
+            ]
+        );
+
+        assert!(
+            !parent
+                .snapshot()
+                .await
+                .unwrap()
+                .records
+                .iter()
+                .any(|r| matches!(
+                    r,
+                    Record::User(u) if u.parts.iter().any(|p| matches!(p, ContentPart::Text { text } if text == "child follow-up"))
+                ))
+        );
+
+        child_active
+            .configure(SessionConfig {
+                system_prompt: Some("unlocked child".into()),
+                selection: Some(sel_b.clone()),
+                read_only: false,
+            })
+            .await
+            .unwrap();
+        assert!(!child_active.snapshot().await.unwrap().read_only);
+        assert!(parent.snapshot().await.unwrap().read_only);
+
+        engine.close_session(parent_id).await.unwrap();
+        let child_from_closed = engine
+            .fork_session(
+                parent_id,
+                Some(PathBuf::from("/workspace/child")),
+                SessionConfig {
+                    system_prompt: Some("override prompt".into()),
+                    selection: Some(sel_b.clone()),
+                    read_only: false,
+                },
+            )
+            .await
+            .unwrap();
+        let closed_child_snap = child_from_closed.snapshot().await.unwrap();
+        assert_eq!(closed_child_snap.header.parent_session_id, Some(parent_id));
+        assert_eq!(
+            closed_child_snap.header.cwd,
+            PathBuf::from("/workspace/child")
+        );
+        assert!(closed_child_snap.read_only);
+        assert_eq!(
+            closed_child_snap.system_prompt.as_deref(),
+            Some("override prompt")
+        );
+        assert_eq!(closed_child_snap.selection, Some(sel_b));
+
+        let top_level = engine
+            .list_sessions(SessionFilter {
+                include_children: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(top_level.len(), 1);
+        assert_eq!(top_level[0].id, parent_id);
+
+        let all_sessions = engine
+            .list_sessions(SessionFilter {
+                include_children: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all_sessions.len(), 3);
+        let closed_child_summary = all_sessions
+            .iter()
+            .find(|s| s.id == child_from_closed.id())
+            .unwrap();
+        assert_eq!(closed_child_summary.message_count, 2);
+
+        let missing_err = engine
+            .fork_session(SessionId::new(), None, SessionConfig::default())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(missing_err.code, ErrorCode::NotFound);
     });
 }
