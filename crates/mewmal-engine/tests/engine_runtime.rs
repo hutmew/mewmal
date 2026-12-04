@@ -9301,6 +9301,7 @@ fn history_ops_review_regressions_cover_timeouts_warnings_aborts_and_mid_commit_
 
         struct HangingCatalog {
             hang: AtomicBool,
+            entered: Mutex<Option<oneshot::Sender<()>>>,
         }
 
         #[async_trait]
@@ -9315,6 +9316,9 @@ fn history_ops_review_regressions_cover_timeouts_warnings_aborts_and_mid_commit_
 
             async fn resolve(&self, _query: &ModelQuery) -> Result<Vec<ResolvedModel>> {
                 if self.hang.load(Ordering::SeqCst) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
                     std::future::pending().await
                 } else {
                     Ok(Vec::new())
@@ -9340,8 +9344,10 @@ fn history_ops_review_regressions_cover_timeouts_warnings_aborts_and_mid_commit_
                 effective_service_tier: None,
             })
         });
+        let (lookup_entered_tx, mut lookup_entered_rx) = oneshot::channel();
         let hanging_catalog = Arc::new(HangingCatalog {
             hang: AtomicBool::new(false),
+            entered: Mutex::new(Some(lookup_entered_tx)),
         });
         let engine_timeout = EngineBuilder::new(store_timeout)
             .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
@@ -9367,10 +9373,16 @@ fn history_ops_review_regressions_cover_timeouts_warnings_aborts_and_mid_commit_
         let (_, r1, _) = collect_until_turn_finished(&mut s_stream, t1).await;
         assert_eq!(r1, TurnFinishReason::Completed);
         hanging_catalog.hang.store(true, Ordering::SeqCst);
-        session_timeout
-            .rewind(RewindTarget::BeforeTurn { turn_id: t1 })
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            session_timeout.rewind(RewindTarget::BeforeTurn { turn_id: t1 }),
+        )
+        .await
+        .expect("rewind exceeded expected catalog lookup deadline")
+        .unwrap();
+        lookup_entered_rx
+            .try_recv()
+            .expect("rewind must reach the hanging catalog lookup");
         let rewound_snap = session_timeout.snapshot().await.unwrap();
         assert_eq!(rewound_snap.generation, 1);
         let archive = rewound_snap
