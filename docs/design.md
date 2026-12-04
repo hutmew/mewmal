@@ -77,7 +77,7 @@ ID 取り違えをコンパイル時に防ぐため、識別子はすべて独�
 - マルチモーダル要素は `ContentPart`（`Text` / `Image` / `File`）で表します。画像は破損や欠落時に元レコードを破壊せず `ImageAvailability::Unavailable` として識別できるようにします。
 - セッション履歴は API 非依存の `Record` 列として永続化します。
   - `Session`, `Config`, `Selection`, `Instructions`, `User`, `Assistant`, `Tool`, `Process`, `Shell`, `Approval`, `Compaction`, `UsageArchive`, `Rewind`, `Extension`
-- `read_only` と `system_prompt` は `Record::Config` として永続化し、`resume_session` で復元するとともに `SessionSnapshot` にも公開します（再起動後に権限境界やシステムプロンプトが暗黙に既定値へ戻ることを防ぎます）。
+- `read_only` と `system_prompt` は `Record::Config` として永続化し、`resume_session` で復元するとともに `SessionSnapshot` にも公開します（再起動後に権限境界やシステムプロンプトが暗黙に既定値へ戻ることを防ぎます）。`rewind` は会話履歴のみを巻き戻して現在のライブ設定（`read_only` / `system_prompt` / `selection`）を維持し、再起動後も一致するよう必要時のみ設定レコードを補います。`fork_session` は子セッションの初期値として `source.read_only || config.read_only` を採用し、`system_prompt` / `selection` は未指定時に親から引き継ぎます（fork 後の変更は子セッションの `configure` で行います）。
 - `AssistantResponse` は表示・共通処理用の `AssistantPart`（本文・公開思考要約・ツール呼び出し・不透明項目）と、項目単位の `ProviderState { format, data }` を分離して保持します。署名付き thinking や暗号化 reasoning は内容を改変せず保持し、再送可否は各 `ApiAdapter` が判定します。
 - 手動 Shell 実行は `ShellExecution { include_in_context, .. }` として記録し、`include_in_context == false` の記録はモデル入力・圧縮・子セッション引き継ぎの投影から除外します。
 
@@ -143,7 +143,7 @@ EngineError {
 | `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能。`SessionWriter::append` が成功（`Ok(())`）を返した時点でレコードは再起動後も復元可能（永続化済み）である契約とし、エラーを返したときは可視レコードを残さない原子契約（エンジンはエラーを未コミット扱い）とする。`flush` はクローズ時の最終同期用 |
 | `ModelCatalogSource` | モデル定義・能力・料金メタデータの供給 | 同梱・リモート配信・ユーザー上書き・ローカル実行時取得を合成可能にする |
 | `InstructionProvider` | グローバル／ワークスペース／パス発見時の指示テキスト供給 | `AGENTS.md` / `CLAUDE.md` や `@path` 展開を差し替え可能にする |
-| `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | 境界の整合性検証と採用はコアが担い、要約生成戦略を差し替え可能にする |
+| `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | `plan` は履歴・推定トークン数・モデル上限 `context_limit: Option<u64>`（能力不明または 0 のときは `None`）から `CompactionBoundary` を返し、`compact` には全履歴から直前の有効要約を引き継いだ `..boundary.covered_record_count` のモデル可視投影（`include_in_context == false` の Shell・監査・失敗試行を除外）と `EngineConfig.max_summary_tokens`（既定 30,000）を渡す。非空要約・境界単調増加・範囲内・ツール呼び出し/結果の分断禁止・`fingerprint`・世代一致の検証と採用（`CompactionAttempt` / `Compaction` 追記）、および `CompactNow` 待機中の背景失敗時の同期一回要約フォールバックはコアが担う |
 | `SessionObserver` | `EventEnvelope` を非同期購読する補助処理 | セッションタイトル自動生成や外部監査ログをコアループから分離する。有界キューへ非ブロッキング投入し、キュー満杯時はコアループを止めずに欠落させるベストエフォート配信とする |
 
 ---

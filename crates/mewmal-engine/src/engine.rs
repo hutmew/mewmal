@@ -5,21 +5,21 @@ use std::sync::{Arc, Mutex, Weak};
 use async_trait::async_trait;
 use mewmal_core::{
     ApiFormat, ConnectionId, CreateSessionRequest, EngineError, ErrorCode, ProviderId, Record,
-    Result, SelectionChange, SelectionPatch, SessionConfig, SessionConfigChange, SessionHeader,
-    SessionId,
+    Result, SessionConfig, SessionHeader, SessionId,
     ports::{
         ApiAdapter, ApprovalPolicy, CompactionStrategy, CredentialStore, Engine,
         ExecutionEnvironment, InstructionEntry, InstructionProvider, InstructionScope,
         ModelCatalogSource, OAuthMethod, OAuthProvider, SessionFilter, SessionHandle,
         SessionObserver, SessionStore, SessionSummary, ToolProvider,
     },
-    record::{InstructionDiscovery, RECORD_FORMAT_VERSION},
+    record::RECORD_FORMAT_VERSION,
 };
 
 use crate::config::{
     Clock, ConnectionProfile, EngineConfig, ManualApprovalPolicy, NoopExecutionEnvironment,
     SystemClock,
 };
+use crate::history;
 use crate::locks::ResourceLockTable;
 use crate::projection;
 use crate::session::{EngineDeps, SessionRuntime};
@@ -224,47 +224,47 @@ impl DefaultEngine {
     pub fn oauth_provider(&self, provider_id: &ProviderId) -> Option<&Arc<dyn OAuthProvider>> {
         self.oauth_providers.get(provider_id)
     }
-}
 
-fn collect_instruction_directories(entries: &[InstructionEntry]) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    let mut directories = Vec::new();
-    for entry in entries {
-        if let InstructionScope::Directory { directory } = &entry.scope
-            && seen.insert(directory.clone())
-        {
-            directories.push(directory.clone());
+    async fn reject_incomplete_session(&self, session_id: SessionId) -> Result<()> {
+        let is_incomplete = self
+            .incomplete_cleanups
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains(&session_id);
+        if !is_incomplete {
+            return Ok(());
+        }
+        match self.store.delete(session_id).await {
+            Ok(_) => {
+                self.incomplete_cleanups
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .remove(&session_id);
+                Err(
+                    EngineError::new(ErrorCode::NotFound, "session creation did not complete")
+                        .with_detail("session_id", session_id.to_string()),
+                )
+            }
+            Err(cleanup_err) => Err(EngineError::new(
+                ErrorCode::StorageFailure,
+                "incomplete session cleanup failed",
+            )
+            .with_detail("session_id", session_id.to_string())
+            .with_detail("cleanup_error", cleanup_err.to_string())),
         }
     }
-    directories
-}
 
-#[async_trait]
-impl Engine for DefaultEngine {
-    async fn create_session(
+    async fn initialize_session<F>(
         &self,
-        request: CreateSessionRequest,
-    ) -> Result<Arc<dyn SessionHandle>> {
-        let instructions = if let Some(provider) = &self.deps.instruction_provider {
-            provider.load_initial(&request.cwd).await?
-        } else {
-            Vec::new()
-        };
-        let directories = collect_instruction_directories(&instructions);
-
-        let now = self.deps.clock.now_ms();
-        let header = SessionHeader {
-            id: SessionId::new(),
-            cwd: request.cwd,
-            parent_session_id: None,
-            created_at_ms: now,
-            version: RECORD_FORMAT_VERSION,
-        };
-        let mut config = request.config;
-        if config.selection.is_none() {
-            config.selection = self.deps.config.default_selection.clone();
-        }
-
+        header: SessionHeader,
+        config: SessionConfig,
+        instructions: Vec<InstructionEntry>,
+        build_records: F,
+        sync_metadata: bool,
+    ) -> Result<Arc<dyn SessionHandle>>
+    where
+        F: FnOnce(usize) -> Vec<Record> + Send + 'static,
+    {
         let op_guard = self.session_ops.lock(header.id).await;
         let store = Arc::clone(&self.store);
         let deps = Arc::clone(&self.deps);
@@ -286,38 +286,16 @@ impl Engine for DefaultEngine {
                 return;
             }
 
+            let initial_records = build_records(writer.records().len());
             let init_result: Result<()> = async {
-                if config.read_only || config.system_prompt.is_some() {
-                    let selection = match &config.selection {
-                        Some(selection) => SelectionPatch::Set {
-                            selection: selection.clone(),
-                        },
-                        None => SelectionPatch::Unchanged,
-                    };
-                    writer
-                        .append(Record::Config(SessionConfigChange {
-                            system_prompt: config.system_prompt.clone(),
-                            selection,
-                            read_only: config.read_only,
-                            created_at_ms: now,
-                        }))
-                        .await?;
-                } else if let Some(selection) = &config.selection {
-                    writer
-                        .append(Record::Selection(SelectionChange {
-                            selection: selection.clone(),
-                            created_at_ms: now,
-                        }))
-                        .await?;
+                for record in initial_records {
+                    writer.append(record).await?;
                 }
-
-                if !directories.is_empty() {
-                    writer
-                        .append(Record::Instructions(InstructionDiscovery {
-                            directories,
-                            created_at_ms: now,
-                        }))
-                        .await?;
+                if sync_metadata {
+                    let mut metadata = writer.metadata().clone();
+                    metadata.message_count = projection::count_messages(writer.records());
+                    metadata.updated_at_ms = metadata.updated_at_ms.max(header.created_at_ms);
+                    writer.update_metadata(metadata).await?;
                 }
                 Ok(())
             }
@@ -369,6 +347,58 @@ impl Engine for DefaultEngine {
             ))
         })
     }
+}
+
+fn collect_instruction_directories(entries: &[InstructionEntry]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut directories = Vec::new();
+    for entry in entries {
+        if let InstructionScope::Directory { directory } = &entry.scope
+            && seen.insert(directory.clone())
+        {
+            directories.push(directory.clone());
+        }
+    }
+    directories
+}
+
+#[async_trait]
+impl Engine for DefaultEngine {
+    async fn create_session(
+        &self,
+        request: CreateSessionRequest,
+    ) -> Result<Arc<dyn SessionHandle>> {
+        let instructions = if let Some(provider) = &self.deps.instruction_provider {
+            provider.load_initial(&request.cwd).await?
+        } else {
+            Vec::new()
+        };
+        let directories = collect_instruction_directories(&instructions);
+
+        let now = self.deps.clock.now_ms();
+        let header = SessionHeader {
+            id: SessionId::new(),
+            cwd: request.cwd,
+            parent_session_id: None,
+            created_at_ms: now,
+            version: RECORD_FORMAT_VERSION,
+        };
+        let mut config = request.config;
+        if config.selection.is_none() {
+            config.selection = self.deps.config.default_selection.clone();
+        }
+        let initial_records =
+            history::build_initial_session_records(&config, false, directories, now);
+
+        self.initialize_session(
+            header,
+            config,
+            instructions,
+            move |_| initial_records,
+            false,
+        )
+        .await
+    }
 
     async fn resume_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
         let _op_guard = self.session_ops.lock(session_id).await;
@@ -378,34 +408,7 @@ impl Engine for DefaultEngine {
                 return Ok(Arc::clone(existing) as Arc<dyn SessionHandle>);
             }
         }
-        let is_incomplete = self
-            .incomplete_cleanups
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .contains(&session_id);
-        if is_incomplete {
-            match self.store.delete(session_id).await {
-                Ok(_) => {
-                    self.incomplete_cleanups
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .remove(&session_id);
-                    return Err(EngineError::new(
-                        ErrorCode::NotFound,
-                        "session creation did not complete",
-                    )
-                    .with_detail("session_id", session_id.to_string()));
-                }
-                Err(cleanup_err) => {
-                    return Err(EngineError::new(
-                        ErrorCode::StorageFailure,
-                        "incomplete session cleanup failed",
-                    )
-                    .with_detail("session_id", session_id.to_string())
-                    .with_detail("cleanup_error", cleanup_err.to_string()));
-                }
-            }
-        }
+        self.reject_incomplete_session(session_id).await?;
 
         let writer = self.store.open(session_id).await?;
         let selection = match projection::last_selection(writer.records()) {
@@ -448,14 +451,83 @@ impl Engine for DefaultEngine {
 
     async fn fork_session(
         &self,
-        _source_session_id: SessionId,
-        _cwd: Option<PathBuf>,
-        _config: SessionConfig,
+        source_session_id: SessionId,
+        cwd: Option<PathBuf>,
+        config: SessionConfig,
     ) -> Result<Arc<dyn SessionHandle>> {
-        Err(EngineError::new(
-            ErrorCode::UnsupportedCapability,
-            "fork_session is not yet implemented",
-        ))
+        let (source_header, source_config, source_records) = {
+            let _source_guard = self.session_ops.lock(source_session_id).await;
+            let active = {
+                let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+                sessions.get(&source_session_id).cloned()
+            };
+            if let Some(runtime) = active {
+                runtime.fork_source_snapshot()
+            } else {
+                self.reject_incomplete_session(source_session_id).await?;
+                let writer = self.store.open(source_session_id).await?;
+                let header = writer.header().clone();
+                let records = writer.records().to_vec();
+                let selection = match projection::last_selection(&records) {
+                    Some(persisted) => persisted,
+                    None => self.deps.config.default_selection.clone(),
+                };
+                let (system_prompt, read_only) = projection::last_session_config(&records);
+                drop(writer);
+                (
+                    header,
+                    SessionConfig {
+                        system_prompt,
+                        selection,
+                        read_only,
+                    },
+                    records,
+                )
+            }
+        };
+
+        let child_cwd = cwd.unwrap_or(source_header.cwd);
+        let instructions = if let Some(provider) = &self.deps.instruction_provider {
+            provider.load_initial(&child_cwd).await?
+        } else {
+            Vec::new()
+        };
+        let directories = collect_instruction_directories(&instructions);
+
+        let now = self.deps.clock.now_ms();
+        let child_header = SessionHeader {
+            id: SessionId::new(),
+            cwd: child_cwd,
+            parent_session_id: Some(source_session_id),
+            created_at_ms: now,
+            version: RECORD_FORMAT_VERSION,
+        };
+        let resolved_fork = history::resolve_fork_config(
+            &source_config,
+            &source_records,
+            config,
+            self.deps.config.default_selection.as_ref(),
+        );
+        let child_config = resolved_fork.config;
+        let selection_cleared = resolved_fork.selection_cleared;
+        let child_config_for_records = child_config.clone();
+        self.initialize_session(
+            child_header,
+            child_config,
+            instructions,
+            move |initial_store_len| {
+                history::build_forked_records(
+                    &source_records,
+                    &child_config_for_records,
+                    selection_cleared,
+                    directories,
+                    initial_store_len,
+                    now,
+                )
+            },
+            true,
+        )
+        .await
     }
 
     async fn list_sessions(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {

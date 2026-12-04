@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 pub mod config;
 pub mod engine;
 mod events;
+mod history;
 mod interaction;
 mod locks;
 mod projection;
@@ -14,8 +15,8 @@ mod session;
 mod tools;
 
 pub use config::{
-    Clock, ConnectionProfile, EngineConfig, ManualApprovalPolicy, NoopExecutionEnvironment,
-    RetryPolicy, SystemClock,
+    Clock, ConnectionProfile, DEFAULT_MAX_SUMMARY_TOKENS, EngineConfig, ManualApprovalPolicy,
+    NoopExecutionEnvironment, RetryPolicy, SystemClock,
 };
 pub use engine::{DefaultEngine, EngineBuilder};
 

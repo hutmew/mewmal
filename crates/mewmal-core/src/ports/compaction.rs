@@ -40,8 +40,12 @@ pub struct CompactionResult {
 pub trait CompactionStrategy: Send + Sync {
     fn name(&self) -> &str;
 
-    fn plan(&self, records: &[Record], estimated_tokens: u64, context_limit: u64)
-    -> CompactionPlan;
+    fn plan(
+        &self,
+        records: &[Record],
+        estimated_tokens: u64,
+        context_limit: Option<u64>,
+    ) -> CompactionPlan;
 
     async fn compact(
         &self,
