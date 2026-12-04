@@ -9982,6 +9982,7 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
                 planned: Mutex<Option<oneshot::Sender<()>>>,
             },
             CompactNowBeforeLatestCompactionRecord,
+            CompactNowInvalidZero,
             None,
         }
 
@@ -9989,6 +9990,12 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
             GatedFail {
                 entered: oneshot::Sender<()>,
                 release: oneshot::Receiver<()>,
+            },
+            GatedSucceed {
+                entered: oneshot::Sender<()>,
+                release: oneshot::Receiver<()>,
+                done: oneshot::Sender<()>,
+                summary: String,
             },
             Succeed {
                 summary: String,
@@ -10044,6 +10051,12 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
                             },
                         }
                     }
+                    Some(FallbackPlan::CompactNowInvalidZero) => CompactionPlan::CompactNow {
+                        boundary: CompactionBoundary {
+                            covered_record_count: 0,
+                            fingerprint: None,
+                        },
+                    },
                     _ => CompactionPlan::None,
                 }
             }
@@ -10065,6 +10078,23 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
                             "bg compaction failed",
                         ))
                     }
+                    FallbackCompact::GatedSucceed {
+                        entered,
+                        release,
+                        done,
+                        summary,
+                    } => {
+                        let _ = entered.send(());
+                        let _ = release.await;
+                        let _ = done.send(());
+                        Ok(CompactionResult {
+                            summary,
+                            boundary,
+                            usage: None,
+                            wait_duration_ms: 0,
+                            completed_in_background: true,
+                        })
+                    }
                     FallbackCompact::Succeed { summary, done } => {
                         if let Some(tx) = done {
                             let _ = tx.send(());
@@ -10085,6 +10115,9 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
         let (bg_release_tx, bg_release_rx) = oneshot::channel();
         let (compact_now_planned_tx, compact_now_planned_rx) = oneshot::channel();
         let (bg_prior_done_tx, bg_prior_done_rx) = oneshot::channel();
+        let (bg_invalid_entered_tx, bg_invalid_entered_rx) = oneshot::channel();
+        let (bg_invalid_release_tx, bg_invalid_release_rx) = oneshot::channel();
+        let (bg_invalid_done_tx, bg_invalid_done_rx) = oneshot::channel();
         let fb_strategy = Arc::new(FallbackAndProjectionStrategy {
             plans: Mutex::new(VecDeque::from([
                 FallbackPlan::PrepareBgAtFull,
@@ -10094,6 +10127,9 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
                 FallbackPlan::PrepareBgAtFull,
                 FallbackPlan::None,
                 FallbackPlan::CompactNowBeforeLatestCompactionRecord,
+                FallbackPlan::PrepareBgAtFull,
+                FallbackPlan::CompactNowInvalidZero,
+                FallbackPlan::None,
             ])),
             compacts: Mutex::new(VecDeque::from([
                 FallbackCompact::GatedFail {
@@ -10112,11 +10148,17 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
                     summary: "chained incremental summary".into(),
                     done: None,
                 },
+                FallbackCompact::GatedSucceed {
+                    entered: bg_invalid_entered_tx,
+                    release: bg_invalid_release_rx,
+                    done: bg_invalid_done_tx,
+                    summary: "bg surviving invalid compact now".into(),
+                },
             ])),
             seen_inputs: Mutex::new(Vec::new()),
         });
         let fb_adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
-        for reply in ["r1", "r2", "r3", "r4", "r5"] {
+        for reply in ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"] {
             let reply_text = reply.to_string();
             fb_adapter.push_sync(move |_req, _sink| {
                 Ok(GenerationOutcome {
@@ -10188,6 +10230,7 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
             .collect();
         assert_eq!(compaction_sequence, vec!["failed", "started", "completed"]);
         let req2 = &fb_adapter.recorded_requests()[1];
+        assert_eq!(req2.messages.len(), 1);
         let req2_texts: Vec<String> = req2
             .messages
             .iter()
@@ -10223,24 +10266,60 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
         let (_, fr5, _) = collect_until_turn_finished(&mut fb_stream, f5).await;
         assert_eq!(fr5, TurnFinishReason::Completed);
 
-        let seen = fb_strategy.seen_inputs.lock().unwrap();
-        assert_eq!(seen.len(), 4);
-        assert!(
-            seen.iter()
-                .all(|input| input.max_summary_tokens == 24_000)
-        );
-        let chained = &seen[3].records;
-        assert!(matches!(
-            chained.first(),
-            Some(Record::Compaction(c)) if c.summary == "bg prior summary"
-        ));
-        assert!(!chained.iter().any(|r| matches!(
-            r,
-            Record::User(u) if u.parts.iter().any(|p| matches!(p, ContentPart::Text { text } if text == "turn 3 starts bg"))
+        {
+            let seen = fb_strategy.seen_inputs.lock().unwrap();
+            assert_eq!(seen.len(), 4);
+            assert!(seen.iter().all(|input| input.max_summary_tokens == 24_000));
+            let chained = &seen[3].records;
+            assert!(matches!(
+                chained.first(),
+                Some(Record::Compaction(c)) if c.summary == "bg prior summary"
+            ));
+            assert!(!chained.iter().any(|r| matches!(
+                r,
+                Record::User(u) if u.parts.iter().any(|p| matches!(p, ContentPart::Text { text } if text == "turn 3 starts bg"))
+            )));
+            assert!(chained.iter().any(|r| matches!(
+                r,
+                Record::User(u) if u.parts.iter().any(|p| matches!(p, ContentPart::Text { text } if text == "turn 4 adopts bg leaving delta before record"))
+            )));
+        }
+
+        let f6 = fb_session
+            .submit_turn(TurnInput::text("turn 6 starts bg before invalid plan"))
+            .await
+            .unwrap();
+        let (_, fr6, _) = collect_until_turn_finished(&mut fb_stream, f6).await;
+        assert_eq!(fr6, TurnFinishReason::Completed);
+        wait_signal("fb_bg_invalid_entered", bg_invalid_entered_rx).await;
+
+        let f7 = fb_session
+            .submit_turn(TurnInput::text("turn 7 returns invalid compact now"))
+            .await
+            .unwrap();
+        let (ev7, fr7, _) = collect_until_turn_finished(&mut fb_stream, f7).await;
+        assert_eq!(fr7, TurnFinishReason::Completed);
+        assert!(ev7.iter().any(|e| matches!(
+            &e.event,
+            EngineEvent::CompactionFailed { automatic: true, error }
+                if error.code == ErrorCode::InvalidState
         )));
-        assert!(chained.iter().any(|r| matches!(
-            r,
-            Record::User(u) if u.parts.iter().any(|p| matches!(p, ContentPart::Text { text } if text == "turn 4 adopts bg leaving delta before record"))
+
+        let _ = bg_invalid_release_tx.send(());
+        wait_signal("fb_bg_invalid_done", bg_invalid_done_rx).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let f8 = fb_session
+            .submit_turn(TurnInput::text("turn 8 adopts finished bg"))
+            .await
+            .unwrap();
+        let (ev8, fr8, _) = collect_until_turn_finished(&mut fb_stream, f8).await;
+        assert_eq!(fr8, TurnFinishReason::Completed);
+        assert!(ev8.iter().any(|e| matches!(
+            &e.event,
+            EngineEvent::CompactionCompleted { record }
+                if record.summary == "bg surviving invalid compact now"
+                    && record.completed_in_background
         )));
     });
 }

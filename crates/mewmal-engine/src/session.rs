@@ -1596,6 +1596,19 @@ impl SessionInner {
                 CompactionStepOutcome::Continue(updated_messages)
             }
             CompactionPlan::CompactNow { boundary } => {
+                if let Err(err) = history::validate_planned_boundary(&current_records, &boundary) {
+                    if !self.emit_fenced(
+                        generation,
+                        EngineEvent::CompactionFailed {
+                            automatic: true,
+                            error: err,
+                        },
+                    ) {
+                        return CompactionStepOutcome::StopTurn;
+                    }
+                    return CompactionStepOutcome::Continue(updated_messages);
+                }
+
                 let pending_bg = {
                     let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
                     if !core.is_turn_active_uncancelled(generation) {
@@ -1703,17 +1716,6 @@ impl SessionInner {
                         }
                         core.records.clone()
                     };
-                }
-
-                if let Err(err) = history::validate_planned_boundary(&current_records, &boundary) {
-                    let _ = self.emit_fenced(
-                        generation,
-                        EngineEvent::CompactionFailed {
-                            automatic: true,
-                            error: err,
-                        },
-                    );
-                    return CompactionStepOutcome::Continue(updated_messages);
                 }
 
                 if !self.emit_fenced(
