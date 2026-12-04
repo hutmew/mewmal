@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use mewmal_core::{
     AssistantPart, AssistantResponse, CallId, ContentPart, ImageAvailability, ModelSelection,
-    Record, ResponseStatus, ShellExecution, ToolCall, ToolResult, ToolStatus, Usage,
+    Record, ResponseStatus, SelectionPatch, ShellExecution, ToolCall, ToolResult, ToolStatus,
+    Usage,
     ports::{InputMessage, InputPart, InstructionEntry, Role},
 };
 
@@ -151,6 +152,7 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
             | Record::Compaction(_)
             | Record::Rewind(_)
             | Record::Session(_)
+            | Record::Config(_)
             | Record::Selection(_)
             | Record::Instructions(_)
             | Record::Approval(_)
@@ -350,11 +352,27 @@ fn estimate_content_part_bytes(part: &ContentPart) -> u64 {
     }
 }
 
-pub(crate) fn last_selection(records: &[Record]) -> Option<ModelSelection> {
+pub(crate) fn last_selection(records: &[Record]) -> Option<Option<ModelSelection>> {
     records.iter().rev().find_map(|record| match record {
-        Record::Selection(change) => Some(change.selection.clone()),
+        Record::Selection(change) => Some(Some(change.selection.clone())),
+        Record::Config(change) => match &change.selection {
+            SelectionPatch::Unchanged => None,
+            SelectionPatch::Set { selection } => Some(Some(selection.clone())),
+            SelectionPatch::Clear => Some(None),
+        },
         _ => None,
     })
+}
+
+pub(crate) fn last_session_config(records: &[Record]) -> (Option<String>, bool) {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::Config(change) => Some((change.system_prompt.clone(), change.read_only)),
+            _ => None,
+        })
+        .unwrap_or((None, false))
 }
 
 pub(crate) fn last_response_status(records: &[Record]) -> Option<ResponseStatus> {

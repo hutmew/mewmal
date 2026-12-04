@@ -76,7 +76,8 @@ ID 取り違えをコンパイル時に防ぐため、識別子はすべて独�
 - 会話状態はエンジン側が所有し、サーバー側履歴 ID への依存を必須にしません。
 - マルチモーダル要素は `ContentPart`（`Text` / `Image` / `File`）で表します。画像は破損や欠落時に元レコードを破壊せず `ImageAvailability::Unavailable` として識別できるようにします。
 - セッション履歴は API 非依存の `Record` 列として永続化します。
-  - `Session`, `Selection`, `Instructions`, `User`, `Assistant`, `Tool`, `Process`, `Shell`, `Approval`, `Compaction`, `UsageArchive`, `Rewind`, `Extension`
+  - `Session`, `Config`, `Selection`, `Instructions`, `User`, `Assistant`, `Tool`, `Process`, `Shell`, `Approval`, `Compaction`, `UsageArchive`, `Rewind`, `Extension`
+- `read_only` と `system_prompt` は `Record::Config` として永続化し、`resume_session` で復元するとともに `SessionSnapshot` にも公開します（再起動後に権限境界やシステムプロンプトが暗黙に既定値へ戻ることを防ぎます）。
 - `AssistantResponse` は表示・共通処理用の `AssistantPart`（本文・公開思考要約・ツール呼び出し・不透明項目）と、項目単位の `ProviderState { format, data }` を分離して保持します。署名付き thinking や暗号化 reasoning は内容を改変せず保持し、再送可否は各 `ApiAdapter` が判定します。
 - 手動 Shell 実行は `ShellExecution { include_in_context, .. }` として記録し、`include_in_context == false` の記録はモデル入力・圧縮・子セッション引き継ぎの投影から除外します。
 
@@ -106,8 +107,9 @@ EngineError {
 
 ### 5.1 Snapshot + 連番 Event ストリーム
 
-- すべての状態通知は `EventEnvelope { seq, timestamp_ms, session_id, event }` として単調増加する `seq` 付きで発行します。
+- すべての状態通知は `EventEnvelope { seq, timestamp_ms, session_id, event }` としてアクティブなランタイム単位で単調増加する `seq` 付きで発行します。
 - クライアントは `snapshot()` で現在状態を取得し、`subscribe(after_seq)` で指定番号以降のイベントを購読できます。これにより途中参加、再接続、複数クライアント同時接続、ワンショット完走ストリームを同一モデルで扱えます。
+- リプレイバッファおよびライブ購読キューは有界（`event_buffer_capacity`）とします。消費が追いつかずライブキューが満杯になった購読者はエンジンを止めずに切断し、クライアントは再接続時の `subscribe(after_seq)`（現在 `seq` を超えるカーソル、または次に要求するイベント `after_seq + 1` が既にバッファから破棄されているカーソルには `ErrorCode::InvalidState` を返却。例: 保持中の最古イベントが `seq = 3` なら `after_seq = 2` は有効で `seq = 3` から再生）から `snapshot()` による再同期へフォールバックします。セッション閉鎖やエンジン再起動後の新しいランタイムへ再接続する際は、旧ランタイムの `after_seq` を使い回さず `snapshot()` で基準 `seq` を取り直します。
 
 ### 5.2 統一された双方向インタラクション（`Interaction`）
 
@@ -138,11 +140,11 @@ EngineError {
 | `ApiAdapter` | `PreparedRequest` から各 LLM API へのリクエスト変換、SSE 復元、usage 正規化、不透明 `ProviderState` の再送判定 | API 形式追加時にコアの会話ループ・永続化・UI アダプタを変更しない |
 | `OAuthProvider` | OAuth フロー開始・交換・ポーリング・更新・HTTP 認証適用・任意のモデル一覧/アカウント情報取得 | コアに特定ベンダー型を持たせない。認証レコードは共通トークン＋不透明 `metadata` とする |
 | `CredentialStore` | API キー・OAuth 資格情報の永続化と更新ロック | 既定は `0600` ファイル（パス注入可）とし、Keychain や外部シークレット管理へ差し替え可能 |
-| `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能 |
+| `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能。`SessionWriter::append` が成功（`Ok(())`）を返した時点でレコードは再起動後も復元可能（永続化済み）である契約とし、エラーを返したときは可視レコードを残さない原子契約（エンジンはエラーを未コミット扱い）とする。`flush` はクローズ時の最終同期用 |
 | `ModelCatalogSource` | モデル定義・能力・料金メタデータの供給 | 同梱・リモート配信・ユーザー上書き・ローカル実行時取得を合成可能にする |
 | `InstructionProvider` | グローバル／ワークスペース／パス発見時の指示テキスト供給 | `AGENTS.md` / `CLAUDE.md` や `@path` 展開を差し替え可能にする |
 | `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | 境界の整合性検証と採用はコアが担い、要約生成戦略を差し替え可能にする |
-| `SessionObserver` | `EventEnvelope` を非同期購読する補助処理 | セッションタイトル自動生成や外部監査ログをコアループから分離する |
+| `SessionObserver` | `EventEnvelope` を非同期購読する補助処理 | セッションタイトル自動生成や外部監査ログをコアループから分離する。有界キューへ非ブロッキング投入し、キュー満杯時はコアループを止めずに欠落させるベストエフォート配信とする |
 
 ---
 
@@ -150,8 +152,8 @@ EngineError {
 
 実装とテストは、以下の不変条件を常に維持することを保証します。
 
-1. **ツール実行の安全性**: モデル応答が完了するまで副作用を伴うツールを実行しない。同一 `ResourceLock`（例: 同一ファイルパス）を持つ変更系ツールは直列化し、無関係な呼び出しは並列実行できる。
-2. **承認と隔離の独立**: 実行環境がホストかサンドボックスかに応じて承認ポリシーを暗黙に変更しない。承認拒否はエラーツール結果としてモデルへ返し、ターン中断（`interrupt`）と区別する。
+1. **ツール実行の安全性**: モデル応答が完了するまで副作用を伴うツールを実行しない。同一 `Engine` 内の複数呼び出しおよび複数セッションを跨いで、同一 `ResourceLock`（例: 正規化済み絶対ファイルパス）を持つ変更系ツールは直列化し、無関係な呼び出しは並列実行できる。複数 `ToolProvider` 間でツール名が衝突した場合は先勝ちとし、`EngineEvent::Warning` で通知する。
+2. **承認と隔離の独立**: 実行環境がホストかサンドボックスかに応じて承認ポリシーを暗黙に変更しない。承認拒否はエラーツール結果としてモデルへ返し、ターン中断（`interrupt`）と区別する。承認済みの `ApprovalAudit` はツール実行開始前に永続化し、承認ポリシーの評価エラー時はフェイルクローズで拒否しつつエラー情報（`code` / `retryable`、および空でない場合は `details`）を監査証拠に記録する。
 3. **履歴の非破壊と整合性**: 圧縮（Compaction）は元レコードを削除せず境界レコードを追記する。巻き戻し（Rewind）確定時のみ原子的置換を行い、削除区間の消費量は `UsageArchive` として保全する。不透明な `ProviderState` は保存時に改変しない。
 4. **コンテキスト投影の厳格さ**: `include_in_context == false` の手動 Shell 記録、失敗した生成試行、監査レコードを通常会話のモデル入力へ混入させない。
 5. **世代整合性**: 中断・巻き戻し・セッション切替前の世代に属する非同期結果（ストリーム差分・タイトル・背景圧縮・遅延ツール結果）を新しい状態へ適用しない。

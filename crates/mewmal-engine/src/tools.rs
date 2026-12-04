@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use async_trait::async_trait;
 use mewmal_core::{
@@ -12,6 +15,7 @@ use mewmal_core::{
     },
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +33,8 @@ pub(crate) trait ToolRuntimeBridge: Send + Sync {
         cancel: &CancellationToken,
     ) -> Result<InteractionResponse>;
 
+    async fn persist_approval_audit(&self, audit: ApprovalAudit) -> Result<bool>;
+
     async fn persist_tool_outcome(
         &self,
         audit: Option<ApprovalAudit>,
@@ -39,6 +45,7 @@ pub(crate) trait ToolRuntimeBridge: Send + Sync {
 pub(crate) struct CollectedTools {
     pub definitions: Vec<ToolDefinition>,
     pub owners: HashMap<String, Arc<dyn ToolProvider>>,
+    pub warnings: Vec<EngineError>,
 }
 
 pub(crate) struct ToolBatchContext {
@@ -88,11 +95,27 @@ pub(crate) async fn collect_tool_definitions(
     providers: &[Arc<dyn ToolProvider>],
     ctx: &ToolContext,
 ) -> Result<CollectedTools> {
-    let mut owners = HashMap::new();
+    let mut owners: HashMap<String, Arc<dyn ToolProvider>> = HashMap::new();
     let mut definitions = Vec::new();
+    let mut warnings = Vec::new();
     for provider in providers {
         for def in provider.definitions(ctx).await? {
-            if !owners.contains_key(&def.name) {
+            if let Some(existing) = owners.get(&def.name) {
+                warnings.push(
+                    EngineError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "duplicate tool '{}' from provider '{}' ignored; keeping provider '{}'",
+                            def.name,
+                            provider.name(),
+                            existing.name(),
+                        ),
+                    )
+                    .with_detail("tool_name", def.name.clone())
+                    .with_detail("existing_provider", existing.name())
+                    .with_detail("shadowed_provider", provider.name()),
+                );
+            } else {
                 owners.insert(def.name.clone(), Arc::clone(provider));
                 definitions.push(def);
             }
@@ -101,6 +124,7 @@ pub(crate) async fn collect_tool_definitions(
     Ok(CollectedTools {
         definitions,
         owners,
+        warnings,
     })
 }
 
@@ -130,26 +154,104 @@ async fn resolve_advertised_tool(
     provider.resolve(name, ctx).await
 }
 
+struct ApprovalPersistRequest {
+    audit: ApprovalAudit,
+    reply: oneshot::Sender<()>,
+}
+
+enum BatchEvent {
+    Cancelled,
+    Approval(ApprovalPersistRequest),
+    TaskFinished(std::result::Result<SingleCallOutcome, tokio::task::JoinError>),
+    AllTasksDone,
+}
+
+async fn drain_ready_completed_outcomes(
+    join_set: &mut JoinSet<SingleCallOutcome>,
+    ctx: &ToolBatchContext,
+) -> bool {
+    while let Some(res) = join_set.try_join_next() {
+        if ctx.cancel.is_cancelled() {
+            return false;
+        }
+        if let Ok(SingleCallOutcome::Completed(item)) = res {
+            match ctx
+                .bridge
+                .persist_tool_outcome(item.audit, item.execution)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(_) => {}
+            }
+        }
+    }
+    true
+}
+
 pub(crate) async fn execute_tool_batch(
     calls: Vec<ToolCall>,
     ctx: ToolBatchContext,
 ) -> BatchOutcome {
     let ctx = Arc::new(ctx);
+    let (approval_tx, mut approval_rx) =
+        mpsc::channel::<ApprovalPersistRequest>(calls.len().max(1));
     let mut join_set = JoinSet::new();
 
     for call in calls {
         let shared = Arc::clone(&ctx);
-        join_set.spawn(async move { execute_single_call(call, shared).await });
+        let tx = approval_tx.clone();
+        join_set.spawn(async move { execute_single_call(call, shared, tx).await });
     }
+    drop(approval_tx);
 
     loop {
-        match race_cancel(&ctx.cancel, join_set.join_next()).await {
-            None => {
+        let next_event = {
+            let mut cancelled = pin!(ctx.cancel.cancelled());
+            std::future::poll_fn(|cx| {
+                if ctx.cancel.is_cancelled() || cancelled.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(BatchEvent::Cancelled);
+                }
+                match join_set.poll_join_next(cx) {
+                    Poll::Ready(Some(outcome)) => {
+                        return Poll::Ready(BatchEvent::TaskFinished(outcome));
+                    }
+                    Poll::Ready(None) => return Poll::Ready(BatchEvent::AllTasksDone),
+                    Poll::Pending => {}
+                }
+                if let Poll::Ready(Some(req)) = approval_rx.poll_recv(cx) {
+                    return Poll::Ready(BatchEvent::Approval(req));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+
+        match next_event {
+            BatchEvent::Cancelled => {
                 join_set.abort_all();
                 return BatchOutcome::Cancelled;
             }
-            Some(None) => break,
-            Some(Some(Ok(SingleCallOutcome::Completed(item)))) => {
+            BatchEvent::AllTasksDone => break,
+            BatchEvent::Approval(req) => match ctx.bridge.persist_approval_audit(req.audit).await {
+                Ok(true) => {
+                    let _ = req.reply.send(());
+                }
+                Ok(false) => {
+                    join_set.abort_all();
+                    return BatchOutcome::Cancelled;
+                }
+                Err(err) => {
+                    drop(req.reply);
+                    let not_cancelled = drain_ready_completed_outcomes(&mut join_set, &ctx).await;
+                    join_set.abort_all();
+                    if !not_cancelled || ctx.cancel.is_cancelled() {
+                        return BatchOutcome::Cancelled;
+                    }
+                    return BatchOutcome::Failed(err);
+                }
+            },
+            BatchEvent::TaskFinished(Ok(SingleCallOutcome::Completed(item))) => {
                 match ctx
                     .bridge
                     .persist_tool_outcome(item.audit, item.execution)
@@ -161,16 +263,21 @@ pub(crate) async fn execute_tool_batch(
                         return BatchOutcome::Cancelled;
                     }
                     Err(err) => {
+                        let not_cancelled =
+                            drain_ready_completed_outcomes(&mut join_set, &ctx).await;
                         join_set.abort_all();
+                        if !not_cancelled || ctx.cancel.is_cancelled() {
+                            return BatchOutcome::Cancelled;
+                        }
                         return BatchOutcome::Failed(err);
                     }
                 }
             }
-            Some(Some(Ok(SingleCallOutcome::Cancelled))) => {
+            BatchEvent::TaskFinished(Ok(SingleCallOutcome::Cancelled)) => {
                 join_set.abort_all();
                 return BatchOutcome::Cancelled;
             }
-            Some(Some(Err(join_err))) => {
+            BatchEvent::TaskFinished(Err(join_err)) => {
                 join_set.abort_all();
                 if ctx.cancel.is_cancelled() {
                     return BatchOutcome::Cancelled;
@@ -190,7 +297,11 @@ pub(crate) async fn execute_tool_batch(
     BatchOutcome::Completed
 }
 
-async fn execute_single_call(call: ToolCall, ctx: Arc<ToolBatchContext>) -> SingleCallOutcome {
+async fn execute_single_call(
+    call: ToolCall,
+    ctx: Arc<ToolBatchContext>,
+    approval_tx: mpsc::Sender<ApprovalPersistRequest>,
+) -> SingleCallOutcome {
     if ctx.cancel.is_cancelled() {
         return SingleCallOutcome::Cancelled;
     }
@@ -249,9 +360,32 @@ async fn execute_single_call(call: ToolCall, ctx: Arc<ToolBatchContext>) -> Sing
         return SingleCallOutcome::Cancelled;
     }
 
-    let audit = if prepared.requires_approval {
+    if prepared.requires_approval {
         match evaluate_approval(&prepared, &ctx).await {
-            ApprovalStep::Approved(audit) => Some(audit),
+            ApprovalStep::Approved(audit) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if race_cancel(
+                    &ctx.cancel,
+                    approval_tx.send(ApprovalPersistRequest {
+                        audit,
+                        reply: reply_tx,
+                    }),
+                )
+                .await
+                .is_none_or(|res| res.is_err())
+                {
+                    return SingleCallOutcome::Cancelled;
+                }
+                if race_cancel(&ctx.cancel, reply_rx)
+                    .await
+                    .is_none_or(|res| res.is_err())
+                {
+                    return SingleCallOutcome::Cancelled;
+                }
+                if ctx.cancel.is_cancelled() {
+                    return SingleCallOutcome::Cancelled;
+                }
+            }
             ApprovalStep::Denied { audit, reason } => {
                 let execution = build_denied_execution(
                     ctx.tool_ctx.turn_id,
@@ -267,9 +401,7 @@ async fn execute_single_call(call: ToolCall, ctx: Arc<ToolBatchContext>) -> Sing
             }
             ApprovalStep::Cancelled => return SingleCallOutcome::Cancelled,
         }
-    } else {
-        None
-    };
+    }
 
     let _guards = match ctx.locks.acquire_all(&prepared.locks, &ctx.cancel).await {
         Ok(guards) => guards,
@@ -305,14 +437,17 @@ async fn execute_single_call(call: ToolCall, ctx: Arc<ToolBatchContext>) -> Sing
                 call: call_for_record,
                 created_at_ms: ctx.clock.now_ms(),
             };
-            SingleCallOutcome::Completed(Box::new(CompletedToolCall { audit, execution }))
+            SingleCallOutcome::Completed(Box::new(CompletedToolCall {
+                audit: None,
+                execution,
+            }))
         }
         Some(Err(err)) => {
             if ctx.cancel.is_cancelled() {
                 return SingleCallOutcome::Cancelled;
             }
             let status = map_tool_error_status(err.code);
-            completed_error(&ctx, call_for_record, audit, status, err)
+            completed_error(&ctx, call_for_record, None, status, err)
         }
     }
 }
@@ -352,6 +487,16 @@ async fn evaluate_approval(
                 return ApprovalStep::Cancelled;
             }
             let reason = err.message;
+            let mut evaluation_error = Map::new();
+            if let Ok(code) = serde_json::to_value(err.code) {
+                evaluation_error.insert("code".into(), code);
+            }
+            evaluation_error.insert("retryable".into(), Value::Bool(err.retryable));
+            if !err.details.is_empty() {
+                evaluation_error.insert("details".into(), Value::Object(err.details));
+            }
+            let mut evidence = Map::new();
+            evidence.insert("evaluation_error".into(), Value::Object(evaluation_error));
             let audit = ApprovalAudit {
                 turn_id: ctx.tool_ctx.turn_id,
                 call_id: prepared.call.id.clone(),
@@ -359,7 +504,7 @@ async fn evaluate_approval(
                 policy_name: ctx.approval_policy.name().to_string(),
                 approved: false,
                 reason: Some(reason.clone()),
-                evidence: err.details,
+                evidence,
                 created_at_ms: ctx.clock.now_ms(),
             };
             return ApprovalStep::Denied { audit, reason };

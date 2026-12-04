@@ -231,6 +231,10 @@ pub struct SessionSnapshot {
     pub metadata: SessionMetadata,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
     pub seq: u64,
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,5 +292,43 @@ mod tests {
             let decoded: EventEnvelope = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, envelope);
         }
+    }
+
+    #[test]
+    fn session_snapshot_round_trips_config_fields_and_defaults_when_omitted() {
+        let snapshot = SessionSnapshot {
+            header: SessionHeader {
+                id: SessionId::new(),
+                cwd: PathBuf::from("/workspace"),
+                parent_session_id: None,
+                created_at_ms: 10,
+                version: crate::record::RECORD_FORMAT_VERSION,
+            },
+            metadata: SessionMetadata::default(),
+            selection: None,
+            system_prompt: Some("plan mode".into()),
+            read_only: true,
+            seq: 3,
+            generation: 1,
+            active_turn: None,
+            last_response_status: None,
+            pending_interactions: Vec::new(),
+            active_processes: Vec::new(),
+            total_usage: Usage::default(),
+            estimated_context_tokens: 0,
+            records: Vec::new(),
+        };
+
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+        let decoded: SessionSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, snapshot);
+
+        let mut value = serde_json::to_value(&snapshot).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("system_prompt");
+        obj.remove("read_only");
+        let legacy: SessionSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.system_prompt, None);
+        assert!(!legacy.read_only);
     }
 }

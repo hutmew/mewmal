@@ -8,9 +8,9 @@ use mewmal_core::{
     ApiFormat, ApprovalAudit, AssistantResponse, BoxEventStream, ConnectionId, EngineError,
     EngineEvent, ErrorCode, ExecutionId, ImageInputSupport, InteractionId, InteractionKind,
     InteractionResponse, ModelId, ModelSelection, ProcessSnapshot, ProviderId, Record,
-    ResponseStatus, Result, RewindTarget, SelectionChange, SessionConfig, SessionHeader, SessionId,
-    SessionMetadata, SessionSnapshot, ShellCommandRequest, ToolExecution, TurnFinishReason, TurnId,
-    TurnInput, UserMessage,
+    ResponseStatus, Result, RewindTarget, SelectionChange, SelectionPatch, SessionConfig,
+    SessionConfigChange, SessionHeader, SessionId, SessionMetadata, SessionSnapshot,
+    ShellCommandRequest, ToolExecution, TurnFinishReason, TurnId, TurnInput, UserMessage,
     ports::{
         ApiAdapter, ApprovalPolicy, CompactionStrategy, ExecutionEnvironment, GenerationSink,
         GenerationStreamEvent, InstructionEntry, InstructionProvider, ModelCatalogSource,
@@ -44,6 +44,7 @@ pub(crate) struct EngineDeps {
     pub compaction_strategy: Option<Arc<dyn CompactionStrategy>>,
     pub observers: Vec<Arc<dyn SessionObserver>>,
     pub clock: Arc<dyn Clock>,
+    pub locks: Arc<ResourceLockTable>,
 }
 
 struct ActiveTurn {
@@ -61,14 +62,17 @@ enum TurnLifecycle {
     Closed,
 }
 
-struct ConfiguringGuard<'a> {
-    core: &'a Mutex<SessionCore>,
+struct ConfiguringGuard {
+    inner: Arc<SessionInner>,
     active: bool,
 }
 
-impl<'a> ConfiguringGuard<'a> {
-    fn new(core: &'a Mutex<SessionCore>) -> Self {
-        Self { core, active: true }
+impl ConfiguringGuard {
+    fn new(inner: Arc<SessionInner>) -> Self {
+        Self {
+            inner,
+            active: true,
+        }
     }
 
     fn disarm(&mut self) {
@@ -76,10 +80,14 @@ impl<'a> ConfiguringGuard<'a> {
     }
 }
 
-impl Drop for ConfiguringGuard<'_> {
+impl Drop for ConfiguringGuard {
     fn drop(&mut self) {
         if self.active {
-            let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+            let mut core = self
+                .inner
+                .core
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
             if matches!(core.lifecycle, TurnLifecycle::Configuring) {
                 core.lifecycle = TurnLifecycle::Idle;
             }
@@ -151,9 +159,8 @@ struct SessionInner {
     id: SessionId,
     instance_id: u64,
     deps: Arc<EngineDeps>,
-    writer: tokio::sync::Mutex<Box<dyn SessionWriter>>,
+    writer: Arc<tokio::sync::Mutex<Box<dyn SessionWriter>>>,
     core: Mutex<SessionCore>,
-    locks: Arc<ResourceLockTable>,
 }
 
 pub(crate) struct SessionRuntime {
@@ -193,7 +200,7 @@ impl SessionRuntime {
                 id,
                 instance_id,
                 deps,
-                writer: tokio::sync::Mutex::new(writer),
+                writer: Arc::new(tokio::sync::Mutex::new(writer)),
                 core: Mutex::new(SessionCore {
                     header,
                     metadata,
@@ -206,7 +213,6 @@ impl SessionRuntime {
                     interactions: InteractionBroker::default(),
                     observer_task,
                 }),
-                locks: Arc::new(ResourceLockTable::default()),
             }),
         }
     }
@@ -378,6 +384,12 @@ impl ToolRuntimeBridge for FencedToolBridge {
             core.interactions.remove(id);
         })
         .await
+    }
+
+    async fn persist_approval_audit(&self, audit: ApprovalAudit) -> Result<bool> {
+        self.inner
+            .persist_approval_audit_fenced(self.generation, audit)
+            .await
     }
 
     async fn persist_tool_outcome(
@@ -576,6 +588,17 @@ impl SessionInner {
             let _ = self.emit_fenced(expected_generation, EngineEvent::Warning { error: err });
         }
         Ok(true)
+    }
+
+    async fn persist_approval_audit_fenced(
+        &self,
+        expected_generation: u64,
+        audit: ApprovalAudit,
+    ) -> Result<bool> {
+        let committed = self
+            .persist_record_fenced(expected_generation, Record::Approval(audit), None)
+            .await?;
+        Ok(committed && self.is_generation_active(expected_generation))
     }
 
     async fn persist_tool_outcome_fenced(
@@ -838,6 +861,16 @@ impl SessionInner {
                         return;
                     }
                 };
+                for warning in &collected.warnings {
+                    if !self.emit_fenced(
+                        generation,
+                        EngineEvent::Warning {
+                            error: warning.clone(),
+                        },
+                    ) {
+                        return;
+                    }
+                }
                 let instructions = match race_cancel(
                     &cancel,
                     collect_tool_instructions(&self.deps.tool_providers, &tool_ctx),
@@ -862,6 +895,7 @@ impl SessionInner {
                     CollectedTools {
                         definitions: Vec::new(),
                         owners: HashMap::new(),
+                        warnings: Vec::new(),
                     },
                     Vec::new(),
                 )
@@ -948,7 +982,7 @@ impl SessionInner {
                 let batch_ctx = ToolBatchContext {
                     advertised_tools: collected_tools.owners,
                     approval_policy: Arc::clone(&self.deps.approval_policy),
-                    locks: Arc::clone(&self.locks),
+                    locks: Arc::clone(&self.deps.locks),
                     tool_ctx,
                     project_instructions,
                     history_snapshot,
@@ -1303,6 +1337,8 @@ impl SessionHandle for SessionRuntime {
             header: core.header.clone(),
             metadata: core.metadata.clone(),
             selection: core.config.selection.clone(),
+            system_prompt: core.config.system_prompt.clone(),
+            read_only: core.config.read_only,
             seq,
             generation: core.generation,
             active_turn,
@@ -1558,8 +1594,8 @@ impl SessionHandle for SessionRuntime {
     }
 
     async fn configure(&self, config: SessionConfig) -> Result<()> {
-        let mut writer = self.inner.writer.lock().await;
-        let selection_record = {
+        let mut writer = Arc::clone(&self.inner.writer).lock_owned().await;
+        let (record_to_append, selection_changed) = {
             let mut core = self
                 .inner
                 .core
@@ -1586,75 +1622,96 @@ impl SessionHandle for SessionRuntime {
                 }
                 TurnLifecycle::Idle => {}
             }
-            core.lifecycle = TurnLifecycle::Configuring;
-            if config.selection != core.config.selection {
-                config.selection.as_ref().map(|selection| {
-                    Record::Selection(SelectionChange {
-                        selection: selection.clone(),
-                        created_at_ms: self.inner.deps.clock.now_ms(),
+            let now = self.inner.deps.clock.now_ms();
+            let config_changed = config.read_only != core.config.read_only
+                || config.system_prompt != core.config.system_prompt;
+            let selection_changed = config.selection != core.config.selection;
+            let record_to_append =
+                if config_changed || (selection_changed && config.selection.is_none()) {
+                    let selection = if selection_changed {
+                        match &config.selection {
+                            Some(selection) => SelectionPatch::Set {
+                                selection: selection.clone(),
+                            },
+                            None => SelectionPatch::Clear,
+                        }
+                    } else {
+                        SelectionPatch::Unchanged
+                    };
+                    Some(Record::Config(SessionConfigChange {
+                        system_prompt: config.system_prompt.clone(),
+                        selection,
+                        read_only: config.read_only,
+                        created_at_ms: now,
+                    }))
+                } else if selection_changed {
+                    config.selection.as_ref().map(|selection| {
+                        Record::Selection(SelectionChange {
+                            selection: selection.clone(),
+                            created_at_ms: now,
+                        })
                     })
-                })
-            } else {
-                None
+                } else {
+                    None
+                };
+            if record_to_append.is_some() {
+                core.lifecycle = TurnLifecycle::Configuring;
             }
+            (record_to_append, selection_changed)
         };
-        let mut guard = ConfiguringGuard::new(&self.inner.core);
 
-        if let Some(record) = &selection_record {
-            writer.append(record.clone()).await?;
-        }
+        let Some(record) = record_to_append else {
+            return Ok(());
+        };
 
-        let updated_metadata = {
-            let mut core = self
-                .inner
-                .core
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            core.lifecycle = TurnLifecycle::Idle;
-            guard.disarm();
-            core.config = config;
-            if let Some(record) = selection_record {
-                let now = self.inner.deps.clock.now_ms();
-                core.metadata.updated_at_ms =
-                    core.metadata.updated_at_ms.max(record.created_at_ms());
-                core.records.push(record.clone());
-                core.events.emit(
-                    Some(self.inner.id),
-                    now,
-                    EngineEvent::RecordAppended {
-                        record: Box::new(record),
-                    },
-                );
-                if let Some(selection) = core.config.selection.clone() {
+        let mut guard = ConfiguringGuard::new(Arc::clone(&self.inner));
+        let inner = Arc::clone(&self.inner);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Err(err) = writer.append(record.clone()).await {
+                drop(guard);
+                drop(writer);
+                let _ = tx.send(Err(err));
+                return;
+            }
+
+            let updated_metadata = {
+                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+                core.lifecycle = TurnLifecycle::Idle;
+                guard.disarm();
+                core.config = config;
+                let selection_event = if selection_changed {
+                    core.config
+                        .selection
+                        .clone()
+                        .map(|selection| EngineEvent::SelectionChanged { selection })
+                } else {
+                    None
+                };
+                inner.commit_appended_record_locked(&mut core, record, selection_event);
+                core.metadata.clone()
+            };
+
+            if let Err(err) = writer.update_metadata(updated_metadata).await {
+                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+                if !matches!(core.lifecycle, TurnLifecycle::Closed) {
                     core.events.emit(
-                        Some(self.inner.id),
-                        now,
-                        EngineEvent::SelectionChanged { selection },
+                        Some(inner.id),
+                        inner.deps.clock.now_ms(),
+                        EngineEvent::Warning { error: err },
                     );
                 }
-                Some(core.metadata.clone())
-            } else {
-                None
             }
-        };
+            drop(writer);
+            let _ = tx.send(Ok(()));
+        });
 
-        if let Some(metadata) = updated_metadata
-            && let Err(err) = writer.update_metadata(metadata).await
-        {
-            let mut core = self
-                .inner
-                .core
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            if !matches!(core.lifecycle, TurnLifecycle::Closed) {
-                core.events.emit(
-                    Some(self.inner.id),
-                    self.inner.deps.clock.now_ms(),
-                    EngineEvent::Warning { error: err },
-                );
-            }
-        }
-        Ok(())
+        rx.await.unwrap_or_else(|_| {
+            Err(EngineError::new(
+                ErrorCode::Internal,
+                "session configuration task terminated unexpectedly",
+            ))
+        })
     }
 
     async fn exec_shell(&self, _request: ShellCommandRequest) -> Result<ExecutionId> {

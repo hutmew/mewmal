@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use mewmal_core::{
     ApiFormat, ConnectionId, CreateSessionRequest, EngineError, ErrorCode, ProviderId, Record,
-    Result, SelectionChange, SessionConfig, SessionHeader, SessionId,
+    Result, SelectionChange, SelectionPatch, SessionConfig, SessionConfigChange, SessionHeader,
+    SessionId,
     ports::{
         ApiAdapter, ApprovalPolicy, CompactionStrategy, CredentialStore, Engine,
         ExecutionEnvironment, InstructionEntry, InstructionProvider, InstructionScope,
@@ -19,6 +20,7 @@ use crate::config::{
     Clock, ConnectionProfile, EngineConfig, ManualApprovalPolicy, NoopExecutionEnvironment,
     SystemClock,
 };
+use crate::locks::ResourceLockTable;
 use crate::projection;
 use crate::session::{EngineDeps, SessionRuntime};
 
@@ -142,6 +144,7 @@ impl EngineBuilder {
             compaction_strategy: self.compaction_strategy,
             observers: self.observers,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
+            locks: Arc::new(ResourceLockTable::default()),
         });
 
         Ok(DefaultEngine {
@@ -149,9 +152,32 @@ impl EngineBuilder {
             deps,
             oauth_providers: self.oauth_providers,
             credential_store: self.credential_store,
-            sessions: Mutex::new(HashMap::new()),
-            session_ops: tokio::sync::Mutex::new(()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            incomplete_cleanups: Arc::new(Mutex::new(HashSet::new())),
+            session_ops: SessionOpLocks::default(),
         })
+    }
+}
+
+#[derive(Default)]
+struct SessionOpLocks {
+    entries: Mutex<HashMap<SessionId, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl SessionOpLocks {
+    async fn lock(&self, session_id: SessionId) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+            entries.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = entries.get(&session_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                entries.insert(session_id, Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
     }
 }
 
@@ -160,8 +186,26 @@ pub struct DefaultEngine {
     deps: Arc<EngineDeps>,
     oauth_providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
     credential_store: Option<Arc<dyn CredentialStore>>,
-    sessions: Mutex<HashMap<SessionId, Arc<SessionRuntime>>>,
-    session_ops: tokio::sync::Mutex<()>,
+    sessions: Arc<Mutex<HashMap<SessionId, Arc<SessionRuntime>>>>,
+    incomplete_cleanups: Arc<Mutex<HashSet<SessionId>>>,
+    session_ops: SessionOpLocks,
+}
+
+async fn cleanup_incomplete_session(
+    store: &Arc<dyn SessionStore>,
+    incomplete_cleanups: &Mutex<HashSet<SessionId>>,
+    session_id: SessionId,
+) -> Option<EngineError> {
+    match store.delete(session_id).await {
+        Ok(_) => None,
+        Err(err) => {
+            let mut incomplete = incomplete_cleanups
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            incomplete.insert(session_id);
+            Some(err)
+        }
+    }
 }
 
 impl DefaultEngine {
@@ -201,6 +245,13 @@ impl Engine for DefaultEngine {
         &self,
         request: CreateSessionRequest,
     ) -> Result<Arc<dyn SessionHandle>> {
+        let instructions = if let Some(provider) = &self.deps.instruction_provider {
+            provider.load_initial(&request.cwd).await?
+        } else {
+            Vec::new()
+        };
+        let directories = collect_instruction_directories(&instructions);
+
         let now = self.deps.clock.now_ms();
         let header = SessionHeader {
             id: SessionId::new(),
@@ -209,66 +260,163 @@ impl Engine for DefaultEngine {
             created_at_ms: now,
             version: RECORD_FORMAT_VERSION,
         };
-        let mut writer = self.store.create(header.clone()).await?;
-
         let mut config = request.config;
         if config.selection.is_none() {
             config.selection = self.deps.config.default_selection.clone();
         }
-        if let Some(selection) = &config.selection {
-            writer
-                .append(Record::Selection(SelectionChange {
-                    selection: selection.clone(),
-                    created_at_ms: now,
-                }))
-                .await?;
-        }
 
-        let instructions = if let Some(provider) = &self.deps.instruction_provider {
-            let entries = provider.load_initial(&header.cwd).await?;
-            let directories = collect_instruction_directories(&entries);
-            if !directories.is_empty() {
-                writer
-                    .append(Record::Instructions(InstructionDiscovery {
-                        directories,
-                        created_at_ms: now,
-                    }))
-                    .await?;
+        let op_guard = self.session_ops.lock(header.id).await;
+        let store = Arc::clone(&self.store);
+        let deps = Arc::clone(&self.deps);
+        let sessions = Arc::clone(&self.sessions);
+        let incomplete_cleanups = Arc::clone(&self.incomplete_cleanups);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let mut writer = match store.create(header.clone()).await {
+                Ok(writer) => writer,
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            };
+            if tx.is_closed() {
+                drop(writer);
+                cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
+                return;
             }
-            entries
-        } else {
-            Vec::new()
-        };
 
-        let runtime = Arc::new(SessionRuntime::from_writer(
-            writer,
-            config,
-            instructions,
-            Arc::clone(&self.deps),
-        ));
-        {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-            sessions.insert(header.id, Arc::clone(&runtime));
-        }
-        Ok(runtime)
+            let init_result: Result<()> = async {
+                if config.read_only || config.system_prompt.is_some() {
+                    let selection = match &config.selection {
+                        Some(selection) => SelectionPatch::Set {
+                            selection: selection.clone(),
+                        },
+                        None => SelectionPatch::Unchanged,
+                    };
+                    writer
+                        .append(Record::Config(SessionConfigChange {
+                            system_prompt: config.system_prompt.clone(),
+                            selection,
+                            read_only: config.read_only,
+                            created_at_ms: now,
+                        }))
+                        .await?;
+                } else if let Some(selection) = &config.selection {
+                    writer
+                        .append(Record::Selection(SelectionChange {
+                            selection: selection.clone(),
+                            created_at_ms: now,
+                        }))
+                        .await?;
+                }
+
+                if !directories.is_empty() {
+                    writer
+                        .append(Record::Instructions(InstructionDiscovery {
+                            directories,
+                            created_at_ms: now,
+                        }))
+                        .await?;
+                }
+                Ok(())
+            }
+            .await;
+
+            match init_result {
+                Ok(()) if !tx.is_closed() => {}
+                Ok(()) => {
+                    drop(writer);
+                    cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
+                    return;
+                }
+                Err(mut err) => {
+                    drop(writer);
+                    if let Some(cleanup_err) =
+                        cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await
+                    {
+                        err = err.with_detail("cleanup_error", cleanup_err.to_string());
+                    }
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            }
+
+            let runtime = Arc::new(SessionRuntime::from_writer(
+                writer,
+                config,
+                instructions,
+                deps,
+            ));
+            let handle = Arc::clone(&runtime) as Arc<dyn SessionHandle>;
+            let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
+            if tx.send(Ok(handle)).is_ok() {
+                active.insert(header.id, runtime);
+                return;
+            }
+            drop(active);
+            let (_, observer_task) = runtime.close_state_and_writer(|| {}).await;
+            drop(runtime);
+            cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
+            drop(op_guard);
+            SessionRuntime::finish_close_observers(observer_task).await;
+        });
+
+        rx.await.unwrap_or_else(|_| {
+            Err(EngineError::new(
+                ErrorCode::Internal,
+                "session creation task terminated unexpectedly",
+            ))
+        })
     }
 
     async fn resume_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
-        let _op_guard = self.session_ops.lock().await;
+        let _op_guard = self.session_ops.lock(session_id).await;
         {
             let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(existing) = sessions.get(&session_id) {
                 return Ok(Arc::clone(existing) as Arc<dyn SessionHandle>);
             }
         }
+        let is_incomplete = self
+            .incomplete_cleanups
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains(&session_id);
+        if is_incomplete {
+            match self.store.delete(session_id).await {
+                Ok(_) => {
+                    self.incomplete_cleanups
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .remove(&session_id);
+                    return Err(EngineError::new(
+                        ErrorCode::NotFound,
+                        "session creation did not complete",
+                    )
+                    .with_detail("session_id", session_id.to_string()));
+                }
+                Err(cleanup_err) => {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "incomplete session cleanup failed",
+                    )
+                    .with_detail("session_id", session_id.to_string())
+                    .with_detail("cleanup_error", cleanup_err.to_string()));
+                }
+            }
+        }
 
         let writer = self.store.open(session_id).await?;
-        let selection = projection::last_selection(writer.records())
-            .or_else(|| self.deps.config.default_selection.clone());
+        let selection = match projection::last_selection(writer.records()) {
+            Some(persisted) => persisted,
+            None => self.deps.config.default_selection.clone(),
+        };
+        let (system_prompt, read_only) = projection::last_session_config(writer.records());
         let config = SessionConfig {
-            system_prompt: None,
+            system_prompt,
             selection,
-            read_only: false,
+            read_only,
         };
         let instructions = if let Some(provider) = &self.deps.instruction_provider {
             provider.load_initial(&writer.header().cwd).await?
@@ -311,13 +459,35 @@ impl Engine for DefaultEngine {
     }
 
     async fn list_sessions(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
-        self.store.list(filter).await
+        let has_incomplete = !self
+            .incomplete_cleanups
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_empty();
+        if !has_incomplete {
+            return self.store.list(filter).await;
+        }
+        let requested_limit = filter.limit;
+        let mut store_filter = filter;
+        store_filter.limit = None;
+        let mut summaries = self.store.list(store_filter).await?;
+        let incomplete = self
+            .incomplete_cleanups
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if !incomplete.is_empty() {
+            summaries.retain(|summary| !incomplete.contains(&summary.id));
+        }
+        if let Some(limit) = requested_limit {
+            summaries.truncate(limit);
+        }
+        Ok(summaries)
     }
 
     async fn close_session(&self, session_id: SessionId) -> Result<()> {
         let observer_ctx = crate::events::current_observer_context();
         let (flush_result, observer_task) = {
-            let _op_guard = self.session_ops.lock().await;
+            let _op_guard = self.session_ops.lock(session_id).await;
             let runtime = {
                 let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
                 match sessions.get(&session_id) {
