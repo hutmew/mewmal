@@ -235,6 +235,15 @@ impl SessionCore {
                 TurnLifecycle::Running(active) if !active.cancel.is_cancelled()
             )
     }
+
+    fn is_manual_compaction_active(&self, expected_generation: u64) -> bool {
+        self.generation == expected_generation
+            && matches!(
+                &self.lifecycle,
+                TurnLifecycle::Mutating(SessionMutation::Compacting { cancel })
+                    if !cancel.is_cancelled()
+            )
+    }
 }
 
 struct StepSnapshot {
@@ -1802,22 +1811,83 @@ impl SessionInner {
         result: CompactionResult,
     ) -> Result<Option<Vec<mewmal_core::ports::InputMessage>>> {
         let mut writer = self.writer.lock().await;
+        match self
+            .persist_compaction_records(
+                writer.as_mut(),
+                CompactionCommitMode::Automatic {
+                    generation: expected_generation,
+                },
+                CompactionCommitParams {
+                    snapshot_len,
+                    planned,
+                    selection,
+                    api_format,
+                    result,
+                },
+            )
+            .await?
         {
+            CompactionCommitOutcome::Committed(messages) => Ok(messages),
+            CompactionCommitOutcome::Cancelled => Ok(None),
+        }
+    }
+
+    async fn persist_compaction_records(
+        &self,
+        writer: &mut dyn SessionWriter,
+        mut mode: CompactionCommitMode,
+        params: CompactionCommitParams<'_>,
+    ) -> Result<CompactionCommitOutcome> {
+        enum PreCheck {
+            Ready,
+            Closed,
+            Inactive,
+            Invalid(EngineError),
+        }
+
+        let pre_check = {
             let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
-            if !core.is_turn_active_uncancelled(expected_generation) {
-                return Ok(None);
+            if matches!(mode, CompactionCommitMode::Manual { .. })
+                && matches!(core.lifecycle, TurnLifecycle::Closed)
+            {
+                PreCheck::Closed
+            } else if !mode.is_active(&core) {
+                PreCheck::Inactive
+            } else if let Err(err) = history::validate_compaction_result(
+                &core.records,
+                params.snapshot_len,
+                params.planned,
+                &params.result,
+            ) {
+                PreCheck::Invalid(err)
+            } else {
+                PreCheck::Ready
             }
-            history::validate_compaction_result(&core.records, snapshot_len, planned, &result)?;
+        };
+
+        match pre_check {
+            PreCheck::Ready => {}
+            PreCheck::Closed => {
+                if let CompactionCommitMode::Manual { mut guard, .. } = mode {
+                    guard.disarm();
+                }
+                return Err(EngineError::new(
+                    ErrorCode::InvalidState,
+                    "session is closed",
+                ));
+            }
+            PreCheck::Inactive => return mode.finish_cancelled(),
+            PreCheck::Invalid(err) => return mode.finish_error(err),
         }
 
         let now = self.deps.clock.now_ms();
         let mut attempt_committed = false;
-        if let Some(usage) = result.usage {
+        if let Some(usage) = params.result.usage {
             let attempt_record = Record::CompactionAttempt(AssistantResponse {
                 turn_id: TurnId::new(),
                 attempt: 1,
-                selection: selection.clone(),
-                api_format,
+                selection: params.selection.clone(),
+                api_format: params.api_format,
                 parts: Vec::new(),
                 status: ResponseStatus::Completed,
                 reason: None,
@@ -1825,26 +1895,27 @@ impl SessionInner {
                 effective_service_tier: None,
                 created_at_ms: now,
             });
-            writer.append(attempt_record.clone()).await?;
+            if let Err(err) = writer.append(attempt_record.clone()).await {
+                return mode.finish_error(err);
+            }
             let cancelled_metadata = {
                 let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
                 self.commit_appended_record_locked(&mut core, attempt_record, None);
-                (!core.is_turn_active_uncancelled(expected_generation))
-                    .then(|| core.metadata.clone())
+                (!mode.is_active(&core)).then(|| core.metadata.clone())
             };
             attempt_committed = true;
             if let Some(metadata) = cancelled_metadata {
                 let _ = writer.update_metadata(metadata).await;
-                return Ok(None);
+                return mode.finish_cancelled();
             }
         }
 
         let compaction_record = CompactionRecord {
             id: CompactionId::new(),
-            summary: result.summary,
-            boundary: result.boundary,
-            wait_duration_ms: result.wait_duration_ms,
-            completed_in_background: result.completed_in_background,
+            summary: params.result.summary,
+            boundary: params.result.boundary,
+            wait_duration_ms: params.result.wait_duration_ms,
+            completed_in_background: params.result.completed_in_background,
             created_at_ms: now,
         };
         if let Err(err) = writer
@@ -1860,13 +1931,23 @@ impl SessionInner {
                     .clone();
                 let _ = writer.update_metadata(metadata).await;
             }
-            return Err(err);
+            return mode.finish_error(err);
         }
 
-        let (updated_metadata, projected_messages) = {
+        let (updated_metadata, outcome) = {
             let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
-            let still_active = core.is_turn_active_uncancelled(expected_generation);
-            let event = still_active.then(|| EngineEvent::CompactionCompleted {
+            let (emit_event, project_messages) = match &mut mode {
+                CompactionCommitMode::Automatic { generation } => {
+                    let active = core.is_turn_active_uncancelled(*generation);
+                    (active, active)
+                }
+                CompactionCommitMode::Manual { guard, .. } => {
+                    core.lifecycle = TurnLifecycle::Idle;
+                    guard.disarm();
+                    (true, false)
+                }
+            };
+            let event = emit_event.then(|| EngineEvent::CompactionCompleted {
                 record: compaction_record.clone(),
             });
             self.commit_appended_record_locked(
@@ -1874,16 +1955,37 @@ impl SessionInner {
                 Record::Compaction(compaction_record),
                 event,
             );
-            (
-                core.metadata.clone(),
-                still_active.then(|| projection::project_messages(&core.records)),
-            )
+            let outcome = if !emit_event {
+                CompactionCommitOutcome::Cancelled
+            } else if project_messages {
+                CompactionCommitOutcome::Committed(Some(projection::project_messages(
+                    &core.records,
+                )))
+            } else {
+                CompactionCommitOutcome::Committed(None)
+            };
+            (core.metadata.clone(), outcome)
         };
 
         if let Err(err) = writer.update_metadata(updated_metadata).await {
-            let _ = self.emit_fenced(expected_generation, EngineEvent::Warning { error: err });
+            match mode {
+                CompactionCommitMode::Automatic { generation } => {
+                    let _ = self.emit_fenced(generation, EngineEvent::Warning { error: err });
+                }
+                CompactionCommitMode::Manual { .. } => {
+                    let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+                    if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                        core.events.emit(
+                            Some(self.id),
+                            self.deps.clock.now_ms(),
+                            EngineEvent::Warning { error: err },
+                        );
+                    }
+                }
+            }
         }
-        Ok(projected_messages)
+
+        Ok(outcome)
     }
 
     async fn resolve_model_costs_best_effort(
@@ -1921,6 +2023,56 @@ impl SessionInner {
 enum CompactionStepOutcome {
     Continue(Option<Vec<mewmal_core::ports::InputMessage>>),
     StopTurn,
+}
+
+enum CompactionCommitMode {
+    Automatic {
+        generation: u64,
+    },
+    Manual {
+        generation: u64,
+        guard: MutationGuard,
+    },
+}
+
+impl CompactionCommitMode {
+    fn is_active(&self, core: &SessionCore) -> bool {
+        match self {
+            Self::Automatic { generation } => core.is_turn_active_uncancelled(*generation),
+            Self::Manual { generation, .. } => core.is_manual_compaction_active(*generation),
+        }
+    }
+
+    fn finish_error(self, err: EngineError) -> Result<CompactionCommitOutcome> {
+        if let Self::Manual { generation, guard } = self {
+            guard.finish_with_compaction_error(generation, &err);
+        }
+        Err(err)
+    }
+
+    fn finish_cancelled(self) -> Result<CompactionCommitOutcome> {
+        match self {
+            Self::Automatic { .. } => Ok(CompactionCommitOutcome::Cancelled),
+            Self::Manual { generation, guard } => {
+                let err = EngineError::new(ErrorCode::Cancelled, "compaction cancelled");
+                guard.finish_with_compaction_error(generation, &err);
+                Err(err)
+            }
+        }
+    }
+}
+
+struct CompactionCommitParams<'a> {
+    snapshot_len: usize,
+    planned: &'a CompactionBoundary,
+    selection: &'a ModelSelection,
+    api_format: ApiFormat,
+    result: CompactionResult,
+}
+
+enum CompactionCommitOutcome {
+    Committed(Option<Vec<mewmal_core::ports::InputMessage>>),
+    Cancelled,
 }
 
 struct GenerationParams<'a> {
@@ -2475,7 +2627,7 @@ impl SessionHandle for SessionRuntime {
             )
         };
 
-        let mut guard = MutationGuard::new(
+        let guard = MutationGuard::new(
             Arc::clone(&self.inner),
             Some(compact_cancel.clone()),
             Some(generation),
@@ -2574,142 +2726,22 @@ impl SessionHandle for SessionRuntime {
         let inner = Arc::clone(&self.inner);
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            {
-                let core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                if matches!(core.lifecycle, TurnLifecycle::Closed) {
-                    drop(core);
-                    guard.disarm();
-                    drop(writer);
-                    let _ = tx.send(Err(EngineError::new(
-                        ErrorCode::InvalidState,
-                        "session is closed",
-                    )));
-                    return;
-                }
-                let still_compacting = core.generation == generation
-                    && matches!(
-                        &core.lifecycle,
-                        TurnLifecycle::Mutating(SessionMutation::Compacting { cancel })
-                            if !cancel.is_cancelled()
-                    );
-                if !still_compacting {
-                    drop(core);
-                    let err = EngineError::new(ErrorCode::Cancelled, "compaction cancelled");
-                    guard.finish_with_compaction_error(generation, &err);
-                    drop(writer);
-                    let _ = tx.send(Err(err));
-                    return;
-                }
-                if let Err(err) = history::validate_compaction_result(
-                    &core.records,
-                    records_snapshot.len(),
-                    &planned_boundary,
-                    &result,
-                ) {
-                    drop(core);
-                    guard.finish_with_compaction_error(generation, &err);
-                    drop(writer);
-                    let _ = tx.send(Err(err));
-                    return;
-                }
-            }
-
-            let now = inner.deps.clock.now_ms();
-            let mut attempt_committed = false;
-            if let Some(usage) = result.usage {
-                let attempt_record = Record::CompactionAttempt(AssistantResponse {
-                    turn_id: TurnId::new(),
-                    attempt: 1,
-                    selection: selection.clone(),
-                    api_format,
-                    parts: Vec::new(),
-                    status: ResponseStatus::Completed,
-                    reason: None,
-                    usage: Some(usage),
-                    effective_service_tier: None,
-                    created_at_ms: now,
-                });
-                if let Err(err) = writer.append(attempt_record.clone()).await {
-                    guard.finish_with_compaction_error(generation, &err);
-                    drop(writer);
-                    let _ = tx.send(Err(err));
-                    return;
-                }
-                let cancelled_metadata = {
-                    let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                    inner.commit_appended_record_locked(&mut core, attempt_record, None);
-                    let still_compacting = core.generation == generation
-                        && matches!(
-                            &core.lifecycle,
-                            TurnLifecycle::Mutating(SessionMutation::Compacting { cancel })
-                                if !cancel.is_cancelled()
-                        );
-                    (!still_compacting).then(|| core.metadata.clone())
-                };
-                attempt_committed = true;
-                if let Some(metadata) = cancelled_metadata {
-                    let _ = writer.update_metadata(metadata).await;
-                    let err = EngineError::new(ErrorCode::Cancelled, "compaction cancelled");
-                    guard.finish_with_compaction_error(generation, &err);
-                    drop(writer);
-                    let _ = tx.send(Err(err));
-                    return;
-                }
-            }
-
-            let compaction_record = CompactionRecord {
-                id: CompactionId::new(),
-                summary: result.summary,
-                boundary: result.boundary,
-                wait_duration_ms: result.wait_duration_ms,
-                completed_in_background: false,
-                created_at_ms: now,
-            };
-            if let Err(err) = writer
-                .append(Record::Compaction(compaction_record.clone()))
+            let outcome = inner
+                .persist_compaction_records(
+                    writer.as_mut(),
+                    CompactionCommitMode::Manual { generation, guard },
+                    CompactionCommitParams {
+                        snapshot_len: records_snapshot.len(),
+                        planned: &planned_boundary,
+                        selection: &selection,
+                        api_format,
+                        result,
+                    },
+                )
                 .await
-            {
-                if attempt_committed {
-                    let metadata = inner
-                        .core
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .metadata
-                        .clone();
-                    let _ = writer.update_metadata(metadata).await;
-                }
-                guard.finish_with_compaction_error(generation, &err);
-                drop(writer);
-                let _ = tx.send(Err(err));
-                return;
-            }
-
-            let updated_metadata = {
-                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                core.lifecycle = TurnLifecycle::Idle;
-                guard.disarm();
-                inner.commit_appended_record_locked(
-                    &mut core,
-                    Record::Compaction(compaction_record.clone()),
-                    Some(EngineEvent::CompactionCompleted {
-                        record: compaction_record,
-                    }),
-                );
-                core.metadata.clone()
-            };
-
-            if let Err(err) = writer.update_metadata(updated_metadata).await {
-                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                if !matches!(core.lifecycle, TurnLifecycle::Closed) {
-                    core.events.emit(
-                        Some(inner.id),
-                        inner.deps.clock.now_ms(),
-                        EngineEvent::Warning { error: err },
-                    );
-                }
-            }
+                .map(|_| ());
             drop(writer);
-            let _ = tx.send(Ok(()));
+            let _ = tx.send(outcome);
         });
 
         rx.await.unwrap_or_else(|_| {
