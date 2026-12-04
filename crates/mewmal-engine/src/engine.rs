@@ -291,6 +291,12 @@ impl DefaultEngine {
                 for record in initial_records {
                     writer.append(record).await?;
                 }
+                if sync_metadata {
+                    let mut metadata = writer.metadata().clone();
+                    metadata.message_count = projection::count_messages(writer.records());
+                    metadata.updated_at_ms = metadata.updated_at_ms.max(header.created_at_ms);
+                    writer.update_metadata(metadata).await?;
+                }
                 Ok(())
             }
             .await;
@@ -310,18 +316,6 @@ impl DefaultEngine {
                         err = err.with_detail("cleanup_error", cleanup_err.to_string());
                     }
                     let _ = tx.send(Err(err));
-                    return;
-                }
-            }
-
-            if sync_metadata {
-                let mut metadata = writer.metadata().clone();
-                metadata.message_count = projection::count_messages(writer.records());
-                metadata.updated_at_ms = metadata.updated_at_ms.max(header.created_at_ms);
-                let _ = writer.update_metadata(metadata).await;
-                if tx.is_closed() {
-                    drop(writer);
-                    cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
                     return;
                 }
             }
@@ -393,7 +387,8 @@ impl Engine for DefaultEngine {
         if config.selection.is_none() {
             config.selection = self.deps.config.default_selection.clone();
         }
-        let initial_records = history::build_initial_session_records(&config, directories, now);
+        let initial_records =
+            history::build_initial_session_records(&config, false, directories, now);
 
         self.initialize_session(
             header,
@@ -507,11 +502,14 @@ impl Engine for DefaultEngine {
             created_at_ms: now,
             version: RECORD_FORMAT_VERSION,
         };
-        let child_config = history::resolve_fork_config(
+        let resolved_fork = history::resolve_fork_config(
             &source_config,
+            &source_records,
             config,
             self.deps.config.default_selection.as_ref(),
         );
+        let child_config = resolved_fork.config;
+        let selection_cleared = resolved_fork.selection_cleared;
         let child_config_for_records = child_config.clone();
         self.initialize_session(
             child_header,
@@ -521,6 +519,7 @@ impl Engine for DefaultEngine {
                 history::build_forked_records(
                     &source_records,
                     &child_config_for_records,
+                    selection_cleared,
                     directories,
                     initial_store_len,
                     now,

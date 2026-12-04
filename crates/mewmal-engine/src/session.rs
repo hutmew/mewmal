@@ -35,6 +35,8 @@ use crate::tools::{
     collect_tool_instructions, execute_tool_batch,
 };
 
+const REWIND_COST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) struct EngineDeps {
     pub config: EngineConfig,
     pub connections: HashMap<ConnectionId, ConnectionProfile>,
@@ -92,8 +94,12 @@ struct BackgroundCompaction {
 }
 
 impl BackgroundCompaction {
-    fn take_task(&mut self) -> Option<JoinHandle<Result<CompactionResult>>> {
-        self.task.take()
+    fn task_mut(&mut self) -> Option<&mut JoinHandle<Result<CompactionResult>>> {
+        self.task.as_mut()
+    }
+
+    fn clear_task(&mut self) {
+        self.task = None;
     }
 
     fn is_finished(&self) -> bool {
@@ -1451,9 +1457,11 @@ impl SessionInner {
         };
 
         if let Some(mut bg) = finished_bg
-            && let Some(handle) = bg.take_task()
+            && bg.task_mut().is_some()
         {
-            match handle.await {
+            let join_result = bg.task_mut().expect("checked above").await;
+            bg.clear_task();
+            match join_result {
                 Ok(Ok(mut result)) => {
                     result.completed_in_background = true;
                     match self
@@ -1608,13 +1616,15 @@ impl SessionInner {
                 };
 
                 if let Some(mut bg) = pending_bg
-                    && let Some(mut handle) = bg.take_task()
+                    && bg.task_mut().is_some()
                 {
                     let wait_start = self.deps.clock.now_ms();
-                    match race_cancel(cancel, &mut handle).await {
+                    let waited = {
+                        let handle = bg.task_mut().expect("checked above");
+                        race_cancel(cancel, handle).await
+                    };
+                    match waited {
                         None => {
-                            bg.cancel.cancel();
-                            handle.abort();
                             self.finish_turn_if_active(
                                 turn_id,
                                 generation,
@@ -1623,26 +1633,45 @@ impl SessionInner {
                             );
                             return CompactionStepOutcome::StopTurn;
                         }
-                        Some(Ok(Ok(mut result))) => {
-                            let waited_ms = self.deps.clock.now_ms().saturating_sub(wait_start);
-                            result.wait_duration_ms = result.wait_duration_ms.max(waited_ms);
-                            result.completed_in_background = true;
-                            match self
-                                .commit_automatic_compaction(
-                                    generation,
-                                    bg.snapshot_len,
-                                    &bg.boundary,
-                                    &bg.selection,
-                                    bg.api_format,
-                                    result,
-                                )
-                                .await
-                            {
-                                Ok(Some(messages)) => {
-                                    return CompactionStepOutcome::Continue(Some(messages));
+                        Some(join_result) => {
+                            bg.clear_task();
+                            match join_result {
+                                Ok(Ok(mut result)) => {
+                                    let waited_ms =
+                                        self.deps.clock.now_ms().saturating_sub(wait_start);
+                                    result.wait_duration_ms =
+                                        result.wait_duration_ms.max(waited_ms);
+                                    result.completed_in_background = true;
+                                    match self
+                                        .commit_automatic_compaction(
+                                            generation,
+                                            bg.snapshot_len,
+                                            &bg.boundary,
+                                            &bg.selection,
+                                            bg.api_format,
+                                            result,
+                                        )
+                                        .await
+                                    {
+                                        Ok(Some(messages)) => {
+                                            return CompactionStepOutcome::Continue(Some(messages));
+                                        }
+                                        Ok(None) => return CompactionStepOutcome::StopTurn,
+                                        Err(err) => {
+                                            let _ = self.emit_fenced(
+                                                generation,
+                                                EngineEvent::CompactionFailed {
+                                                    automatic: true,
+                                                    error: err,
+                                                },
+                                            );
+                                            return CompactionStepOutcome::Continue(
+                                                updated_messages,
+                                            );
+                                        }
+                                    }
                                 }
-                                Ok(None) => return CompactionStepOutcome::StopTurn,
-                                Err(err) => {
+                                Ok(Err(err)) => {
                                     let _ = self.emit_fenced(
                                         generation,
                                         EngineEvent::CompactionFailed {
@@ -1652,30 +1681,20 @@ impl SessionInner {
                                     );
                                     return CompactionStepOutcome::Continue(updated_messages);
                                 }
+                                Err(_) => {
+                                    let _ = self.emit_fenced(
+                                        generation,
+                                        EngineEvent::CompactionFailed {
+                                            automatic: true,
+                                            error: EngineError::new(
+                                                ErrorCode::Internal,
+                                                "background compaction task terminated unexpectedly",
+                                            ),
+                                        },
+                                    );
+                                    return CompactionStepOutcome::Continue(updated_messages);
+                                }
                             }
-                        }
-                        Some(Ok(Err(err))) => {
-                            let _ = self.emit_fenced(
-                                generation,
-                                EngineEvent::CompactionFailed {
-                                    automatic: true,
-                                    error: err,
-                                },
-                            );
-                            return CompactionStepOutcome::Continue(updated_messages);
-                        }
-                        Some(Err(_)) => {
-                            let _ = self.emit_fenced(
-                                generation,
-                                EngineEvent::CompactionFailed {
-                                    automatic: true,
-                                    error: EngineError::new(
-                                        ErrorCode::Internal,
-                                        "background compaction task terminated unexpectedly",
-                                    ),
-                                },
-                            );
-                            return CompactionStepOutcome::Continue(updated_messages);
                         }
                     }
                 }
@@ -1867,6 +1886,7 @@ impl SessionInner {
         let Some(catalog) = &self.deps.catalog else {
             return costs;
         };
+        let deadline = tokio::time::Instant::now() + REWIND_COST_LOOKUP_TIMEOUT;
         for (connection_id, model_id) in keys {
             let provider_id = self
                 .deps
@@ -1878,12 +1898,12 @@ impl SessionInner {
                 model_id: Some(model_id.clone()),
                 require_tool_call: false,
             };
-            let resolved = catalog
-                .resolve(&query)
-                .await
-                .ok()
-                .and_then(|models| select_resolved_model(&models, model_id, provider_id.as_ref()))
-                .and_then(|resolved| resolved.model.cost);
+            let resolved = match tokio::time::timeout_at(deadline, catalog.resolve(&query)).await {
+                Ok(Ok(models)) => select_resolved_model(&models, model_id, provider_id.as_ref())
+                    .and_then(|resolved| resolved.model.cost),
+                Ok(Err(_)) => None,
+                Err(_) => break,
+            };
             costs.insert((connection_id.clone(), model_id.clone()), resolved);
         }
         costs
@@ -2610,9 +2630,26 @@ impl SessionHandle for SessionRuntime {
                     let _ = tx.send(Err(err));
                     return;
                 }
-                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                inner.commit_appended_record_locked(&mut core, attempt_record, None);
+                let cancelled_metadata = {
+                    let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+                    inner.commit_appended_record_locked(&mut core, attempt_record, None);
+                    let still_compacting = core.generation == generation
+                        && matches!(
+                            &core.lifecycle,
+                            TurnLifecycle::Mutating(SessionMutation::Compacting { cancel })
+                                if !cancel.is_cancelled()
+                        );
+                    (!still_compacting).then(|| core.metadata.clone())
+                };
                 attempt_committed = true;
+                if let Some(metadata) = cancelled_metadata {
+                    let _ = writer.update_metadata(metadata).await;
+                    let err = EngineError::new(ErrorCode::Cancelled, "compaction cancelled");
+                    guard.finish_with_compaction_error(generation, &err);
+                    drop(writer);
+                    let _ = tx.send(Err(err));
+                    return;
+                }
             }
 
             let compaction_record = CompactionRecord {
@@ -2657,7 +2694,14 @@ impl SessionHandle for SessionRuntime {
             };
 
             if let Err(err) = writer.update_metadata(updated_metadata).await {
-                let _ = inner.emit_fenced(generation, EngineEvent::Warning { error: err });
+                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+                if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                    core.events.emit(
+                        Some(inner.id),
+                        inner.deps.clock.now_ms(),
+                        EngineEvent::Warning { error: err },
+                    );
+                }
             }
             drop(writer);
             let _ = tx.send(Ok(()));

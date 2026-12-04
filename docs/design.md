@@ -143,7 +143,7 @@ EngineError {
 | `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能。`SessionWriter::append` が成功（`Ok(())`）を返した時点でレコードは再起動後も復元可能（永続化済み）である契約とし、エラーを返したときは可視レコードを残さない原子契約（エンジンはエラーを未コミット扱い）とする。`flush` はクローズ時の最終同期用 |
 | `ModelCatalogSource` | モデル定義・能力・料金メタデータの供給 | 同梱・リモート配信・ユーザー上書き・ローカル実行時取得を合成可能にする |
 | `InstructionProvider` | グローバル／ワークスペース／パス発見時の指示テキスト供給 | `AGENTS.md` / `CLAUDE.md` や `@path` 展開を差し替え可能にする |
-| `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | `plan` はセッション履歴に対する `CompactionBoundary` を返し、`compact` には `..boundary.covered_record_count` のモデル可視投影（`include_in_context == false` の Shell・監査・失敗試行を除外）を渡す。非空要約・境界単調増加・範囲内・`fingerprint`・世代一致の検証と採用（`CompactionAttempt` / `Compaction` 追記）はコアが担う |
+| `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | `plan` はセッション履歴に対する `CompactionBoundary` を返し、`compact` には `..boundary.covered_record_count` のモデル可視投影（`include_in_context == false` の Shell・監査・失敗試行を除外）を渡す。非空要約・境界単調増加・範囲内・ツール呼び出し/結果の分断禁止・`fingerprint`・世代一致の検証と採用（`CompactionAttempt` / `Compaction` 追記）はコアが担う |
 | `SessionObserver` | `EventEnvelope` を非同期購読する補助処理 | セッションタイトル自動生成や外部監査ログをコアループから分離する。有界キューへ非ブロッキング投入し、キュー満杯時はコアループを止めずに欠落させるベストエフォート配信とする |
 
 ---

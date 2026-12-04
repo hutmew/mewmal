@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use mewmal_core::{
-    CompactionBoundary, ConnectionId, EngineError, ErrorCode, ModelCost, ModelId, ModelSelection,
-    Record, Result, RewindRecord, RewindTarget, SelectionChange, SelectionPatch, SessionConfig,
-    SessionConfigChange, TurnId, Usage, UsageArchive, ports::CompactionResult,
-    record::InstructionDiscovery,
+    AssistantPart, CallId, CompactionBoundary, ConnectionId, EngineError, ErrorCode, ModelCost,
+    ModelId, ModelSelection, Record, ResponseStatus, Result, RewindRecord, RewindTarget,
+    SelectionChange, SelectionPatch, SessionConfig, SessionConfigChange, TurnId, Usage,
+    UsageArchive, ports::CompactionResult, record::InstructionDiscovery,
 };
 
 use crate::projection;
@@ -265,6 +265,64 @@ pub(crate) fn project_compaction_records(
     projected
 }
 
+fn boundary_splits_tool_exchange(records: &[Record], boundary: usize) -> bool {
+    let mut index = 0;
+    while index < records.len() {
+        let assistant_idx = index;
+        let record = &records[index];
+        index += 1;
+        let Record::Assistant(assistant) = record else {
+            continue;
+        };
+        if assistant.status != ResponseStatus::Completed {
+            continue;
+        }
+        let expected_ids: HashSet<&CallId> = assistant
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                AssistantPart::ToolCall(call) => Some(&call.id),
+                _ => None,
+            })
+            .collect();
+        if expected_ids.is_empty() {
+            continue;
+        }
+
+        let mut last_result_idx = None;
+        while index < records.len() {
+            let next = &records[index];
+            if !next.is_model_visible() {
+                index += 1;
+                continue;
+            }
+            match next {
+                Record::Tool(tool) => {
+                    if expected_ids.contains(&tool.result.call_id) {
+                        last_result_idx = Some(index);
+                    }
+                    index += 1;
+                }
+                Record::Process(process) => {
+                    if expected_ids.contains(&process.result.call_id) {
+                        last_result_idx = Some(index);
+                    }
+                    index += 1;
+                }
+                _ => break,
+            }
+        }
+
+        if let Some(last_idx) = last_result_idx
+            && assistant_idx < boundary
+            && boundary <= last_idx
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn validate_planned_boundary(
     records: &[Record],
     boundary: &CompactionBoundary,
@@ -280,6 +338,13 @@ pub(crate) fn validate_planned_boundary(
         .with_detail("covered_record_count", boundary.covered_record_count)
         .with_detail("previous_covered_record_count", prev_covered)
         .with_detail("record_count", records.len()));
+    }
+    if boundary_splits_tool_exchange(records, boundary.covered_record_count) {
+        return Err(EngineError::new(
+            ErrorCode::InvalidState,
+            "compaction boundary splits a tool call from its result",
+        )
+        .with_detail("covered_record_count", boundary.covered_record_count));
     }
     Ok(())
 }
@@ -314,6 +379,14 @@ pub(crate) fn validate_compaction_result(
         .with_detail("max_allowed_record_count", max_allowed));
     }
 
+    if boundary_splits_tool_exchange(records, result.boundary.covered_record_count) {
+        return Err(EngineError::new(
+            ErrorCode::ProtocolError,
+            "compaction result boundary splits a tool call from its result",
+        )
+        .with_detail("covered_record_count", result.boundary.covered_record_count));
+    }
+
     if let Some(expected_fp) = &planned.fingerprint
         && result.boundary.fingerprint.as_deref() != Some(expected_fp.as_str())
     {
@@ -327,34 +400,55 @@ pub(crate) fn validate_compaction_result(
     Ok(())
 }
 
+pub(crate) struct ResolvedForkConfig {
+    pub(crate) config: SessionConfig,
+    pub(crate) selection_cleared: bool,
+}
+
 pub(crate) fn resolve_fork_config(
     source_config: &SessionConfig,
+    source_records: &[Record],
     requested: SessionConfig,
     default_selection: Option<&ModelSelection>,
-) -> SessionConfig {
-    SessionConfig {
-        system_prompt: requested
-            .system_prompt
-            .or_else(|| source_config.system_prompt.clone()),
-        selection: requested
-            .selection
-            .or_else(|| source_config.selection.clone())
-            .or_else(|| default_selection.cloned()),
-        read_only: source_config.read_only || requested.read_only,
+) -> ResolvedForkConfig {
+    let source_explicitly_cleared = source_config.selection.is_none()
+        && matches!(projection::last_selection(source_records), Some(None));
+    let (selection, selection_cleared) = match requested.selection {
+        Some(selection) => (Some(selection), false),
+        None if source_explicitly_cleared => (None, true),
+        None => (
+            source_config
+                .selection
+                .clone()
+                .or_else(|| default_selection.cloned()),
+            false,
+        ),
+    };
+    ResolvedForkConfig {
+        config: SessionConfig {
+            system_prompt: requested
+                .system_prompt
+                .or_else(|| source_config.system_prompt.clone()),
+            selection,
+            read_only: source_config.read_only || requested.read_only,
+        },
+        selection_cleared,
     }
 }
 
 pub(crate) fn build_initial_session_records(
     config: &SessionConfig,
+    selection_cleared: bool,
     instruction_directories: Vec<PathBuf>,
     now: u64,
 ) -> Vec<Record> {
     let mut records = Vec::new();
-    if config.read_only || config.system_prompt.is_some() {
+    if config.read_only || config.system_prompt.is_some() || selection_cleared {
         let selection = match &config.selection {
             Some(selection) => SelectionPatch::Set {
                 selection: selection.clone(),
             },
+            None if selection_cleared => SelectionPatch::Clear,
             None => SelectionPatch::Unchanged,
         };
         records.push(Record::Config(SessionConfigChange {
@@ -382,11 +476,17 @@ pub(crate) fn build_initial_session_records(
 pub(crate) fn build_forked_records(
     source_records: &[Record],
     child_config: &SessionConfig,
+    selection_cleared: bool,
     instruction_directories: Vec<PathBuf>,
     initial_store_len: usize,
     now: u64,
 ) -> Vec<Record> {
-    let mut records = build_initial_session_records(child_config, instruction_directories, now);
+    let mut records = build_initial_session_records(
+        child_config,
+        selection_cleared,
+        instruction_directories,
+        now,
+    );
     let base_offset = initial_store_len + records.len();
 
     let keep: Vec<bool> = source_records
@@ -428,10 +528,9 @@ pub(crate) fn build_forked_records(
 #[cfg(test)]
 mod tests {
     use mewmal_core::{
-        ApiFormat, ApprovalAudit, AssistantPart, AssistantResponse, CallId, CompactionId,
-        CompactionRecord, ContentPart, ExecutionId, ModelRate, RequestOptions, ResponseStatus,
-        SessionHeader, SessionId, ShellExecution, ToolStatus, UserMessage,
-        record::RECORD_FORMAT_VERSION,
+        ApiFormat, ApprovalAudit, AssistantResponse, CompactionId, CompactionRecord, ContentPart,
+        ExecutionId, ModelRate, RequestOptions, SessionHeader, SessionId, ShellExecution, ToolCall,
+        ToolExecution, ToolResult, ToolStatus, UserMessage, record::RECORD_FORMAT_VERSION,
     };
     use serde_json::Map;
 
@@ -666,7 +765,7 @@ mod tests {
             selection: Some(sample_selection("model-a")),
             read_only: true,
         };
-        let appended = build_forked_records(&source_records, &child_config, vec![], 1, 10);
+        let appended = build_forked_records(&source_records, &child_config, false, vec![], 1, 10);
         let mut child_records = vec![header(10)];
         child_records.extend(appended);
 
@@ -728,5 +827,135 @@ mod tests {
         ));
         assert!(matches!(&projected[1], Record::User(u) if u.turn_id == t2));
         assert!(matches!(&projected[2], Record::Assistant(a) if a.turn_id == t2));
+    }
+
+    #[test]
+    fn compaction_boundary_validation_rejects_splitting_tool_exchange() {
+        let t1 = TurnId::new();
+        let call_a = CallId::parse("call-a").unwrap();
+        let call_b = CallId::parse("call-b").unwrap();
+        let records = vec![
+            header(1),
+            user(t1, "run tools", 2),
+            Record::Assistant(AssistantResponse {
+                turn_id: t1,
+                attempt: 1,
+                selection: sample_selection("model-a"),
+                api_format: ApiFormat::Responses,
+                parts: vec![
+                    AssistantPart::ToolCall(ToolCall {
+                        id: call_a.clone(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({}),
+                        provider_state: None,
+                    }),
+                    AssistantPart::ToolCall(ToolCall {
+                        id: call_b.clone(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({}),
+                        provider_state: None,
+                    }),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: 3,
+            }),
+            Record::Approval(ApprovalAudit {
+                turn_id: t1,
+                call_id: call_a.clone(),
+                tool_name: "read".into(),
+                policy_name: "auto".into(),
+                approved: true,
+                reason: None,
+                evidence: Map::new(),
+                created_at_ms: 4,
+            }),
+            Record::Tool(ToolExecution {
+                turn_id: t1,
+                call: ToolCall {
+                    id: call_a.clone(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                    provider_state: None,
+                },
+                result: ToolResult {
+                    call_id: call_a,
+                    tool_name: "read".into(),
+                    status: ToolStatus::Succeeded,
+                    content: vec![ContentPart::Text { text: "a".into() }],
+                    metadata: None,
+                },
+                created_at_ms: 5,
+            }),
+            Record::Tool(ToolExecution {
+                turn_id: t1,
+                call: ToolCall {
+                    id: call_b.clone(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                    provider_state: None,
+                },
+                result: ToolResult {
+                    call_id: call_b,
+                    tool_name: "read".into(),
+                    status: ToolStatus::Succeeded,
+                    content: vec![ContentPart::Text { text: "b".into() }],
+                    metadata: None,
+                },
+                created_at_ms: 6,
+            }),
+        ];
+
+        assert!(
+            validate_planned_boundary(
+                &records,
+                &CompactionBoundary {
+                    covered_record_count: 2,
+                    fingerprint: None,
+                },
+            )
+            .is_ok()
+        );
+        for split in [3, 4, 5] {
+            let err = validate_planned_boundary(
+                &records,
+                &CompactionBoundary {
+                    covered_record_count: split,
+                    fingerprint: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidState);
+
+            let planned = CompactionBoundary {
+                covered_record_count: 6,
+                fingerprint: None,
+            };
+            let result = CompactionResult {
+                summary: "summary".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: split,
+                    fingerprint: None,
+                },
+                usage: None,
+                wait_duration_ms: 0,
+                completed_in_background: false,
+            };
+            let res_err =
+                validate_compaction_result(&records, records.len(), &planned, &result).unwrap_err();
+            assert_eq!(res_err.code, ErrorCode::ProtocolError);
+        }
+        assert!(
+            validate_planned_boundary(
+                &records,
+                &CompactionBoundary {
+                    covered_record_count: 6,
+                    fingerprint: None,
+                },
+            )
+            .is_ok()
+        );
     }
 }

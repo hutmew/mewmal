@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9108,5 +9108,642 @@ fn fork_session_copies_visible_history_remaps_compaction_and_inherits_config_saf
             .err()
             .unwrap();
         assert_eq!(missing_err.code, ErrorCode::NotFound);
+    });
+}
+
+#[test]
+fn fork_preserves_explicitly_cleared_selection_and_cleans_up_on_metadata_failure() {
+    block_on(async {
+        struct FailChildMetadataWriter {
+            inner: Box<dyn SessionWriter>,
+            fail_metadata: bool,
+        }
+
+        #[async_trait]
+        impl SessionWriter for FailChildMetadataWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                if self.fail_metadata {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "metadata sync failed",
+                    ));
+                }
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct FailChildMetadataStore {
+            inner: Arc<InMemorySessionStore>,
+            fail_children: AtomicBool,
+        }
+
+        #[async_trait]
+        impl SessionStore for FailChildMetadataStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                let fail_metadata =
+                    header.parent_session_id.is_some() && self.fail_children.load(Ordering::SeqCst);
+                Ok(Box::new(FailChildMetadataWriter {
+                    inner: self.inner.create(header).await?,
+                    fail_metadata,
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let backing = Arc::new(InMemorySessionStore::default());
+        let store = Arc::new(FailChildMetadataStore {
+            inner: Arc::clone(&backing),
+            fail_children: AtomicBool::new(false),
+        });
+        let sel_default = sample_selection("conn-a", "model-default");
+        let sel_override = sample_selection("conn-a", "model-override");
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_config(EngineConfig {
+                default_selection: Some(sel_default.clone()),
+                ..Default::default()
+            })
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .build()
+            .unwrap();
+
+        let parent = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let parent_id = parent.id();
+        assert_eq!(
+            parent.snapshot().await.unwrap().selection,
+            Some(sel_default)
+        );
+
+        parent
+            .configure(SessionConfig {
+                system_prompt: None,
+                selection: None,
+                read_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(parent.snapshot().await.unwrap().selection, None);
+
+        let child_from_active = engine
+            .fork_session(parent_id, None, SessionConfig::default())
+            .await
+            .unwrap();
+        let child_active_id = child_from_active.id();
+        assert_eq!(child_from_active.snapshot().await.unwrap().selection, None);
+        engine.close_session(child_active_id).await.unwrap();
+        let resumed_child_active = engine.resume_session(child_active_id).await.unwrap();
+        assert_eq!(
+            resumed_child_active.snapshot().await.unwrap().selection,
+            None
+        );
+
+        engine.close_session(parent_id).await.unwrap();
+        let child_from_closed = engine
+            .fork_session(parent_id, None, SessionConfig::default())
+            .await
+            .unwrap();
+        let child_closed_id = child_from_closed.id();
+        assert_eq!(child_from_closed.snapshot().await.unwrap().selection, None);
+        engine.close_session(child_closed_id).await.unwrap();
+        let resumed_child_closed = engine.resume_session(child_closed_id).await.unwrap();
+        assert_eq!(
+            resumed_child_closed.snapshot().await.unwrap().selection,
+            None
+        );
+
+        let child_override = engine
+            .fork_session(
+                parent_id,
+                None,
+                SessionConfig {
+                    system_prompt: None,
+                    selection: Some(sel_override.clone()),
+                    read_only: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            child_override.snapshot().await.unwrap().selection,
+            Some(sel_override)
+        );
+
+        store.fail_children.store(true, Ordering::SeqCst);
+        let fork_err = engine
+            .fork_session(parent_id, None, SessionConfig::default())
+            .await
+            .err()
+            .expect("metadata failure during fork must reject child creation");
+        assert_eq!(fork_err.code, ErrorCode::StorageFailure);
+        let listed = engine
+            .list_sessions(SessionFilter {
+                include_children: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 4);
+    });
+}
+
+#[test]
+fn history_ops_review_regressions_cover_timeouts_warnings_aborts_and_mid_commit_interrupt() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
+
+        struct HangingCatalog {
+            hang: AtomicBool,
+        }
+
+        #[async_trait]
+        impl ModelCatalogSource for HangingCatalog {
+            fn source_name(&self) -> &str {
+                "hanging-catalog"
+            }
+
+            async fn list_providers(&self) -> Result<Vec<CatalogProvider>> {
+                Ok(Vec::new())
+            }
+
+            async fn resolve(&self, _query: &ModelQuery) -> Result<Vec<ResolvedModel>> {
+                if self.hang.load(Ordering::SeqCst) {
+                    std::future::pending().await
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        let store_timeout = Arc::new(InMemorySessionStore::default());
+        let adapter_timeout = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter_timeout.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "reply".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: Some(Usage {
+                    input_tokens: 500,
+                    output_tokens: 100,
+                    ..Default::default()
+                }),
+                effective_service_tier: None,
+            })
+        });
+        let hanging_catalog = Arc::new(HangingCatalog {
+            hang: AtomicBool::new(false),
+        });
+        let engine_timeout = EngineBuilder::new(store_timeout)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(adapter_timeout)
+            .with_catalog(Arc::clone(&hanging_catalog) as _)
+            .build()
+            .unwrap();
+        let session_timeout = engine_timeout
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut s_stream = session_timeout.subscribe(None).await.unwrap();
+        let t1 = session_timeout
+            .submit_turn(TurnInput::text("hello"))
+            .await
+            .unwrap();
+        let (_, r1, _) = collect_until_turn_finished(&mut s_stream, t1).await;
+        assert_eq!(r1, TurnFinishReason::Completed);
+        hanging_catalog.hang.store(true, Ordering::SeqCst);
+        session_timeout
+            .rewind(RewindTarget::BeforeTurn { turn_id: t1 })
+            .await
+            .unwrap();
+        let rewound_snap = session_timeout.snapshot().await.unwrap();
+        assert_eq!(rewound_snap.generation, 1);
+        let archive = rewound_snap
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::UsageArchive(archive) => Some(archive),
+                _ => None,
+            })
+            .expect("rewind must still archive tokens on catalog timeout");
+        assert_eq!(archive.usage.input_tokens, 500);
+        assert_eq!(archive.usage.output_tokens, 100);
+        assert!(archive.cost_partly_unknown);
+
+        struct DropNotify(Option<oneshot::Sender<()>>);
+
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        struct UnresponsiveBgStrategy {
+            plans: Mutex<VecDeque<CompactionPlan>>,
+            planned_compact_now: Mutex<Option<oneshot::Sender<()>>>,
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            dropped: Mutex<Option<oneshot::Sender<()>>>,
+        }
+
+        #[async_trait]
+        impl CompactionStrategy for UnresponsiveBgStrategy {
+            fn name(&self) -> &str {
+                "unresponsive-bg"
+            }
+
+            fn plan(
+                &self,
+                records: &[Record],
+                _estimated_tokens: u64,
+                _context_limit: u64,
+            ) -> CompactionPlan {
+                match self.plans.lock().unwrap().pop_front() {
+                    Some(CompactionPlan::PrepareBackground { .. }) => {
+                        CompactionPlan::PrepareBackground {
+                            boundary: CompactionBoundary {
+                                covered_record_count: records.len(),
+                                fingerprint: None,
+                            },
+                        }
+                    }
+                    Some(CompactionPlan::CompactNow { .. }) => {
+                        if let Some(tx) = self.planned_compact_now.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        CompactionPlan::CompactNow {
+                            boundary: CompactionBoundary {
+                                covered_record_count: records.len(),
+                                fingerprint: None,
+                            },
+                        }
+                    }
+                    _ => CompactionPlan::None,
+                }
+            }
+
+            async fn compact(
+                &self,
+                _input: CompactionInput,
+                _cancel: CancellationToken,
+            ) -> Result<CompactionResult> {
+                let _drop = DropNotify(self.dropped.lock().unwrap().take());
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending().await
+            }
+        }
+
+        let (bg_entered_tx, bg_entered_rx) = oneshot::channel();
+        let (bg_dropped_tx, bg_dropped_rx) = oneshot::channel();
+        let (compact_now_tx, compact_now_rx) = oneshot::channel();
+        let bg_strategy = Arc::new(UnresponsiveBgStrategy {
+            plans: Mutex::new(VecDeque::from([
+                CompactionPlan::PrepareBackground {
+                    boundary: CompactionBoundary {
+                        covered_record_count: 1,
+                        fingerprint: None,
+                    },
+                },
+                CompactionPlan::CompactNow {
+                    boundary: CompactionBoundary {
+                        covered_record_count: 1,
+                        fingerprint: None,
+                    },
+                },
+            ])),
+            planned_compact_now: Mutex::new(Some(compact_now_tx)),
+            entered: Mutex::new(Some(bg_entered_tx)),
+            dropped: Mutex::new(Some(bg_dropped_tx)),
+        });
+        let bg_adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        bg_adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "bg reply".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let bg_engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(bg_adapter)
+            .with_compaction_strategy(bg_strategy)
+            .build()
+            .unwrap();
+        let bg_session = bg_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut bg_stream = bg_session.subscribe(None).await.unwrap();
+        let bt1 = bg_session
+            .submit_turn(TurnInput::text("start bg"))
+            .await
+            .unwrap();
+        let (_, br1, _) = collect_until_turn_finished(&mut bg_stream, bt1).await;
+        assert_eq!(br1, TurnFinishReason::Completed);
+        wait_signal("unresponsive_bg_entered", bg_entered_rx).await;
+
+        let _bt2 = bg_session
+            .submit_turn(TurnInput::text("wait in compact now"))
+            .await
+            .unwrap();
+        wait_signal("compact_now_waiting", compact_now_rx).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        bg_engine.close_session(bg_session.id()).await.unwrap();
+        wait_signal("unresponsive_bg_aborted_on_close", bg_dropped_rx).await;
+
+        struct CompactionCommitControl {
+            gate_attempt: AtomicBool,
+            attempt_entered: Mutex<Option<oneshot::Sender<()>>>,
+            attempt_release: Mutex<Option<oneshot::Receiver<()>>>,
+            fail_next_metadata: AtomicBool,
+        }
+
+        struct ControlledWriter {
+            inner: Box<dyn SessionWriter>,
+            control: Arc<CompactionCommitControl>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for ControlledWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::CompactionAttempt(_))
+                    && self.control.gate_attempt.swap(false, Ordering::SeqCst)
+                {
+                    if let Some(tx) = self.control.attempt_entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = self.control.attempt_release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                if self
+                    .control
+                    .fail_next_metadata
+                    .swap(false, Ordering::SeqCst)
+                {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "compact metadata update failed",
+                    ));
+                }
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct ControlledStore {
+            inner: Arc<InMemorySessionStore>,
+            control: Arc<CompactionCommitControl>,
+        }
+
+        #[async_trait]
+        impl SessionStore for ControlledStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(ControlledWriter {
+                    inner: self.inner.create(header).await?,
+                    control: Arc::clone(&self.control),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        struct SimpleCompactStrategy;
+
+        #[async_trait]
+        impl CompactionStrategy for SimpleCompactStrategy {
+            fn name(&self) -> &str {
+                "simple-compact"
+            }
+
+            fn plan(
+                &self,
+                _records: &[Record],
+                _estimated_tokens: u64,
+                _context_limit: u64,
+            ) -> CompactionPlan {
+                CompactionPlan::None
+            }
+
+            async fn compact(
+                &self,
+                input: CompactionInput,
+                _cancel: CancellationToken,
+            ) -> Result<CompactionResult> {
+                Ok(CompactionResult {
+                    summary: "manual summary".into(),
+                    boundary: input.boundary,
+                    usage: Some(Usage {
+                        input_tokens: 77,
+                        output_tokens: 11,
+                        ..Default::default()
+                    }),
+                    wait_duration_ms: 0,
+                    completed_in_background: false,
+                })
+            }
+        }
+
+        let (attempt_entered_tx, attempt_entered_rx) = oneshot::channel();
+        let (attempt_release_tx, attempt_release_rx) = oneshot::channel();
+        let control = Arc::new(CompactionCommitControl {
+            gate_attempt: AtomicBool::new(true),
+            attempt_entered: Mutex::new(Some(attempt_entered_tx)),
+            attempt_release: Mutex::new(Some(attempt_release_rx)),
+            fail_next_metadata: AtomicBool::new(false),
+        });
+        let c_backing = Arc::new(InMemorySessionStore::default());
+        let c_store = Arc::new(ControlledStore {
+            inner: Arc::clone(&c_backing),
+            control: Arc::clone(&control),
+        });
+        let c_adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        c_adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "turn reply".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let c_engine = EngineBuilder::new(c_store)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(c_adapter)
+            .with_compaction_strategy(Arc::new(SimpleCompactStrategy))
+            .build()
+            .unwrap();
+        let c_session = c_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut c_stream = c_session.subscribe(None).await.unwrap();
+        let ct1 = c_session
+            .submit_turn(TurnInput::text("compact me"))
+            .await
+            .unwrap();
+        let (_, cr1, _) = collect_until_turn_finished(&mut c_stream, ct1).await;
+        assert_eq!(cr1, TurnFinishReason::Completed);
+
+        let compact_handle = tokio::spawn({
+            let s = Arc::clone(&c_session);
+            async move { s.compact().await }
+        });
+        wait_signal("attempt_append_entered", attempt_entered_rx).await;
+        c_session.interrupt().await.unwrap();
+        let _ = attempt_release_tx.send(());
+        let interrupted_err = compact_handle.await.unwrap().unwrap_err();
+        assert_eq!(interrupted_err.code, ErrorCode::Cancelled);
+
+        let snap_after_cancel = c_session.snapshot().await.unwrap();
+        assert_eq!(snap_after_cancel.total_usage.input_tokens, 77);
+        assert_eq!(snap_after_cancel.total_usage.output_tokens, 11);
+        assert!(
+            !snap_after_cancel
+                .records
+                .iter()
+                .any(|record| matches!(record, Record::Compaction(_)))
+        );
+
+        let before_warn_seq = snap_after_cancel.seq;
+        let mut warn_stream = c_session.subscribe(Some(before_warn_seq)).await.unwrap();
+        control.fail_next_metadata.store(true, Ordering::SeqCst);
+        c_session.compact().await.unwrap();
+
+        let mut saw_completed = false;
+        let mut saw_warning = false;
+        while !saw_warning {
+            let env = next_event(&mut warn_stream)
+                .await
+                .expect("stream closed waiting for manual compaction metadata warning");
+            match env.event {
+                EngineEvent::CompactionCompleted { record } => {
+                    assert_eq!(record.summary, "manual summary");
+                    saw_completed = true;
+                }
+                EngineEvent::Warning { error } => {
+                    assert_eq!(error.code, ErrorCode::StorageFailure);
+                    saw_warning = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_completed);
     });
 }
