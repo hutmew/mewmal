@@ -7577,7 +7577,7 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
 
         tokio::time::timeout(Duration::from_secs(1), async {
             while session.snapshot().await.unwrap().read_only {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
