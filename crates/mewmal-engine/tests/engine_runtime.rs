@@ -10389,6 +10389,10 @@ impl CommandController {
             .expect("wait_entered channel closed");
     }
 
+    fn try_wait_entered(&mut self) -> bool {
+        self.wait_entered_rx.try_recv().is_ok()
+    }
+
     async fn wait_returned(&mut self) {
         tokio::time::timeout(Duration::from_secs(5), self.wait_returned_rx.recv())
             .await
@@ -12722,13 +12726,18 @@ fn late_stop_during_post_exit_drain_and_retryable_wait_backoff_are_deterministic
         assert_eq!(listed_unknown.len(), 1);
         assert_eq!(listed_unknown[0].status, ProcessStatus::Unknown);
 
+        tokio::time::advance(Duration::from_millis(99)).await;
+        tokio::task::yield_now().await;
+        assert!(!retry_cmd.try_wait_entered());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        retry_cmd.wait_entered().await;
         retry_cmd.close_output();
         retry_cmd.finish(Ok(ExecExitStatus {
             code: Some(0),
             interrupted: false,
             timed_out: false,
         }));
-        tokio::time::advance(Duration::from_millis(100)).await;
         let (retry_events, retry_exec) =
             collect_until_shell_finished(&mut retry_stream, &retry_id).await;
         assert!(retry_events.iter().any(|e| {
@@ -12859,7 +12868,8 @@ fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_o
         let flush_cmd = flush_env.push_ready(Err(EngineError::new(
             ErrorCode::Internal,
             "kill failed after dropped flush",
-        )));
+        )
+        .with_detail("source", "dropped-flush-kill")));
         let flush_proc_id = flush_session
             .exec_shell(ShellCommandRequest {
                 command: "unkillable during dropped flush".into(),
@@ -12915,6 +12925,10 @@ fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_o
             .expect("timed out waiting for retried close after flush drop")
             .unwrap_err();
         assert_eq!(retry_err.code, ErrorCode::Internal);
+        assert_eq!(
+            retry_err.details.get("source"),
+            Some(&json!("dropped-flush-kill"))
+        );
         assert!(flushed.load(Ordering::SeqCst));
         assert_eq!(flush_cmd.kill_count(), 1);
 
@@ -12933,7 +12947,8 @@ fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_o
             .unwrap();
         let mut proc_stream = proc_session.subscribe(None).await.unwrap();
         let (mut proc_cmd, kill_release_tx) = proc_env.push_ready_gated_kill(Err(
-            EngineError::new(ErrorCode::Internal, "kill failed after dropped close"),
+            EngineError::new(ErrorCode::Internal, "kill failed after dropped close")
+                .with_detail("source", "dropped-await-kill"),
         ));
         let proc_id = proc_session
             .exec_shell(ShellCommandRequest {
@@ -12978,6 +12993,256 @@ fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_o
             .expect("timed out waiting for retried close after process kill release")
             .unwrap_err();
         assert_eq!(retry_proc_err.code, ErrorCode::Internal);
+        assert_eq!(
+            retry_proc_err.details.get("source"),
+            Some(&json!("dropped-await-kill"))
+        );
         assert_eq!(proc_cmd.kill_count(), 1);
+
+        let (done_flush_entered_tx, done_flush_entered_rx) = oneshot::channel();
+        let (done_flush_release_tx, done_flush_release_rx) = oneshot::channel();
+        let done_flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_env = Arc::new(FakeExecutionEnvironment::new());
+        let done_engine = EngineBuilder::new(Arc::new(GatedFlushStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(done_flush_entered_tx))),
+            release: Arc::new(Mutex::new(Some(done_flush_release_rx))),
+            flushed: Arc::clone(&done_flushed),
+        }))
+        .with_clock(Arc::new(StepClock::new(13_000)))
+        .with_execution_environment(Arc::clone(&done_env) as _)
+        .build()
+        .unwrap();
+
+        let done_session = done_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let done_session_id = done_session.id();
+        let mut done_stream = done_session.subscribe(None).await.unwrap();
+        let done_cmd = done_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "kill failed after finalizer completed",
+        )
+        .with_detail("source", "completed-after-drop-kill")));
+        let done_proc_id = done_session
+            .exec_shell(ShellCommandRequest {
+                command: "unkillable completed after drop".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut done_stream, &done_proc_id, ProcessStatus::Running)
+                .await;
+        drop(done_stream);
+
+        {
+            let mut close_fut = std::pin::pin!(done_engine.close_session(done_session_id));
+            let mut entered_rx = done_flush_entered_rx;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(res) = Pin::new(&mut entered_rx).poll(cx) {
+                        return std::task::Poll::Ready(Ok(res));
+                    }
+                    if let std::task::Poll::Ready(close_res) = close_fut.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(Err(close_res));
+                    }
+                    std::task::Poll::Pending
+                }),
+            )
+            .await
+            .expect("timed out waiting for flush entry before drop")
+            .expect("close_session resolved before flush entered")
+            .unwrap();
+        }
+
+        let _ = done_flush_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&done_session) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for finalizer to remove runtime");
+        assert!(done_flushed.load(Ordering::SeqCst));
+        assert_eq!(done_cmd.kill_count(), 1);
+
+        let post_removal_err = done_engine
+            .close_session(done_session_id)
+            .await
+            .unwrap_err();
+        assert_eq!(post_removal_err.code, ErrorCode::Internal);
+        assert_eq!(
+            post_removal_err.details.get("source"),
+            Some(&json!("completed-after-drop-kill"))
+        );
+        assert_eq!(
+            done_engine
+                .close_session(done_session_id)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        let reopened = done_engine.resume_session(done_session_id).await.unwrap();
+        assert_eq!(reopened.id(), done_session_id);
+        done_engine.close_session(done_session_id).await.unwrap();
+
+        let (writer_entered_tx, writer_entered_rx) = oneshot::channel();
+        let (writer_release_tx, writer_release_rx) = oneshot::channel();
+        struct GatedAppendWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+        #[async_trait]
+        impl SessionWriter for GatedAppendWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Config(_)) {
+                    let entered = self.entered.lock().unwrap().take();
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    let release = self.release.lock().unwrap().take();
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.append(record).await
+            }
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+        struct GatedAppendStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+        #[async_trait]
+        impl SessionStore for GatedAppendStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedAppendWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let phase1_env = Arc::new(FakeExecutionEnvironment::new());
+        let phase1_engine = EngineBuilder::new(Arc::new(GatedAppendStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(writer_entered_tx))),
+            release: Arc::new(Mutex::new(Some(writer_release_rx))),
+        }))
+        .with_clock(Arc::new(StepClock::new(14_000)))
+        .with_execution_environment(Arc::clone(&phase1_env) as _)
+        .build()
+        .unwrap();
+        let phase1_session = phase1_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let cfg_handle = Arc::clone(&phase1_session);
+        let cfg_task = tokio::spawn(async move {
+            cfg_handle
+                .configure(SessionConfig {
+                    system_prompt: Some("hold writer for dropped close".into()),
+                    ..Default::default()
+                })
+                .await
+        });
+        wait_signal("configure holding writer", writer_entered_rx).await;
+
+        {
+            let mut close_fut = std::pin::pin!(phase1_engine.close_session(phase1_session.id()));
+            let noop_waker = std::task::Waker::noop();
+            let mut noop_cx = std::task::Context::from_waker(noop_waker);
+            assert!(close_fut.as_mut().poll(&mut noop_cx).is_pending());
+            let blocked = phase1_session
+                .exec_shell(ShellCommandRequest {
+                    command: "blocked while close waits".into(),
+                    cwd: None,
+                    include_in_context: false,
+                    timeout_ms: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(blocked.code, ErrorCode::InvalidState);
+        }
+
+        let _ = writer_release_tx.send(());
+        wait_join("configure after dropped close", cfg_task)
+            .await
+            .unwrap();
+
+        let resumed_active = phase1_engine
+            .resume_session(phase1_session.id())
+            .await
+            .unwrap();
+        let mut after_drop_cmd = phase1_env.push_ready(Ok(()));
+        let mut after_drop_stream = resumed_active.subscribe(None).await.unwrap();
+        let after_drop_id = resumed_active
+            .exec_shell(ShellCommandRequest {
+                command: "works after dropped phase 1 close".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        after_drop_cmd.close_output();
+        after_drop_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (_, after_drop_exec) =
+            collect_until_shell_finished(&mut after_drop_stream, &after_drop_id).await;
+        assert_eq!(after_drop_exec.status, ToolStatus::Succeeded);
+        phase1_engine
+            .close_session(phase1_session.id())
+            .await
+            .unwrap();
     });
 }

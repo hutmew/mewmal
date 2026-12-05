@@ -1036,15 +1036,13 @@ impl SessionRuntime {
 
         let _launch_guard = self.inner.shell_launch_gate.read().await;
 
-        let (cwd, started_epoch) = {
+        let (cwd, started_epoch, cancel) = {
             let core = self
                 .inner
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if matches!(core.lifecycle, TurnLifecycle::Closed)
-                || self.inner.close_cancel.is_cancelled()
-            {
+            if matches!(core.lifecycle, TurnLifecycle::Closed) || core.closing_waiters > 0 {
                 return Err(EngineError::new(
                     ErrorCode::InvalidState,
                     "session is closed",
@@ -1057,10 +1055,9 @@ impl SessionRuntime {
                 ));
             }
             let cwd = resolve_shell_cwd(&core.header.cwd, request.cwd.as_deref());
-            (cwd, core.history_epoch)
+            (cwd, core.history_epoch, core.launch_cancel.child_token())
         };
 
-        let cancel = self.inner.close_cancel.child_token();
         let mut spawn_guard = SpawnCancelGuard::new(cancel.clone());
         let spec = build_shell_command_spec(&request.command, &cwd);
         let handle = self
@@ -1086,7 +1083,8 @@ impl SessionRuntime {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             if matches!(core.lifecycle, TurnLifecycle::Closed)
-                || self.inner.close_cancel.is_cancelled()
+                || core.closing_waiters > 0
+                || cancel.is_cancelled()
             {
                 Some(PostSpawnReject::Closed(handle))
             } else if core.config.read_only {

@@ -207,23 +207,60 @@ impl Drop for TurnExitGuard {
     }
 }
 
-struct CloseCallbackGuard<F: FnOnce()>(Option<F>);
+struct CloseCallbackGuard<F: FnOnce(&Result<()>)>(Option<F>);
 
-impl<F: FnOnce()> CloseCallbackGuard<F> {
+impl<F: FnOnce(&Result<()>)> CloseCallbackGuard<F> {
     fn new(callback: F) -> Self {
         Self(Some(callback))
     }
 
-    fn run(&mut self) {
+    fn run(&mut self, result: &Result<()>) {
         if let Some(callback) = self.0.take() {
-            callback();
+            callback(result);
         }
     }
 }
 
-impl<F: FnOnce()> Drop for CloseCallbackGuard<F> {
+impl<F: FnOnce(&Result<()>)> Drop for CloseCallbackGuard<F> {
     fn drop(&mut self) {
-        self.run();
+        if let Some(callback) = self.0.take() {
+            let err = Err(EngineError::new(
+                ErrorCode::Internal,
+                "session close finalizer terminated unexpectedly",
+            ));
+            callback(&err);
+        }
+    }
+}
+
+struct CloseWaitGuard {
+    inner: Arc<SessionInner>,
+    armed: bool,
+}
+
+impl CloseWaitGuard {
+    fn new(inner: Arc<SessionInner>) -> Self {
+        Self { inner, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CloseWaitGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut core = self
+                .inner
+                .core
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            core.closing_waiters = core.closing_waiters.saturating_sub(1);
+            if core.closing_waiters == 0 && !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                core.launch_cancel = CancellationToken::new();
+            }
+        }
     }
 }
 
@@ -249,6 +286,8 @@ struct SessionCore {
     generation: u64,
     history_epoch: u64,
     lifecycle: TurnLifecycle,
+    closing_waiters: usize,
+    launch_cancel: CancellationToken,
     close_completion: Option<watch::Receiver<Option<Result<()>>>>,
     background_compaction: Option<BackgroundCompaction>,
     processes: ProcessRegistry,
@@ -297,7 +336,6 @@ struct SessionInner {
     deps: Arc<EngineDeps>,
     writer: Arc<tokio::sync::Mutex<Box<dyn SessionWriter>>>,
     shell_launch_gate: Arc<tokio::sync::RwLock<()>>,
-    close_cancel: CancellationToken,
     core: Mutex<SessionCore>,
 }
 
@@ -340,7 +378,6 @@ impl SessionRuntime {
                 deps,
                 writer: Arc::new(tokio::sync::Mutex::new(writer)),
                 shell_launch_gate: Arc::new(tokio::sync::RwLock::new(())),
-                close_cancel: CancellationToken::new(),
                 core: Mutex::new(SessionCore {
                     header,
                     metadata,
@@ -350,6 +387,8 @@ impl SessionRuntime {
                     generation,
                     history_epoch: 0,
                     lifecycle: TurnLifecycle::Idle,
+                    closing_waiters: 0,
+                    launch_cancel: CancellationToken::new(),
                     close_completion: None,
                     background_compaction: None,
                     processes: ProcessRegistry::default(),
@@ -389,16 +428,16 @@ impl SessionRuntime {
 
     pub(crate) async fn close_state_and_writer(
         &self,
-        on_closed: impl FnOnce() + Send + 'static,
+        on_closed: impl FnOnce(&Result<()>) + Send + 'static,
     ) -> (Result<()>, Option<JoinHandle<()>>) {
-        let existing_completion = {
+        let phase1 = {
             let mut core = self
                 .inner
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             if let Some(rx) = core.close_completion.clone() {
-                Some(rx)
+                Err(rx)
             } else {
                 match &core.lifecycle {
                     TurnLifecycle::Running(active) => {
@@ -411,17 +450,21 @@ impl SessionRuntime {
                     TurnLifecycle::Idle | TurnLifecycle::Mutating(_) | TurnLifecycle::Closed => {}
                 }
                 core.background_compaction = None;
-                self.inner.close_cancel.cancel();
+                core.closing_waiters = core.closing_waiters.saturating_add(1);
+                core.launch_cancel.cancel();
                 core.processes.signal_close_all();
-                None
+                Ok(CloseWaitGuard::new(Arc::clone(&self.inner)))
             }
         };
 
-        if let Some(rx) = existing_completion {
-            let result = await_close_completion(rx).await;
-            on_closed();
-            return (result, None);
-        }
+        let mut close_wait_guard = match phase1 {
+            Ok(guard) => guard,
+            Err(rx) => {
+                let result = await_close_completion(rx).await;
+                on_closed(&result);
+                return (result, None);
+            }
+        };
 
         let mut writer = Arc::clone(&self.inner.writer).lock_owned().await;
         let close_plan = {
@@ -430,6 +473,8 @@ impl SessionRuntime {
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
+            core.closing_waiters = core.closing_waiters.saturating_sub(1);
+            close_wait_guard.disarm();
             if let Some(rx) = core.close_completion.clone() {
                 Err(Some(rx))
             } else if matches!(core.lifecycle, TurnLifecycle::Closed) {
@@ -439,7 +484,7 @@ impl SessionRuntime {
                 core.generation = core.generation.saturating_add(1);
                 core.interactions.cancel_all();
                 core.background_compaction = None;
-                self.inner.close_cancel.cancel();
+                core.launch_cancel.cancel();
                 let process_tasks = core.processes.drain_for_close();
                 let task = match previous {
                     TurnLifecycle::Running(mut active) => {
@@ -481,13 +526,14 @@ impl SessionRuntime {
             Err(Some(rx)) => {
                 drop(writer);
                 let result = await_close_completion(rx).await;
-                on_closed();
+                on_closed(&result);
                 return (result, None);
             }
             Err(None) => {
                 drop(writer);
-                on_closed();
-                return (Ok(()), None);
+                let result = Ok(());
+                on_closed(&result);
+                return (result, None);
             }
         };
 
@@ -499,8 +545,9 @@ impl SessionRuntime {
             let flush_result = writer.flush().await;
             drop(writer);
             let process_close_result = shell::await_closed_processes(process_tasks).await;
-            on_closed_guard.run();
-            let _ = close_tx.send(Some(flush_result.and(process_close_result)));
+            let result = flush_result.and(process_close_result);
+            on_closed_guard.run(&result);
+            let _ = close_tx.send(Some(result));
         });
 
         let result = await_close_completion(close_rx).await;
