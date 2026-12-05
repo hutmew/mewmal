@@ -294,6 +294,7 @@ fn boundary_splits_tool_exchange(records: &[Record], boundary: usize) -> bool {
             continue;
         }
 
+        let mut seen: HashSet<&CallId> = HashSet::new();
         let mut last_result_idx = None;
         while index < records.len() {
             let next = &records[index];
@@ -304,14 +305,19 @@ fn boundary_splits_tool_exchange(records: &[Record], boundary: usize) -> bool {
             match next {
                 Record::Tool(tool) => {
                     if expected_ids.contains(&tool.result.call_id) {
+                        seen.insert(&tool.result.call_id);
                         last_result_idx = Some(index);
                     }
                     index += 1;
                 }
                 Record::Process(process) => {
                     if expected_ids.contains(&process.result.call_id) {
+                        seen.insert(&process.result.call_id);
                         last_result_idx = Some(index);
                     }
+                    index += 1;
+                }
+                Record::Shell(_) if seen.len() < expected_ids.len() => {
                     index += 1;
                 }
                 _ => break,
@@ -921,6 +927,150 @@ mod tests {
                     metadata: None,
                 },
                 created_at_ms: 6,
+            }),
+        ];
+
+        assert!(
+            validate_planned_boundary(
+                &records,
+                &CompactionBoundary {
+                    covered_record_count: 2,
+                    fingerprint: None,
+                },
+            )
+            .is_ok()
+        );
+        for split in [3, 4, 5] {
+            let err = validate_planned_boundary(
+                &records,
+                &CompactionBoundary {
+                    covered_record_count: split,
+                    fingerprint: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidState);
+
+            let planned = CompactionBoundary {
+                covered_record_count: 6,
+                fingerprint: None,
+            };
+            let result = CompactionResult {
+                summary: "summary".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: split,
+                    fingerprint: None,
+                },
+                usage: None,
+                wait_duration_ms: 0,
+                completed_in_background: false,
+            };
+            let res_err =
+                validate_compaction_result(&records, records.len(), &planned, &result).unwrap_err();
+            assert_eq!(res_err.code, ErrorCode::ProtocolError);
+        }
+        assert!(
+            validate_planned_boundary(
+                &records,
+                &CompactionBoundary {
+                    covered_record_count: 6,
+                    fingerprint: None,
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn compaction_boundary_validation_rejects_splitting_tool_exchange_across_interleaved_shell() {
+        let t1 = TurnId::new();
+        let call_a = CallId::parse("call-shell-a").unwrap();
+        let call_b = CallId::parse("call-shell-b").unwrap();
+        let records = vec![
+            header(1),
+            user(t1, "run tools", 2),
+            Record::Assistant(AssistantResponse {
+                turn_id: t1,
+                attempt: 1,
+                selection: sample_selection("model-a"),
+                api_format: ApiFormat::Responses,
+                parts: vec![
+                    AssistantPart::ToolCall(ToolCall {
+                        id: call_a.clone(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({}),
+                        provider_state: None,
+                    }),
+                    AssistantPart::ToolCall(ToolCall {
+                        id: call_b.clone(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({}),
+                        provider_state: None,
+                    }),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: 3,
+            }),
+            Record::Tool(ToolExecution {
+                turn_id: t1,
+                call: ToolCall {
+                    id: call_a.clone(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                    provider_state: None,
+                },
+                result: ToolResult {
+                    call_id: call_a,
+                    tool_name: "read".into(),
+                    status: ToolStatus::Succeeded,
+                    content: vec![ContentPart::Text { text: "a".into() }],
+                    metadata: None,
+                },
+                created_at_ms: 4,
+            }),
+            Record::Shell(ShellExecution {
+                execution_id: ExecutionId::parse("exec-interleaved").unwrap(),
+                command: "echo mid".into(),
+                cwd: PathBuf::from("/workspace"),
+                include_in_context: true,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                output_preview: "mid\n".into(),
+                full_log_path: None,
+                duration_ms: 3,
+                created_at_ms: 5,
+            }),
+            Record::Tool(ToolExecution {
+                turn_id: t1,
+                call: ToolCall {
+                    id: call_b.clone(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                    provider_state: None,
+                },
+                result: ToolResult {
+                    call_id: call_b,
+                    tool_name: "read".into(),
+                    status: ToolStatus::Succeeded,
+                    content: vec![ContentPart::Text { text: "b".into() }],
+                    metadata: None,
+                },
+                created_at_ms: 6,
+            }),
+            Record::Shell(ShellExecution {
+                execution_id: ExecutionId::parse("exec-after").unwrap(),
+                command: "echo post".into(),
+                cwd: PathBuf::from("/workspace"),
+                include_in_context: true,
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                output_preview: "post\n".into(),
+                full_log_path: None,
+                duration_ms: 3,
+                created_at_ms: 7,
             }),
         ];
 

@@ -12,20 +12,23 @@ use mewmal_core::{
     CallId, CompactionBoundary, CompactionId, CompactionRecord, ConnectionId, ContentPart,
     CreateSessionRequest, EngineError, EngineEvent, ErrorCode, EventEnvelope, ExecutionId,
     GenerationPhase, ImageAvailability, ImageData, ImageInputSupport, InteractionKind,
-    InteractionResponse, ModelCapabilities, ModelId, ModelSelection, ProviderId, ProviderState,
-    ReasoningMethod, ReasoningSpec, Record, RequestOptions, ResponseStatus, Result, RewindTarget,
-    SelectionChange, SelectionPatch, SessionConfig, SessionHeader, SessionId, SessionMetadata,
-    ShellCommandRequest, ShellExecution, ToolApprovalDecision, ToolApprovalPreview, ToolCall,
-    ToolStatus, TurnFinishReason, TurnId, TurnInput, Usage, UserMessage,
+    InteractionResponse, ModelCapabilities, ModelId, ModelSelection, ProcessSnapshot,
+    ProcessStatus, ProviderId, ProviderState, ReasoningMethod, ReasoningSpec, Record,
+    RequestOptions, ResponseStatus, Result, RewindTarget, SelectionChange, SelectionPatch,
+    SessionConfig, SessionHeader, SessionId, SessionMetadata, ShellCommandRequest, ShellExecution,
+    ToolApprovalDecision, ToolApprovalPreview, ToolCall, ToolStatus, TurnFinishReason, TurnId,
+    TurnInput, Usage, UserMessage,
+    event::ProcessOrigin,
     ports::{
-        ApiAdapter, ApprovalContext, ApprovalDecision, ApprovalPolicy, CatalogModel,
-        CatalogProvider, CompactionInput, CompactionPlan, CompactionResult, CompactionStrategy,
-        Engine, ExecutionEnvironment, GenerationOutcome, GenerationSink, GenerationStreamEvent,
-        InputPart, InstructionEntry, InstructionProvider, InstructionScope, ModelCatalogSource,
-        ModelQuery, PreparedRequest, PreparedToolCall, ReplacementResult, ResolvedModel,
-        ResourceLock, Role, SessionFilter, SessionObserver, SessionStore, SessionSummary,
-        SessionWriter, Tool, ToolContext, ToolDefinition, ToolExecutionOutput, ToolOutputSink,
-        ToolProvider,
+        ApiAdapter, ApprovalContext, ApprovalDecision, ApprovalPolicy, BoxOutputStream,
+        CatalogModel, CatalogProvider, CommandHandle, CommandOutputChunk, CommandRunner,
+        CommandSpec, CompactionInput, CompactionPlan, CompactionResult, CompactionStrategy, Engine,
+        ExecExitStatus, ExecutionEnvironment, FileSystem, GenerationOutcome, GenerationSink,
+        GenerationStreamEvent, InputPart, InstructionEntry, InstructionProvider, InstructionScope,
+        ModelCatalogSource, ModelQuery, OutputStreamKind, PreparedRequest, PreparedToolCall,
+        ReplacementResult, ResolvedModel, ResourceLock, Role, SessionFilter, SessionObserver,
+        SessionStore, SessionSummary, SessionWriter, Tool, ToolContext, ToolDefinition,
+        ToolExecutionOutput, ToolOutputSink, ToolProvider,
     },
     record::RECORD_FORMAT_VERSION,
 };
@@ -33,12 +36,21 @@ use mewmal_engine::{
     Clock, ConnectionProfile, EngineBuilder, EngineConfig, NoopExecutionEnvironment, RetryPolicy,
 };
 use serde_json::{Map, json};
-use tokio::sync::{Barrier, oneshot};
+use tokio::sync::{Barrier, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_multi_thread()
         .enable_time()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn block_on_paused<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
         .build()
         .unwrap()
         .block_on(future)
@@ -2791,7 +2803,7 @@ fn explicit_placeholders_and_noop_env_return_structured_unsupported_errors() {
                 .await
                 .unwrap_err()
                 .code,
-            ErrorCode::UnsupportedCapability
+            ErrorCode::NotFound
         );
 
         let pid = ProviderId::parse("synthetic-oauth").unwrap();
@@ -10321,5 +10333,3001 @@ fn compaction_projection_fallback_context_limit_and_summary_budget() {
                 if record.summary == "bg surviving invalid compact now"
                     && record.completed_in_background
         )));
+    });
+}
+
+struct ChannelOutputStream {
+    rx: mpsc::UnboundedReceiver<CommandOutputChunk>,
+}
+
+impl futures_core::Stream for ChannelOutputStream {
+    type Item = CommandOutputChunk;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+struct CommandController {
+    output_tx: Option<mpsc::UnboundedSender<CommandOutputChunk>>,
+    exit_tx: mpsc::UnboundedSender<Result<ExecExitStatus>>,
+    wait_entered_rx: mpsc::UnboundedReceiver<()>,
+    wait_returned_rx: mpsc::UnboundedReceiver<()>,
+    kill_called_rx: Option<oneshot::Receiver<()>>,
+    kill_count: Arc<AtomicUsize>,
+    spawn_cancel: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+impl CommandController {
+    fn send_bytes(&self, stream: OutputStreamKind, bytes: impl Into<Vec<u8>>) {
+        let tx = self
+            .output_tx
+            .as_ref()
+            .expect("output stream already closed");
+        tx.send(CommandOutputChunk {
+            stream,
+            bytes: bytes.into(),
+        })
+        .expect("output receiver dropped");
+    }
+
+    fn close_output(&mut self) {
+        self.output_tx = None;
+    }
+
+    fn finish(&mut self, result: Result<ExecExitStatus>) {
+        let _ = self.exit_tx.send(result);
+    }
+
+    async fn wait_entered(&mut self) {
+        tokio::time::timeout(Duration::from_secs(5), self.wait_entered_rx.recv())
+            .await
+            .expect("timed out waiting for command wait entry")
+            .expect("wait_entered channel closed");
+    }
+
+    fn try_wait_entered(&mut self) -> bool {
+        self.wait_entered_rx.try_recv().is_ok()
+    }
+
+    async fn wait_returned(&mut self) {
+        tokio::time::timeout(Duration::from_secs(5), self.wait_returned_rx.recv())
+            .await
+            .expect("timed out waiting for command wait return")
+            .expect("wait_returned channel closed");
+    }
+
+    async fn wait_kill_called(&mut self) {
+        if let Some(rx) = self.kill_called_rx.take() {
+            wait_signal("command kill", rx).await;
+        }
+    }
+
+    fn kill_count(&self) -> usize {
+        self.kill_count.load(Ordering::SeqCst)
+    }
+
+    fn is_cancel_triggered(&self) -> bool {
+        self.spawn_cancel
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
+struct ControlledCommandHandle {
+    output_rx: Option<mpsc::UnboundedReceiver<CommandOutputChunk>>,
+    exit_rx: mpsc::UnboundedReceiver<Result<ExecExitStatus>>,
+    wait_entered_tx: mpsc::UnboundedSender<()>,
+    wait_returned_tx: mpsc::UnboundedSender<()>,
+    kill_results: VecDeque<Result<()>>,
+    default_kill_result: Result<()>,
+    kill_called_tx: Option<oneshot::Sender<()>>,
+    kill_release_rx: Option<oneshot::Receiver<()>>,
+    kill_count: Arc<AtomicUsize>,
+    spawn_cancel_slot: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+#[async_trait]
+impl CommandHandle for ControlledCommandHandle {
+    fn output(&mut self) -> Option<BoxOutputStream> {
+        self.output_rx
+            .take()
+            .map(|rx| Box::pin(ChannelOutputStream { rx }) as BoxOutputStream)
+    }
+
+    async fn wait(&mut self) -> Result<ExecExitStatus> {
+        let _ = self.wait_entered_tx.send(());
+        let Some(result) = self.exit_rx.recv().await else {
+            return std::future::pending().await;
+        };
+        let _ = self.wait_returned_tx.send(());
+        result
+    }
+
+    async fn kill(&mut self) -> Result<()> {
+        self.kill_count.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self.kill_called_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.kill_release_rx.take() {
+            let _ = rx.await;
+        }
+        self.kill_results
+            .pop_front()
+            .unwrap_or_else(|| self.default_kill_result.clone())
+    }
+}
+
+enum FakeSpawnPlan {
+    Ready(ControlledCommandHandle),
+    Gated {
+        entered: oneshot::Sender<CancellationToken>,
+        release: oneshot::Receiver<()>,
+        handle: ControlledCommandHandle,
+    },
+}
+
+struct FakeCommandRunner {
+    plans: Mutex<VecDeque<FakeSpawnPlan>>,
+    specs: Mutex<Vec<CommandSpec>>,
+}
+
+impl FakeCommandRunner {
+    fn new() -> Self {
+        Self {
+            plans: Mutex::new(VecDeque::new()),
+            specs: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn make_handle_pair(
+        kill_results: Vec<Result<()>>,
+        default_kill_result: Result<()>,
+    ) -> (ControlledCommandHandle, CommandController) {
+        let (output_tx, output_rx) = mpsc::unbounded_channel();
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+        let (wait_entered_tx, wait_entered_rx) = mpsc::unbounded_channel();
+        let (wait_returned_tx, wait_returned_rx) = mpsc::unbounded_channel();
+        let (kill_called_tx, kill_called_rx) = oneshot::channel();
+        let kill_count = Arc::new(AtomicUsize::new(0));
+        let spawn_cancel = Arc::new(Mutex::new(None));
+        let handle = ControlledCommandHandle {
+            output_rx: Some(output_rx),
+            exit_rx,
+            wait_entered_tx,
+            wait_returned_tx,
+            kill_results: kill_results.into(),
+            default_kill_result,
+            kill_called_tx: Some(kill_called_tx),
+            kill_release_rx: None,
+            kill_count: Arc::clone(&kill_count),
+            spawn_cancel_slot: Arc::clone(&spawn_cancel),
+        };
+        let controller = CommandController {
+            output_tx: Some(output_tx),
+            exit_tx,
+            wait_entered_rx,
+            wait_returned_rx,
+            kill_called_rx: Some(kill_called_rx),
+            kill_count,
+            spawn_cancel,
+        };
+        (handle, controller)
+    }
+
+    fn push_ready_gated_kill(
+        &self,
+        kill_result: Result<()>,
+    ) -> (CommandController, oneshot::Sender<()>) {
+        let (mut handle, controller) = Self::make_handle_pair(Vec::new(), kill_result);
+        let (release_tx, release_rx) = oneshot::channel();
+        handle.kill_release_rx = Some(release_rx);
+        self.plans
+            .lock()
+            .unwrap()
+            .push_back(FakeSpawnPlan::Ready(handle));
+        (controller, release_tx)
+    }
+
+    fn push_ready(&self, kill_result: Result<()>) -> CommandController {
+        let (handle, controller) = Self::make_handle_pair(Vec::new(), kill_result);
+        self.plans
+            .lock()
+            .unwrap()
+            .push_back(FakeSpawnPlan::Ready(handle));
+        controller
+    }
+
+    fn push_ready_kills(
+        &self,
+        kill_results: Vec<Result<()>>,
+        default_kill_result: Result<()>,
+    ) -> CommandController {
+        let (handle, controller) = Self::make_handle_pair(kill_results, default_kill_result);
+        self.plans
+            .lock()
+            .unwrap()
+            .push_back(FakeSpawnPlan::Ready(handle));
+        controller
+    }
+
+    fn push_gated(
+        &self,
+        kill_result: Result<()>,
+    ) -> (
+        oneshot::Receiver<CancellationToken>,
+        oneshot::Sender<()>,
+        CommandController,
+    ) {
+        let (handle, controller) = Self::make_handle_pair(Vec::new(), kill_result);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.plans.lock().unwrap().push_back(FakeSpawnPlan::Gated {
+            entered: entered_tx,
+            release: release_rx,
+            handle,
+        });
+        (entered_rx, release_tx, controller)
+    }
+
+    fn recorded_specs(&self) -> Vec<CommandSpec> {
+        self.specs.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl CommandRunner for FakeCommandRunner {
+    async fn spawn(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+    ) -> Result<Box<dyn CommandHandle>> {
+        self.specs.lock().unwrap().push(spec);
+        let plan = self
+            .plans
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("no fake command spawn plan queued");
+        match plan {
+            FakeSpawnPlan::Ready(handle) => {
+                *handle.spawn_cancel_slot.lock().unwrap() = Some(cancel);
+                Ok(Box::new(handle))
+            }
+            FakeSpawnPlan::Gated {
+                entered,
+                release,
+                handle,
+            } => {
+                *handle.spawn_cancel_slot.lock().unwrap() = Some(cancel.clone());
+                let _ = entered.send(cancel);
+                let _ = release.await;
+                Ok(Box::new(handle))
+            }
+        }
+    }
+}
+
+struct FakeExecutionEnvironment {
+    runner: FakeCommandRunner,
+}
+
+impl FakeExecutionEnvironment {
+    fn new() -> Self {
+        Self {
+            runner: FakeCommandRunner::new(),
+        }
+    }
+
+    fn push_ready(&self, kill_result: Result<()>) -> CommandController {
+        self.runner.push_ready(kill_result)
+    }
+
+    fn push_ready_gated_kill(
+        &self,
+        kill_result: Result<()>,
+    ) -> (CommandController, oneshot::Sender<()>) {
+        self.runner.push_ready_gated_kill(kill_result)
+    }
+
+    fn push_ready_kills(
+        &self,
+        kill_results: Vec<Result<()>>,
+        default_kill_result: Result<()>,
+    ) -> CommandController {
+        self.runner
+            .push_ready_kills(kill_results, default_kill_result)
+    }
+
+    fn push_gated(
+        &self,
+        kill_result: Result<()>,
+    ) -> (
+        oneshot::Receiver<CancellationToken>,
+        oneshot::Sender<()>,
+        CommandController,
+    ) {
+        self.runner.push_gated(kill_result)
+    }
+
+    fn recorded_specs(&self) -> Vec<CommandSpec> {
+        self.runner.recorded_specs()
+    }
+}
+
+impl ExecutionEnvironment for FakeExecutionEnvironment {
+    fn kind(&self) -> &str {
+        "fake"
+    }
+
+    fn fs(&self) -> &dyn FileSystem {
+        NoopExecutionEnvironment.fs()
+    }
+
+    fn commands(&self) -> &dyn CommandRunner {
+        &self.runner
+    }
+}
+
+async fn collect_until_shell_finished(
+    stream: &mut BoxEventStream,
+    target_id: &ExecutionId,
+) -> (Vec<EventEnvelope>, ShellExecution) {
+    let mut collected = Vec::new();
+    while let Some(envelope) = next_event(stream).await {
+        let matched = match &envelope.event {
+            EngineEvent::ShellFinished { execution } if execution.execution_id == *target_id => {
+                Some(execution.clone())
+            }
+            _ => None,
+        };
+        collected.push(envelope);
+        if let Some(execution) = matched {
+            return (collected, execution);
+        }
+    }
+    panic!("event stream closed before ShellFinished for {target_id}");
+}
+
+async fn collect_until_process_status(
+    stream: &mut BoxEventStream,
+    target_id: &ExecutionId,
+    expected_status: ProcessStatus,
+) -> (Vec<EventEnvelope>, ProcessSnapshot) {
+    let mut collected = Vec::new();
+    while let Some(envelope) = next_event(stream).await {
+        let matched = match &envelope.event {
+            EngineEvent::ProcessUpdated { snapshot }
+                if snapshot.execution_id == *target_id && snapshot.status == expected_status =>
+            {
+                Some(snapshot.clone())
+            }
+            _ => None,
+        };
+        collected.push(envelope);
+        if let Some(snapshot) = matched {
+            return (collected, snapshot);
+        }
+    }
+    panic!("event stream closed before ProcessUpdated({expected_status:?}) for {target_id}");
+}
+
+#[test]
+fn exec_shell_streams_output_tracks_active_processes_and_persists_context_visibility() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let env = Arc::new(FakeExecutionEnvironment::new());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "saw shell output".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_clock(Arc::new(StepClock::new(1_000)))
+            .with_execution_environment(Arc::clone(&env) as _)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .build()
+            .unwrap();
+
+        let read_only_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    read_only: true,
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            read_only_session
+                .exec_shell(ShellCommandRequest {
+                    command: "   \n\t ".into(),
+                    cwd: None,
+                    include_in_context: true,
+                    timeout_ms: None,
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            read_only_session
+                .exec_shell(ShellCommandRequest {
+                    command: "echo ok".into(),
+                    cwd: None,
+                    include_in_context: true,
+                    timeout_ms: Some(0),
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            read_only_session
+                .exec_shell(ShellCommandRequest {
+                    command: "echo blocked".into(),
+                    cwd: None,
+                    include_in_context: true,
+                    timeout_ms: None,
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(env.recorded_specs().is_empty());
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let mut visible_cmd = env.push_ready(Ok(()));
+        let visible_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "echo hi".into(),
+                cwd: Some(PathBuf::from("sub/dir")),
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let specs = env.recorded_specs();
+        assert_eq!(specs.len(), 1);
+        #[cfg(windows)]
+        {
+            assert_eq!(specs[0].program, "cmd");
+            assert_eq!(specs[0].args, vec!["/C", "echo hi"]);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(specs[0].program, "sh");
+            assert_eq!(specs[0].args, vec!["-c", "echo hi"]);
+        }
+        let expected_sub_cwd = PathBuf::from("/workspace").join("sub/dir");
+        assert_eq!(specs[0].cwd, expected_sub_cwd);
+        assert!(specs[0].env.is_empty());
+        assert!(specs[0].inherit_env);
+
+        let (running_events, running_snap) =
+            collect_until_process_status(&mut stream, &visible_id, ProcessStatus::Running).await;
+        assert_eq!(running_snap.origin, ProcessOrigin::User);
+        assert_eq!(running_snap.command, "echo hi");
+        assert_eq!(running_snap.cwd, expected_sub_cwd);
+        assert_eq!(running_snap.exit_code, None);
+        assert_eq!(running_snap.finished_at_ms, None);
+        assert_eq!(running_snap.output_preview, "");
+        assert_eq!(running_snap.full_log_path, None);
+        let running_seq = running_events.last().unwrap().seq;
+
+        let listed = session.list_processes().await.unwrap();
+        assert_eq!(listed, vec![running_snap.clone()]);
+        assert_eq!(session.snapshot().await.unwrap().active_processes, listed);
+
+        visible_cmd.send_bytes(OutputStreamKind::Stdout, b"hello \xF0\x9F");
+        visible_cmd.send_bytes(OutputStreamKind::Stdout, b"\xA6\x80\n");
+
+        let mut streamed = String::new();
+        let mut first_output_seq = None;
+        while streamed != "hello 🦀\n" {
+            let envelope = next_event(&mut stream)
+                .await
+                .expect("expected ShellOutput event");
+            if let EngineEvent::ShellOutput {
+                execution_id,
+                output,
+            } = envelope.event
+            {
+                assert_eq!(execution_id, visible_id);
+                first_output_seq.get_or_insert(envelope.seq);
+                streamed.push_str(&output);
+            }
+        }
+        assert!(first_output_seq.unwrap() > running_seq);
+
+        let listed_after_chunk = session.list_processes().await.unwrap();
+        assert_eq!(listed_after_chunk.len(), 1);
+        assert_eq!(listed_after_chunk[0].output_preview, "hello 🦀\n");
+        assert_eq!(
+            session.snapshot().await.unwrap().active_processes,
+            listed_after_chunk
+        );
+
+        visible_cmd.close_output();
+        visible_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+
+        let (finish_events, visible_exec) =
+            collect_until_shell_finished(&mut stream, &visible_id).await;
+        let terminal_pos = finish_events
+            .iter()
+            .position(|e| {
+                matches!(
+                    &e.event,
+                    EngineEvent::ProcessUpdated { snapshot }
+                        if snapshot.execution_id == visible_id
+                            && snapshot.status == ProcessStatus::Succeeded
+                            && snapshot.exit_code == Some(0)
+                            && snapshot.finished_at_ms.is_some()
+                            && snapshot.output_preview == "hello 🦀\n"
+                )
+            })
+            .expect("terminal ProcessUpdated missing");
+        let record_pos = finish_events
+            .iter()
+            .position(|e| {
+                matches!(
+                    &e.event,
+                    EngineEvent::RecordAppended { record }
+                        if matches!(record.as_ref(), Record::Shell(s) if s.execution_id == visible_id)
+                )
+            })
+            .expect("RecordAppended(Shell) missing");
+        let finished_pos = finish_events
+            .iter()
+            .position(|e| {
+                matches!(
+                    &e.event,
+                    EngineEvent::ShellFinished { execution } if execution.execution_id == visible_id
+                )
+            })
+            .expect("ShellFinished missing");
+        assert!(terminal_pos < record_pos);
+        assert!(record_pos < finished_pos);
+        assert_eq!(visible_exec.status, ToolStatus::Succeeded);
+        assert_eq!(visible_exec.exit_code, Some(0));
+        assert!(visible_exec.include_in_context);
+        assert_eq!(visible_exec.output_preview, "hello 🦀\n");
+        assert!(visible_exec.duration_ms > 0);
+        assert!(session.list_processes().await.unwrap().is_empty());
+        assert!(
+            session
+                .snapshot()
+                .await
+                .unwrap()
+                .active_processes
+                .is_empty()
+        );
+
+        let mut hidden_cmd = env.push_ready(Ok(()));
+        let hidden_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "echo secret".into(),
+                cwd: Some(PathBuf::from("/tmp/abs")),
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(env.recorded_specs()[1].cwd, PathBuf::from("/tmp/abs"));
+
+        hidden_cmd.send_bytes(OutputStreamKind::Stderr, b"secret failure\n");
+        hidden_cmd.close_output();
+        hidden_cmd.finish(Ok(ExecExitStatus {
+            code: Some(2),
+            interrupted: false,
+            timed_out: false,
+        }));
+
+        let (hidden_events, hidden_exec) =
+            collect_until_shell_finished(&mut stream, &hidden_id).await;
+        assert!(hidden_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == hidden_id
+                        && snapshot.status == ProcessStatus::Failed
+                        && snapshot.exit_code == Some(2)
+            )
+        }));
+        assert_eq!(hidden_exec.status, ToolStatus::Failed);
+        assert_eq!(hidden_exec.exit_code, Some(2));
+        assert!(!hidden_exec.include_in_context);
+        assert_eq!(hidden_exec.output_preview, "secret failure\n");
+        assert!(session.list_processes().await.unwrap().is_empty());
+
+        let turn_id = session
+            .submit_turn(TurnInput::text("what ran?"))
+            .await
+            .unwrap();
+        let (_, reason, _) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Completed);
+
+        let recorded_reqs = adapter.recorded_requests();
+        assert_eq!(recorded_reqs.len(), 1);
+        let texts: Vec<String> = recorded_reqs[0]
+            .messages
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        let expected_shell_text = format!(
+            "$ echo hi (cwd: {})\nexit_code: 0\nhello 🦀\n",
+            specs[0].cwd.display()
+        );
+        assert_eq!(texts, vec![expected_shell_text, "what ran?".to_string()]);
+        assert!(!texts.iter().any(|text| text.contains("secret failure")));
+
+        engine.close_session(session.id()).await.unwrap();
+        assert_eq!(
+            session
+                .exec_shell(ShellCommandRequest {
+                    command: "echo after close".into(),
+                    cwd: None,
+                    include_in_context: false,
+                    timeout_ms: None,
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidState
+        );
+        assert!(session.list_processes().await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn stop_process_and_timeout_kill_running_shell_and_handle_errors() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let env = Arc::new(FakeExecutionEnvironment::new());
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_clock(Arc::new(StepClock::new(2_000)))
+            .with_execution_environment(Arc::clone(&env) as _)
+            .build()
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        assert_eq!(
+            session
+                .stop_process(&ExecutionId::parse("missing-proc").unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        let mut stop_cmd = env.push_ready(Ok(()));
+        let stop_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "sleep 60".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(&mut stream, &stop_id, ProcessStatus::Running).await;
+        stop_cmd.send_bytes(OutputStreamKind::Stdout, b"working...");
+        loop {
+            let envelope = next_event(&mut stream).await.unwrap();
+            if matches!(
+                envelope.event,
+                EngineEvent::ShellOutput {
+                    ref execution_id,
+                    ref output,
+                } if *execution_id == stop_id && output == "working..."
+            ) {
+                break;
+            }
+        }
+
+        let stop_session = Arc::clone(&session);
+        let stop_target = stop_id.clone();
+        let stop_task = tokio::spawn(async move { stop_session.stop_process(&stop_target).await });
+        stop_cmd.wait_kill_called().await;
+        assert!(stop_cmd.is_cancel_triggered());
+        assert_eq!(stop_cmd.kill_count(), 1);
+        stop_cmd.close_output();
+        wait_join("stop_process ok", stop_task).await.unwrap();
+
+        assert!(session.list_processes().await.unwrap().is_empty());
+        let (stop_events, stop_exec) = collect_until_shell_finished(&mut stream, &stop_id).await;
+        assert!(stop_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == stop_id
+                        && snapshot.status == ProcessStatus::Stopped
+                        && snapshot.exit_code.is_none()
+            )
+        }));
+        assert_eq!(stop_exec.status, ToolStatus::Interrupted);
+        assert_eq!(stop_exec.exit_code, None);
+        assert_eq!(stop_exec.output_preview, "working...");
+        assert_eq!(
+            session.stop_process(&stop_id).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+
+        let mut kill_fail_cmd = env.push_ready_kills(
+            vec![Err(EngineError::new(
+                ErrorCode::Internal,
+                "failed to signal process",
+            ))],
+            Ok(()),
+        );
+        let kill_fail_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "stuck".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut stream, &kill_fail_id, ProcessStatus::Running).await;
+        let stop_session = Arc::clone(&session);
+        let stop_target = kill_fail_id.clone();
+        let fail_stop_task =
+            tokio::spawn(async move { stop_session.stop_process(&stop_target).await });
+        kill_fail_cmd.wait_kill_called().await;
+        let stop_err = wait_join("stop_process kill error", fail_stop_task)
+            .await
+            .unwrap_err();
+        assert_eq!(stop_err.code, ErrorCode::Internal);
+
+        let still_listed = session.list_processes().await.unwrap();
+        assert_eq!(still_listed.len(), 1);
+        assert_eq!(still_listed[0].execution_id, kill_fail_id);
+        assert_eq!(still_listed[0].status, ProcessStatus::Running);
+
+        kill_fail_cmd.close_output();
+        session.stop_process(&kill_fail_id).await.unwrap();
+        assert_eq!(kill_fail_cmd.kill_count(), 2);
+        assert!(session.list_processes().await.unwrap().is_empty());
+
+        let (kill_fail_events, kill_fail_exec) =
+            collect_until_shell_finished(&mut stream, &kill_fail_id).await;
+        assert!(kill_fail_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::Warning { error } if error.code == ErrorCode::Internal
+            )
+        }));
+        assert!(kill_fail_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == kill_fail_id
+                        && snapshot.status == ProcessStatus::Stopped
+            )
+        }));
+        assert_eq!(kill_fail_exec.status, ToolStatus::Interrupted);
+
+        let mut timeout_cmd = env.push_ready(Ok(()));
+        let timeout_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "slow".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: Some(30),
+            })
+            .await
+            .unwrap();
+        timeout_cmd.wait_kill_called().await;
+        assert!(timeout_cmd.is_cancel_triggered());
+        assert_eq!(timeout_cmd.kill_count(), 1);
+        timeout_cmd.close_output();
+
+        let (timeout_events, timeout_exec) =
+            collect_until_shell_finished(&mut stream, &timeout_id).await;
+        assert!(timeout_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == timeout_id
+                        && snapshot.status == ProcessStatus::TimedOut
+                        && snapshot.exit_code.is_none()
+            )
+        }));
+        assert_eq!(timeout_exec.status, ToolStatus::TimedOut);
+        assert_eq!(timeout_exec.exit_code, None);
+        assert!(session.list_processes().await.unwrap().is_empty());
+
+        let mut huge_cmd = env.push_ready(Ok(()));
+        let huge_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "dump".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let part_a = "a".repeat(10_000);
+        let part_b = "🦀".repeat(3_000);
+        huge_cmd.send_bytes(OutputStreamKind::Stdout, part_a.as_bytes().to_vec());
+        huge_cmd.send_bytes(OutputStreamKind::Stdout, part_b.as_bytes().to_vec());
+        huge_cmd.close_output();
+        huge_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+
+        let (huge_events, huge_exec) = collect_until_shell_finished(&mut stream, &huge_id).await;
+        let streamed_full: String = huge_events
+            .iter()
+            .filter_map(|e| match &e.event {
+                EngineEvent::ShellOutput {
+                    execution_id,
+                    output,
+                } if *execution_id == huge_id => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed_full.len(), part_a.len() + part_b.len());
+        assert!(
+            huge_exec
+                .output_preview
+                .starts_with("...[output truncated]\n")
+        );
+        assert!(huge_exec.output_preview.len() <= 16_384);
+        assert!(huge_exec.output_preview.ends_with('🦀'));
+
+        engine.close_session(session.id()).await.unwrap();
+        assert_eq!(
+            session
+                .stop_process(&ExecutionId::parse("after-close").unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidState
+        );
+    });
+}
+
+#[test]
+fn exec_shell_fences_rewind_cleans_up_on_close_and_survives_interleaved_tool_turn() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let env = Arc::new(FakeExecutionEnvironment::new());
+        let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
+        let call_1 = ToolCall {
+            id: CallId::parse("call-interleaved-1").unwrap(),
+            name: "gated_read".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        adapter.push_sync({
+            let call_1 = call_1.clone();
+            move |_req, _sink| {
+                Ok(GenerationOutcome {
+                    parts: vec![AssistantPart::ToolCall(call_1.clone())],
+                    status: ResponseStatus::Completed,
+                    reason: None,
+                    usage: None,
+                    effective_service_tier: None,
+                })
+            }
+        });
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "turn finished".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+
+        let (tool_entered_tx, tool_entered_rx) = oneshot::channel::<()>();
+        let (tool_release_tx, tool_release_rx) = oneshot::channel::<()>();
+        let tool_entered_slot = Arc::new(Mutex::new(Some(tool_entered_tx)));
+        let tool_release_slot = Arc::new(Mutex::new(Some(tool_release_rx)));
+        let gated_tool = Arc::new(FakeTool::new(
+            "gated_read",
+            true,
+            false,
+            vec![],
+            move |_prepared, _ctx, _chunks, _cancel| {
+                let entered_tx = tool_entered_slot.lock().unwrap().take();
+                let release_rx = tool_release_slot.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx {
+                        let _ = rx.await;
+                    }
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "tool_a ok".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            },
+        ));
+
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_clock(Arc::new(StepClock::new(3_000)))
+            .with_execution_environment(Arc::clone(&env) as _)
+            .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(FakeToolProvider::new(
+                "tools",
+                None,
+                vec![gated_tool],
+            )))
+            .with_approval_policy(Arc::new(StaticApprovalPolicy {
+                name: "allow".into(),
+                decision: ApprovalDecision::Allow {
+                    reason: None,
+                    evidence: Map::new(),
+                },
+            }))
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let turn_id = session
+            .submit_turn(TurnInput::text("run tool"))
+            .await
+            .unwrap();
+        wait_signal("gated tool entered", tool_entered_rx).await;
+
+        let mut interleaved_cmd = env.push_ready(Ok(()));
+        let interleaved_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "echo during tool".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        interleaved_cmd.send_bytes(OutputStreamKind::Stdout, b"mid-turn\n");
+        interleaved_cmd.close_output();
+        interleaved_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (_, _) = collect_until_shell_finished(&mut stream, &interleaved_id).await;
+
+        let _ = tool_release_tx.send(());
+        let (_, finish_reason, _) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(finish_reason, TurnFinishReason::Completed);
+
+        let recorded_reqs = adapter.recorded_requests();
+        assert_eq!(recorded_reqs.len(), 2);
+        let step2_msgs = &recorded_reqs[1].messages;
+        assert_eq!(step2_msgs.len(), 4);
+        assert_eq!(step2_msgs[2].role, Role::User);
+        assert!(matches!(
+            &step2_msgs[2].parts[0],
+            InputPart::ToolResult(result)
+                if result.call_id == call_1.id
+                    && result.status == ToolStatus::Succeeded
+                    && matches!(
+                        result.content.first(),
+                        Some(ContentPart::Text { text }) if text == "tool_a ok"
+                    )
+        ));
+        assert_eq!(step2_msgs[3].role, Role::User);
+        assert!(matches!(
+            step2_msgs[3].parts.first(),
+            Some(InputPart::Content(ContentPart::Text { text }))
+                if text.contains("$ echo during tool") && text.contains("mid-turn\n")
+        ));
+
+        let mut pre_rewind_cmd = env.push_ready(Ok(()));
+        let pre_rewind_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "echo stale".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut stream, &pre_rewind_id, ProcessStatus::Running).await;
+
+        session
+            .rewind(RewindTarget::RecordCount { count: 1 })
+            .await
+            .unwrap();
+
+        pre_rewind_cmd.send_bytes(OutputStreamKind::Stdout, b"stale pre-rewind\n");
+        pre_rewind_cmd.close_output();
+        pre_rewind_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let _ = collect_until_process_status(&mut stream, &pre_rewind_id, ProcessStatus::Succeeded)
+            .await;
+        assert!(session.list_processes().await.unwrap().is_empty());
+
+        let mut post_rewind_cmd = env.push_ready(Ok(()));
+        let post_rewind_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "echo fresh".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        post_rewind_cmd.send_bytes(OutputStreamKind::Stdout, b"fresh\n");
+        post_rewind_cmd.close_output();
+        post_rewind_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (post_events, _) = collect_until_shell_finished(&mut stream, &post_rewind_id).await;
+        assert!(!post_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ShellFinished { execution } if execution.execution_id == pre_rewind_id
+            )
+        }));
+        let snap_records = session.snapshot().await.unwrap().records;
+        assert!(
+            !snap_records
+                .iter()
+                .any(|r| { matches!(r, Record::Shell(s) if s.execution_id == pre_rewind_id) })
+        );
+        assert!(
+            snap_records
+                .iter()
+                .any(|r| { matches!(r, Record::Shell(s) if s.execution_id == post_rewind_id) })
+        );
+
+        let close_cmd = env.push_ready(Ok(()));
+        let close_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "sleep 999".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(&mut stream, &close_id, ProcessStatus::Running).await;
+        assert_eq!(session.list_processes().await.unwrap().len(), 1);
+
+        engine.close_session(session.id()).await.unwrap();
+        assert_eq!(close_cmd.kill_count(), 1);
+        assert!(close_cmd.is_cancel_triggered());
+        assert!(session.list_processes().await.unwrap().is_empty());
+        assert!(next_event(&mut stream).await.is_none());
+        assert!(
+            !store
+                .stored_records(session.id())
+                .iter()
+                .any(|r| matches!(r, Record::Shell(s) if s.execution_id == close_id))
+        );
+
+        let race_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let (race_entered_rx, race_release_tx, race_ctrl) = env.push_gated(Ok(()));
+        let race_session_clone = Arc::clone(&race_session);
+        let race_task = tokio::spawn(async move {
+            race_session_clone
+                .exec_shell(ShellCommandRequest {
+                    command: "race spawn".into(),
+                    cwd: None,
+                    include_in_context: false,
+                    timeout_ms: None,
+                })
+                .await
+        });
+        let race_cancel = tokio::time::timeout(Duration::from_secs(5), race_entered_rx)
+            .await
+            .expect("timed out waiting for gated spawn")
+            .unwrap();
+        assert!(!race_cancel.is_cancelled());
+        engine.close_session(race_session.id()).await.unwrap();
+        assert!(race_cancel.is_cancelled());
+        let _ = race_release_tx.send(());
+        let race_err = wait_join("race exec_shell", race_task).await.unwrap_err();
+        assert_eq!(race_err.code, ErrorCode::InvalidState);
+        assert_eq!(race_ctrl.kill_count(), 1);
+        assert!(race_session.list_processes().await.unwrap().is_empty());
+
+        let drop_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let (drop_entered_rx, drop_release_tx, _drop_ctrl) = env.push_gated(Ok(()));
+        let drop_session_clone = Arc::clone(&drop_session);
+        let drop_task = tokio::spawn(async move {
+            drop_session_clone
+                .exec_shell(ShellCommandRequest {
+                    command: "dropped spawn".into(),
+                    cwd: None,
+                    include_in_context: false,
+                    timeout_ms: None,
+                })
+                .await
+        });
+        let drop_cancel = tokio::time::timeout(Duration::from_secs(5), drop_entered_rx)
+            .await
+            .expect("timed out waiting for dropped spawn entry")
+            .unwrap();
+        assert!(!drop_cancel.is_cancelled());
+        drop_task.abort();
+        let _ = drop_task.await;
+        assert!(drop_cancel.is_cancelled());
+        let _ = drop_release_tx.send(());
+        engine.close_session(drop_session.id()).await.unwrap();
+
+        struct FailShellAppendWriter {
+            inner: Box<dyn SessionWriter>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for FailShellAppendWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Shell(_)) {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "disk full writing shell record",
+                    ));
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct FailShellAppendStore {
+            inner: Arc<InMemorySessionStore>,
+        }
+
+        #[async_trait]
+        impl SessionStore for FailShellAppendStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(FailShellAppendWriter {
+                    inner: self.inner.create(header).await?,
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(FailShellAppendWriter {
+                    inner: self.inner.open(session_id).await?,
+                }))
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let fail_backing = Arc::new(InMemorySessionStore::default());
+        let fail_env = Arc::new(FakeExecutionEnvironment::new());
+        let fail_engine = EngineBuilder::new(Arc::new(FailShellAppendStore {
+            inner: Arc::clone(&fail_backing),
+        }))
+        .with_clock(Arc::new(StepClock::new(4_000)))
+        .with_execution_environment(Arc::clone(&fail_env) as _)
+        .build()
+        .unwrap();
+        let fail_session = fail_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut fail_stream = fail_session.subscribe(None).await.unwrap();
+
+        let mut fail_cmd = fail_env.push_ready(Ok(()));
+        let fail_id = fail_session
+            .exec_shell(ShellCommandRequest {
+                command: "echo ok".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        fail_cmd.send_bytes(OutputStreamKind::Stdout, b"ok\n");
+        fail_cmd.close_output();
+        fail_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+
+        let mut saw_succeeded = false;
+        let mut saw_warning = false;
+        while !saw_warning {
+            let envelope = next_event(&mut fail_stream)
+                .await
+                .expect("expected warning event after shell append failure");
+            match envelope.event {
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == fail_id
+                        && snapshot.status == ProcessStatus::Succeeded =>
+                {
+                    saw_succeeded = true;
+                }
+                EngineEvent::Warning { error } if error.code == ErrorCode::StorageFailure => {
+                    saw_warning = true;
+                }
+                EngineEvent::ShellFinished { execution } if execution.execution_id == fail_id => {
+                    panic!("ShellFinished must not emit when writer.append fails");
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_succeeded);
+        assert!(fail_session.list_processes().await.unwrap().is_empty());
+        assert!(
+            !fail_session
+                .snapshot()
+                .await
+                .unwrap()
+                .records
+                .iter()
+                .any(|r| matches!(r, Record::Shell(_)))
+        );
+        assert!(
+            !fail_backing
+                .stored_records(fail_session.id())
+                .iter()
+                .any(|r| matches!(r, Record::Shell(_)))
+        );
+        fail_engine.close_session(fail_session.id()).await.unwrap();
+        while let Some(envelope) = next_event(&mut fail_stream).await {
+            if matches!(
+                envelope.event,
+                EngineEvent::ShellFinished { ref execution } if execution.execution_id == fail_id
+            ) {
+                panic!("ShellFinished must not emit after StorageFailure warning");
+            }
+        }
+    });
+}
+
+#[test]
+fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_and_panic_cleanup() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let env = Arc::new(FakeExecutionEnvironment::new());
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_clock(Arc::new(StepClock::new(5_000)))
+            .with_execution_environment(Arc::clone(&env) as _)
+            .build()
+            .unwrap();
+
+        let ro_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let (ro_entered_rx, ro_release_tx, mut ro_ctrl) = env.push_gated(Ok(()));
+        let ro_session_clone = Arc::clone(&ro_session);
+        let ro_task = tokio::spawn(async move {
+            ro_session_clone
+                .exec_shell(ShellCommandRequest {
+                    command: "started before read-only".into(),
+                    cwd: None,
+                    include_in_context: true,
+                    timeout_ms: None,
+                })
+                .await
+        });
+        let _ro_cancel = tokio::time::timeout(Duration::from_secs(5), ro_entered_rx)
+            .await
+            .expect("timed out waiting for gated spawn")
+            .unwrap();
+
+        let mut cfg_fut = std::pin::pin!(ro_session.configure(SessionConfig {
+            read_only: true,
+            ..Default::default()
+        }));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(cfg_fut.as_mut().poll(&mut noop_cx).is_pending());
+
+        let _ = ro_release_tx.send(());
+        let ro_started_id = wait_join("in-flight exec_shell before read_only", ro_task)
+            .await
+            .unwrap();
+        cfg_fut.await.unwrap();
+
+        let specs_before_post_ro = env.recorded_specs().len();
+        let post_ro_err = ro_session
+            .exec_shell(ShellCommandRequest {
+                command: "touch forbidden".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(post_ro_err.code, ErrorCode::PermissionDenied);
+        assert_eq!(env.recorded_specs().len(), specs_before_post_ro);
+
+        ro_ctrl.close_output();
+        ro_session.stop_process(&ro_started_id).await.unwrap();
+        engine.close_session(ro_session.id()).await.unwrap();
+
+        let (cfg_append_entered_tx, cfg_append_entered_rx) = oneshot::channel();
+        let (cfg_append_release_tx, cfg_append_release_rx) = oneshot::channel();
+        struct GatedConfigAppendWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+        #[async_trait]
+        impl SessionWriter for GatedConfigAppendWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Config(_)) {
+                    let entered = self.entered.lock().unwrap().take();
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    let release = self.release.lock().unwrap().take();
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.append(record).await
+            }
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+        struct GatedConfigAppendStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+        #[async_trait]
+        impl SessionStore for GatedConfigAppendStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedConfigAppendWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedConfigAppendWriter {
+                    inner: self.inner.open(session_id).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+        let gate_ro_env = Arc::new(FakeExecutionEnvironment::new());
+        let gate_ro_engine = EngineBuilder::new(Arc::new(GatedConfigAppendStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(cfg_append_entered_tx))),
+            release: Arc::new(Mutex::new(Some(cfg_append_release_rx))),
+        }))
+        .with_clock(Arc::new(StepClock::new(5_500)))
+        .with_execution_environment(Arc::clone(&gate_ro_env) as _)
+        .build()
+        .unwrap();
+        let gate_ro_session = gate_ro_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let gate_ro_cfg_session = Arc::clone(&gate_ro_session);
+        let gate_ro_cfg_task = tokio::spawn(async move {
+            gate_ro_cfg_session
+                .configure(SessionConfig {
+                    read_only: true,
+                    ..Default::default()
+                })
+                .await
+        });
+        wait_signal(
+            "configure(read_only: true) entered append",
+            cfg_append_entered_rx,
+        )
+        .await;
+        let mut gate_ro_exec_fut =
+            std::pin::pin!(gate_ro_session.exec_shell(ShellCommandRequest {
+                command: "must never spawn".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            }));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(gate_ro_exec_fut.as_mut().poll(&mut noop_cx).is_pending());
+        assert!(gate_ro_env.recorded_specs().is_empty());
+        let _ = cfg_append_release_tx.send(());
+        wait_join("configure(read_only: true) commit", gate_ro_cfg_task)
+            .await
+            .unwrap();
+        let blocked_err = tokio::time::timeout(Duration::from_secs(5), gate_ro_exec_fut)
+            .await
+            .expect("timed out waiting for exec_shell behind configure")
+            .unwrap_err();
+        assert_eq!(blocked_err.code, ErrorCode::PermissionDenied);
+        assert!(gate_ro_env.recorded_specs().is_empty());
+        gate_ro_engine
+            .close_session(gate_ro_session.id())
+            .await
+            .unwrap();
+
+        let utf8_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut utf8_stream = utf8_session.subscribe(None).await.unwrap();
+        let mut utf8_cmd = env.push_ready(Ok(()));
+        let utf8_id = utf8_session
+            .exec_shell(ShellCommandRequest {
+                command: "mixed streams".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut utf8_stream, &utf8_id, ProcessStatus::Running).await;
+        utf8_cmd.send_bytes(OutputStreamKind::Stdout, b"ok \xF0\x9F");
+        utf8_cmd.send_bytes(OutputStreamKind::Stderr, b"warn\n");
+        utf8_cmd.send_bytes(OutputStreamKind::Stdout, b"\xA6\x80\n");
+        utf8_cmd.close_output();
+        utf8_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (utf8_events, utf8_exec) =
+            collect_until_shell_finished(&mut utf8_stream, &utf8_id).await;
+        let streamed: String = utf8_events
+            .iter()
+            .filter_map(|e| match &e.event {
+                EngineEvent::ShellOutput {
+                    execution_id,
+                    output,
+                } if *execution_id == utf8_id => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, "ok warn\n🦀\n");
+        assert_eq!(utf8_exec.output_preview, "ok warn\n🦀\n");
+        engine.close_session(utf8_session.id()).await.unwrap();
+
+        struct GatedShellAppendWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedShellAppendWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Shell(_)) {
+                    let entered = self.entered.lock().unwrap().take();
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    let release = self.release.lock().unwrap().take();
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedShellAppendStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedShellAppendStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedShellAppendWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedShellAppendWriter {
+                    inner: self.inner.open(session_id).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (append_entered_tx, append_entered_rx) = oneshot::channel();
+        let (append_release_tx, append_release_rx) = oneshot::channel();
+        let stop_backing = Arc::new(InMemorySessionStore::default());
+        let stop_env = Arc::new(FakeExecutionEnvironment::new());
+        let stop_engine = EngineBuilder::new(Arc::new(GatedShellAppendStore {
+            inner: Arc::clone(&stop_backing),
+            entered: Arc::new(Mutex::new(Some(append_entered_tx))),
+            release: Arc::new(Mutex::new(Some(append_release_rx))),
+        }))
+        .with_clock(Arc::new(StepClock::new(6_000)))
+        .with_execution_environment(Arc::clone(&stop_env) as _)
+        .build()
+        .unwrap();
+        let stop_session = stop_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut stop_stream = stop_session.subscribe(None).await.unwrap();
+        let mut stop_cmd = stop_env.push_ready(Ok(()));
+        let stop_id = stop_session
+            .exec_shell(ShellCommandRequest {
+                command: "long task".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut stop_stream, &stop_id, ProcessStatus::Running).await;
+        stop_cmd.close_output();
+
+        {
+            let mut stop_fut = std::pin::pin!(stop_session.stop_process(&stop_id));
+            let mut entered_rx = append_entered_rx;
+            let entered_before_stop = std::future::poll_fn(|cx| {
+                if let std::task::Poll::Ready(res) = Pin::new(&mut entered_rx).poll(cx) {
+                    return std::task::Poll::Ready(Ok(res));
+                }
+                if let std::task::Poll::Ready(stop_res) = stop_fut.as_mut().poll(cx) {
+                    return std::task::Poll::Ready(Err(stop_res));
+                }
+                std::task::Poll::Pending
+            });
+            match tokio::time::timeout(Duration::from_secs(5), entered_before_stop).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Err(stop_res)) => {
+                    panic!("stop_process resolved before append entered: {stop_res:?}");
+                }
+                other => panic!("unexpected wait outcome for append entry: {other:?}"),
+            }
+            tokio::task::yield_now().await;
+            let noop_waker = std::task::Waker::noop();
+            let mut noop_cx = std::task::Context::from_waker(noop_waker);
+            assert!(stop_fut.as_mut().poll(&mut noop_cx).is_pending());
+            let _ = append_release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), stop_fut)
+                .await
+                .expect("timed out waiting for stop_process after append release")
+                .unwrap();
+        }
+
+        let snap_after_stop = stop_session.snapshot().await.unwrap();
+        assert!(snap_after_stop.active_processes.is_empty());
+        assert!(snap_after_stop.records.iter().any(|r| matches!(
+            r,
+            Record::Shell(s) if s.execution_id == stop_id && s.status == ToolStatus::Interrupted
+        )));
+        stop_engine.close_session(stop_session.id()).await.unwrap();
+        assert!(
+            stop_backing
+                .stored_records(stop_session.id())
+                .iter()
+                .any(|r| matches!(
+                    r,
+                    Record::Shell(s) if s.execution_id == stop_id && s.status == ToolStatus::Interrupted
+                ))
+        );
+
+        struct PanickingKillHandle;
+
+        #[async_trait]
+        impl CommandHandle for PanickingKillHandle {
+            fn output(&mut self) -> Option<BoxOutputStream> {
+                None
+            }
+
+            async fn wait(&mut self) -> Result<ExecExitStatus> {
+                std::future::pending().await
+            }
+
+            async fn kill(&mut self) -> Result<()> {
+                panic!("simulated command handle kill panic");
+            }
+        }
+
+        struct PanickingCommandRunner;
+
+        #[async_trait]
+        impl CommandRunner for PanickingCommandRunner {
+            async fn spawn(
+                &self,
+                _spec: CommandSpec,
+                _cancel: CancellationToken,
+            ) -> Result<Box<dyn CommandHandle>> {
+                Ok(Box::new(PanickingKillHandle))
+            }
+        }
+
+        struct PanickingExecutionEnv {
+            fs: NoopExecutionEnvironment,
+            runner: PanickingCommandRunner,
+        }
+
+        impl ExecutionEnvironment for PanickingExecutionEnv {
+            fn kind(&self) -> &str {
+                "panicking"
+            }
+
+            fn fs(&self) -> &dyn FileSystem {
+                self.fs.fs()
+            }
+
+            fn commands(&self) -> &dyn CommandRunner {
+                &self.runner
+            }
+        }
+
+        let panic_engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_clock(Arc::new(StepClock::new(7_000)))
+            .with_execution_environment(Arc::new(PanickingExecutionEnv {
+                fs: NoopExecutionEnvironment,
+                runner: PanickingCommandRunner,
+            }))
+            .build()
+            .unwrap();
+        let panic_session = panic_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let panic_id = panic_session
+            .exec_shell(ShellCommandRequest {
+                command: "will panic on kill".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(panic_session.list_processes().await.unwrap().len(), 1);
+        let panic_err = panic_session.stop_process(&panic_id).await.unwrap_err();
+        assert_eq!(panic_err.code, ErrorCode::Internal);
+        assert!(panic_session.list_processes().await.unwrap().is_empty());
+        assert!(
+            panic_session
+                .snapshot()
+                .await
+                .unwrap()
+                .active_processes
+                .is_empty()
+        );
+        assert_eq!(
+            panic_session
+                .stop_process(&panic_id)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        panic_engine
+            .close_session(panic_session.id())
+            .await
+            .unwrap();
+
+        let extra_env = Arc::new(FakeExecutionEnvironment::new());
+        let extra_engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_clock(Arc::new(StepClock::new(8_000)))
+            .with_execution_environment(Arc::clone(&extra_env) as _)
+            .build()
+            .unwrap();
+
+        let chunk_session = extra_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut chunk_stream = chunk_session.subscribe(None).await.unwrap();
+        let mut chunk_cmd = extra_env.push_ready(Ok(()));
+        let chunk_id = chunk_session
+            .exec_shell(ShellCommandRequest {
+                command: "large output".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(&mut chunk_stream, &chunk_id, ProcessStatus::Running)
+            .await;
+        let big_payload = "🦀".repeat(10_000);
+        chunk_cmd.send_bytes(OutputStreamKind::Stdout, big_payload.as_bytes().to_vec());
+        chunk_cmd.close_output();
+        chunk_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (chunk_events, chunk_exec) =
+            collect_until_shell_finished(&mut chunk_stream, &chunk_id).await;
+        let output_chunks: Vec<&str> = chunk_events
+            .iter()
+            .filter_map(|e| match &e.event {
+                EngineEvent::ShellOutput {
+                    execution_id,
+                    output,
+                } if *execution_id == chunk_id => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(output_chunks.len() >= 3);
+        assert!(output_chunks.iter().all(|c| c.len() <= 16_384));
+        assert_eq!(output_chunks.concat(), big_payload);
+        assert!(chunk_exec.output_preview.len() <= 16_384);
+        assert!(
+            chunk_exec
+                .output_preview
+                .starts_with("...[output truncated]\n")
+        );
+        extra_engine
+            .close_session(chunk_session.id())
+            .await
+            .unwrap();
+
+        let natural_after_fail_session = extra_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut natural_after_fail_stream =
+            natural_after_fail_session.subscribe(None).await.unwrap();
+        let mut natural_after_fail_cmd = extra_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "first kill failed",
+        )));
+        let natural_after_fail_id = natural_after_fail_session
+            .exec_shell(ShellCommandRequest {
+                command: "exits naturally after failed kill".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut natural_after_fail_stream,
+            &natural_after_fail_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        natural_after_fail_cmd.wait_entered().await;
+        let first_stop_err = natural_after_fail_session
+            .stop_process(&natural_after_fail_id)
+            .await
+            .unwrap_err();
+        assert_eq!(first_stop_err.code, ErrorCode::Internal);
+        assert_eq!(natural_after_fail_cmd.kill_count(), 1);
+        assert_eq!(
+            natural_after_fail_session
+                .list_processes()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        natural_after_fail_cmd.close_output();
+        natural_after_fail_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (natural_events, natural_exec) =
+            collect_until_shell_finished(&mut natural_after_fail_stream, &natural_after_fail_id)
+                .await;
+        assert!(natural_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == natural_after_fail_id
+                        && snapshot.status == ProcessStatus::Succeeded
+            )
+        }));
+        assert_eq!(natural_exec.status, ToolStatus::Succeeded);
+        assert_eq!(natural_exec.exit_code, Some(0));
+        assert!(
+            natural_after_fail_session
+                .list_processes()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        extra_engine
+            .close_session(natural_after_fail_session.id())
+            .await
+            .unwrap();
+
+        let wait_fail_session = extra_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut wait_fail_stream = wait_fail_session.subscribe(None).await.unwrap();
+        let mut wait_fail_cmd = extra_env.push_ready(Ok(()));
+        let wait_fail_id = wait_fail_session
+            .exec_shell(ShellCommandRequest {
+                command: "wait fails then stop kills".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut wait_fail_stream,
+            &wait_fail_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        wait_fail_cmd.finish(Err(EngineError::new(
+            ErrorCode::Internal,
+            "wait failed unexpectedly",
+        )));
+        wait_fail_cmd.wait_returned().await;
+        let mut saw_unknown = false;
+        let mut saw_warning = false;
+        while !(saw_unknown && saw_warning) {
+            let envelope = next_event(&mut wait_fail_stream)
+                .await
+                .expect("expected ProcessUpdated(Unknown) and Warning after wait failure");
+            match envelope.event {
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == wait_fail_id
+                        && snapshot.status == ProcessStatus::Unknown =>
+                {
+                    saw_unknown = true;
+                }
+                EngineEvent::Warning { error } if error.code == ErrorCode::Internal => {
+                    saw_warning = true;
+                }
+                _ => {}
+            }
+        }
+        let supervised_after_wait_err = wait_fail_session.list_processes().await.unwrap();
+        assert_eq!(supervised_after_wait_err.len(), 1);
+        assert_eq!(supervised_after_wait_err[0].execution_id, wait_fail_id);
+        assert_eq!(supervised_after_wait_err[0].status, ProcessStatus::Unknown);
+        assert_eq!(wait_fail_cmd.kill_count(), 0);
+        wait_fail_cmd.close_output();
+        wait_fail_session.stop_process(&wait_fail_id).await.unwrap();
+        assert_eq!(wait_fail_cmd.kill_count(), 1);
+        assert!(wait_fail_session.list_processes().await.unwrap().is_empty());
+        let (wait_fail_stop_events, wait_fail_stop_exec) =
+            collect_until_shell_finished(&mut wait_fail_stream, &wait_fail_id).await;
+        assert!(wait_fail_stop_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == wait_fail_id
+                        && snapshot.status == ProcessStatus::Stopped
+            )
+        }));
+        assert_eq!(wait_fail_stop_exec.status, ToolStatus::Interrupted);
+
+        let mut wait_fail_close_cmd = extra_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "kill failed on close after wait error",
+        )));
+        let wait_fail_close_id = wait_fail_session
+            .exec_shell(ShellCommandRequest {
+                command: "wait fails then close kills".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut wait_fail_stream,
+            &wait_fail_close_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        wait_fail_close_cmd.finish(Err(EngineError::new(
+            ErrorCode::Internal,
+            "wait failed before close",
+        )));
+        wait_fail_close_cmd.wait_returned().await;
+        let _ = collect_until_process_status(
+            &mut wait_fail_stream,
+            &wait_fail_close_id,
+            ProcessStatus::Unknown,
+        )
+        .await;
+        assert_eq!(wait_fail_session.list_processes().await.unwrap().len(), 1);
+        let wait_fail_close_err = extra_engine
+            .close_session(wait_fail_session.id())
+            .await
+            .unwrap_err();
+        assert_eq!(wait_fail_close_err.code, ErrorCode::Internal);
+        assert_eq!(wait_fail_close_cmd.kill_count(), 1);
+
+        let reject_kill_session = extra_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let (reject_entered_rx, reject_release_tx, reject_ctrl) = extra_env.push_gated(Err(
+            EngineError::new(ErrorCode::Internal, "cleanup kill boom"),
+        ));
+        let reject_session_clone = Arc::clone(&reject_kill_session);
+        let reject_task = tokio::spawn(async move {
+            reject_session_clone
+                .exec_shell(ShellCommandRequest {
+                    command: "rejected spawn with failing cleanup kill".into(),
+                    cwd: None,
+                    include_in_context: false,
+                    timeout_ms: None,
+                })
+                .await
+        });
+        let _reject_cancel = tokio::time::timeout(Duration::from_secs(5), reject_entered_rx)
+            .await
+            .expect("timed out waiting for gated rejected spawn")
+            .unwrap();
+        extra_engine
+            .close_session(reject_kill_session.id())
+            .await
+            .unwrap();
+        let _ = reject_release_tx.send(());
+        let reject_err = wait_join("rejected spawn cleanup kill", reject_task)
+            .await
+            .unwrap_err();
+        assert_eq!(reject_err.code, ErrorCode::InvalidState);
+        assert_eq!(reject_ctrl.kill_count(), 1);
+        assert!(
+            reject_err
+                .details
+                .get("cleanup_kill_error")
+                .and_then(|value| value.as_str())
+                .is_some_and(|message| message.contains("cleanup kill boom"))
+        );
+
+        let close_fail_session = extra_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut close_fail_stream = close_fail_session.subscribe(None).await.unwrap();
+        let close_fail_cmd = extra_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "kill failed on close",
+        )));
+        let close_fail_id = close_fail_session
+            .exec_shell(ShellCommandRequest {
+                command: "unkillable".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut close_fail_stream,
+            &close_fail_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        let close_err = extra_engine
+            .close_session(close_fail_session.id())
+            .await
+            .unwrap_err();
+        assert_eq!(close_err.code, ErrorCode::Internal);
+        assert_eq!(close_fail_cmd.kill_count(), 1);
+
+        let (closing_entered_tx, closing_entered_rx) = oneshot::channel();
+        let (closing_release_tx, closing_release_rx) = oneshot::channel();
+        let closing_env = Arc::new(FakeExecutionEnvironment::new());
+        let closing_engine = Arc::new(
+            EngineBuilder::new(Arc::new(GatedConfigAppendStore {
+                inner: Arc::new(InMemorySessionStore::default()),
+                entered: Arc::new(Mutex::new(Some(closing_entered_tx))),
+                release: Arc::new(Mutex::new(Some(closing_release_rx))),
+            }))
+            .with_clock(Arc::new(StepClock::new(9_000)))
+            .with_execution_environment(Arc::clone(&closing_env) as _)
+            .build()
+            .unwrap(),
+        );
+        let closing_session = closing_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut closing_stream = closing_session.subscribe(None).await.unwrap();
+        let mut phase1_fail_cmd = closing_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "phase 1 close kill failed",
+        )));
+        let phase1_fail_id = closing_session
+            .exec_shell(ShellCommandRequest {
+                command: "unkillable during close phase 1".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut closing_stream,
+            &phase1_fail_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        let closing_specs_before = closing_env.recorded_specs().len();
+        let closing_cfg_session = Arc::clone(&closing_session);
+        let closing_cfg_task = tokio::spawn(async move {
+            closing_cfg_session
+                .configure(SessionConfig {
+                    system_prompt: Some("hold writer".into()),
+                    ..Default::default()
+                })
+                .await
+        });
+        wait_signal("configure holding writer before close", closing_entered_rx).await;
+        let mut close_fut = std::pin::pin!(closing_engine.close_session(closing_session.id()));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(close_fut.as_mut().poll(&mut noop_cx).is_pending());
+        phase1_fail_cmd.wait_kill_called().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !closing_session.list_processes().await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for phase 1 close task to finish closing");
+        let rejected_during_close = closing_session
+            .exec_shell(ShellCommandRequest {
+                command: "launch during closing".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(rejected_during_close.code, ErrorCode::InvalidState);
+        assert_eq!(closing_env.recorded_specs().len(), closing_specs_before);
+        let _ = closing_release_tx.send(());
+        let _ = wait_join("configure releasing writer", closing_cfg_task).await;
+        let phase1_close_err = tokio::time::timeout(Duration::from_secs(5), close_fut)
+            .await
+            .expect("timed out waiting for close_session after writer release")
+            .unwrap_err();
+        assert_eq!(phase1_close_err.code, ErrorCode::Internal);
+        assert_eq!(phase1_fail_cmd.kill_count(), 1);
+    });
+}
+
+#[test]
+fn late_stop_during_post_exit_drain_and_retryable_wait_backoff_are_deterministic() {
+    block_on_paused(async {
+        let env = Arc::new(FakeExecutionEnvironment::new());
+        let engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_clock(Arc::new(StepClock::new(10_000)))
+            .with_execution_environment(Arc::clone(&env) as _)
+            .build()
+            .unwrap();
+
+        let late_stop_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut late_stop_stream = late_stop_session.subscribe(None).await.unwrap();
+        let mut late_stop_cmd = env.push_ready(Ok(()));
+        let late_stop_id = late_stop_session
+            .exec_shell(ShellCommandRequest {
+                command: "exits before late stop during drain".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut late_stop_stream,
+            &late_stop_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        late_stop_cmd.wait_entered().await;
+        late_stop_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        late_stop_cmd.wait_returned().await;
+        late_stop_cmd.send_bytes(OutputStreamKind::Stdout, b"draining");
+        loop {
+            let envelope = next_event(&mut late_stop_stream)
+                .await
+                .expect("expected ShellOutput during post-exit drain");
+            if matches!(
+                envelope.event,
+                EngineEvent::ShellOutput {
+                    ref execution_id,
+                    ref output,
+                } if *execution_id == late_stop_id && output == "draining"
+            ) {
+                break;
+            }
+        }
+        let mut late_stop_fut = std::pin::pin!(late_stop_session.stop_process(&late_stop_id));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(late_stop_fut.as_mut().poll(&mut noop_cx).is_pending());
+        late_stop_cmd.close_output();
+        tokio::time::timeout(Duration::from_secs(5), late_stop_fut)
+            .await
+            .expect("timed out waiting for late stop during post-exit drain")
+            .unwrap();
+        assert_eq!(late_stop_cmd.kill_count(), 0);
+        engine.close_session(late_stop_session.id()).await.unwrap();
+
+        let retry_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut retry_stream = retry_session.subscribe(None).await.unwrap();
+        let mut retry_cmd = env.push_ready(Ok(()));
+        let retry_id = retry_session
+            .exec_shell(ShellCommandRequest {
+                command: "transient wait failure recovers".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(&mut retry_stream, &retry_id, ProcessStatus::Running)
+            .await;
+        retry_cmd.wait_entered().await;
+        retry_cmd.finish(Err(EngineError::new(
+            ErrorCode::Internal,
+            "transient wait error",
+        )
+        .retryable(true)));
+        retry_cmd.wait_returned().await;
+        let mut saw_unknown = false;
+        let mut saw_warning = false;
+        while !(saw_unknown && saw_warning) {
+            let envelope = next_event(&mut retry_stream)
+                .await
+                .expect("expected Unknown status and warning on retryable wait error");
+            match envelope.event {
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == retry_id
+                        && snapshot.status == ProcessStatus::Unknown =>
+                {
+                    saw_unknown = true;
+                }
+                EngineEvent::Warning { error } if error.code == ErrorCode::Internal => {
+                    saw_warning = true;
+                }
+                _ => {}
+            }
+        }
+        let listed_unknown = retry_session.list_processes().await.unwrap();
+        assert_eq!(listed_unknown.len(), 1);
+        assert_eq!(listed_unknown[0].status, ProcessStatus::Unknown);
+
+        tokio::time::advance(Duration::from_millis(99)).await;
+        tokio::task::yield_now().await;
+        assert!(!retry_cmd.try_wait_entered());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        retry_cmd.wait_entered().await;
+        retry_cmd.close_output();
+        retry_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (retry_events, retry_exec) =
+            collect_until_shell_finished(&mut retry_stream, &retry_id).await;
+        assert!(retry_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == retry_id
+                        && snapshot.status == ProcessStatus::Succeeded
+            )
+        }));
+        assert_eq!(retry_exec.status, ToolStatus::Succeeded);
+        assert_eq!(retry_exec.exit_code, Some(0));
+        assert_eq!(retry_cmd.kill_count(), 0);
+        assert!(retry_session.list_processes().await.unwrap().is_empty());
+        engine.close_session(retry_session.id()).await.unwrap();
+    });
+}
+
+#[test]
+fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_on_retry() {
+    block_on(async {
+        struct GatedFlushWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+            flushed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedFlushWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                let entered = self.entered.lock().unwrap().take();
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                let release = self.release.lock().unwrap().take();
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                let res = self.inner.flush().await;
+                self.flushed.store(true, Ordering::SeqCst);
+                res
+            }
+        }
+
+        struct GatedFlushStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+            flushed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedFlushStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedFlushWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                    flushed: Arc::clone(&self.flushed),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (flush_entered_tx, flush_entered_rx) = oneshot::channel();
+        let (flush_release_tx, flush_release_rx) = oneshot::channel();
+        let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flush_env = Arc::new(FakeExecutionEnvironment::new());
+        let flush_engine = EngineBuilder::new(Arc::new(GatedFlushStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(flush_entered_tx))),
+            release: Arc::new(Mutex::new(Some(flush_release_rx))),
+            flushed: Arc::clone(&flushed),
+        }))
+        .with_clock(Arc::new(StepClock::new(11_000)))
+        .with_execution_environment(Arc::clone(&flush_env) as _)
+        .build()
+        .unwrap();
+
+        let flush_session = flush_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut flush_stream = flush_session.subscribe(None).await.unwrap();
+        let flush_cmd = flush_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "kill failed after dropped flush",
+        )
+        .with_detail("source", "dropped-flush-kill")));
+        let flush_proc_id = flush_session
+            .exec_shell(ShellCommandRequest {
+                command: "unkillable during dropped flush".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut flush_stream, &flush_proc_id, ProcessStatus::Running)
+                .await;
+
+        {
+            let mut close_fut_1 = std::pin::pin!(flush_engine.close_session(flush_session.id()));
+            let mut flush_entered_rx = flush_entered_rx;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(res) = Pin::new(&mut flush_entered_rx).poll(cx) {
+                        return std::task::Poll::Ready(Ok(res));
+                    }
+                    if let std::task::Poll::Ready(close_res) = close_fut_1.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(Err(close_res));
+                    }
+                    std::task::Poll::Pending
+                }),
+            )
+            .await
+            .expect("timed out waiting for flush entry")
+            .expect("close_session resolved before flush entered")
+            .unwrap();
+        }
+
+        assert_eq!(
+            flush_engine
+                .get_session(flush_session.id())
+                .await
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::NotFound
+        );
+        let mut close_fut_2 = std::pin::pin!(flush_engine.close_session(flush_session.id()));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(close_fut_2.as_mut().poll(&mut noop_cx).is_pending());
+        assert!(!flushed.load(Ordering::SeqCst));
+
+        let _ = flush_release_tx.send(());
+        let retry_err = tokio::time::timeout(Duration::from_secs(5), close_fut_2)
+            .await
+            .expect("timed out waiting for retried close after flush drop")
+            .unwrap_err();
+        assert_eq!(retry_err.code, ErrorCode::Internal);
+        assert_eq!(
+            retry_err.details.get("source"),
+            Some(&json!("dropped-flush-kill"))
+        );
+        assert!(flushed.load(Ordering::SeqCst));
+        assert_eq!(flush_cmd.kill_count(), 1);
+
+        let proc_env = Arc::new(FakeExecutionEnvironment::new());
+        let proc_engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_clock(Arc::new(StepClock::new(12_000)))
+            .with_execution_environment(Arc::clone(&proc_env) as _)
+            .build()
+            .unwrap();
+        let proc_session = proc_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut proc_stream = proc_session.subscribe(None).await.unwrap();
+        let (mut proc_cmd, kill_release_tx) = proc_env.push_ready_gated_kill(Err(
+            EngineError::new(ErrorCode::Internal, "kill failed after dropped close")
+                .with_detail("source", "dropped-await-kill"),
+        ));
+        let proc_id = proc_session
+            .exec_shell(ShellCommandRequest {
+                command: "slow kill during dropped close".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut proc_stream, &proc_id, ProcessStatus::Running).await;
+
+        {
+            let mut close_fut_1 = std::pin::pin!(proc_engine.close_session(proc_session.id()));
+            let mut kill_called = std::pin::pin!(proc_cmd.wait_kill_called());
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| {
+                    if kill_called.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    if let std::task::Poll::Ready(close_res) = close_fut_1.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(Err(close_res));
+                    }
+                    std::task::Poll::Pending
+                }),
+            )
+            .await
+            .expect("timed out waiting for process kill during close")
+            .expect("close_session resolved before process kill completed");
+        }
+
+        let mut close_fut_2 = std::pin::pin!(proc_engine.close_session(proc_session.id()));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(close_fut_2.as_mut().poll(&mut noop_cx).is_pending());
+
+        let _ = kill_release_tx.send(());
+        let retry_proc_err = tokio::time::timeout(Duration::from_secs(5), close_fut_2)
+            .await
+            .expect("timed out waiting for retried close after process kill release")
+            .unwrap_err();
+        assert_eq!(retry_proc_err.code, ErrorCode::Internal);
+        assert_eq!(
+            retry_proc_err.details.get("source"),
+            Some(&json!("dropped-await-kill"))
+        );
+        assert_eq!(proc_cmd.kill_count(), 1);
+
+        let (done_flush_entered_tx, done_flush_entered_rx) = oneshot::channel();
+        let (done_flush_release_tx, done_flush_release_rx) = oneshot::channel();
+        let done_flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_env = Arc::new(FakeExecutionEnvironment::new());
+        let done_engine = EngineBuilder::new(Arc::new(GatedFlushStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(done_flush_entered_tx))),
+            release: Arc::new(Mutex::new(Some(done_flush_release_rx))),
+            flushed: Arc::clone(&done_flushed),
+        }))
+        .with_clock(Arc::new(StepClock::new(13_000)))
+        .with_execution_environment(Arc::clone(&done_env) as _)
+        .build()
+        .unwrap();
+
+        let done_session = done_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let done_session_id = done_session.id();
+        let mut done_stream = done_session.subscribe(None).await.unwrap();
+        let done_cmd = done_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "kill failed after finalizer completed",
+        )
+        .with_detail("source", "completed-after-drop-kill")));
+        let done_proc_id = done_session
+            .exec_shell(ShellCommandRequest {
+                command: "unkillable completed after drop".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut done_stream, &done_proc_id, ProcessStatus::Running)
+                .await;
+        drop(done_stream);
+
+        {
+            let mut close_fut = std::pin::pin!(done_engine.close_session(done_session_id));
+            let mut entered_rx = done_flush_entered_rx;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(res) = Pin::new(&mut entered_rx).poll(cx) {
+                        return std::task::Poll::Ready(Ok(res));
+                    }
+                    if let std::task::Poll::Ready(close_res) = close_fut.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(Err(close_res));
+                    }
+                    std::task::Poll::Pending
+                }),
+            )
+            .await
+            .expect("timed out waiting for flush entry before drop")
+            .expect("close_session resolved before flush entered")
+            .unwrap();
+        }
+
+        let _ = done_flush_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&done_session) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for finalizer to remove runtime");
+        assert!(done_flushed.load(Ordering::SeqCst));
+        assert_eq!(done_cmd.kill_count(), 1);
+
+        let post_removal_err = done_engine
+            .close_session(done_session_id)
+            .await
+            .unwrap_err();
+        assert_eq!(post_removal_err.code, ErrorCode::Internal);
+        assert_eq!(
+            post_removal_err.details.get("source"),
+            Some(&json!("completed-after-drop-kill"))
+        );
+        assert_eq!(
+            done_engine
+                .close_session(done_session_id)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        let reopened = done_engine.resume_session(done_session_id).await.unwrap();
+        assert_eq!(reopened.id(), done_session_id);
+        done_engine.close_session(done_session_id).await.unwrap();
+
+        let (writer_entered_tx, writer_entered_rx) = oneshot::channel();
+        let (writer_release_tx, writer_release_rx) = oneshot::channel();
+        struct GatedAppendWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+        #[async_trait]
+        impl SessionWriter for GatedAppendWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Config(_)) {
+                    let entered = self.entered.lock().unwrap().take();
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    let release = self.release.lock().unwrap().take();
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.append(record).await
+            }
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+        struct GatedAppendStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+        #[async_trait]
+        impl SessionStore for GatedAppendStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedAppendWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let phase1_env = Arc::new(FakeExecutionEnvironment::new());
+        let phase1_engine = EngineBuilder::new(Arc::new(GatedAppendStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(writer_entered_tx))),
+            release: Arc::new(Mutex::new(Some(writer_release_rx))),
+        }))
+        .with_clock(Arc::new(StepClock::new(14_000)))
+        .with_execution_environment(Arc::clone(&phase1_env) as _)
+        .build()
+        .unwrap();
+        let phase1_session = phase1_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let cfg_handle = Arc::clone(&phase1_session);
+        let cfg_task = tokio::spawn(async move {
+            cfg_handle
+                .configure(SessionConfig {
+                    system_prompt: Some("hold writer for dropped close".into()),
+                    ..Default::default()
+                })
+                .await
+        });
+        wait_signal("configure holding writer", writer_entered_rx).await;
+
+        {
+            let mut close_fut = std::pin::pin!(phase1_engine.close_session(phase1_session.id()));
+            let noop_waker = std::task::Waker::noop();
+            let mut noop_cx = std::task::Context::from_waker(noop_waker);
+            assert!(close_fut.as_mut().poll(&mut noop_cx).is_pending());
+            let blocked = phase1_session
+                .exec_shell(ShellCommandRequest {
+                    command: "blocked while close waits".into(),
+                    cwd: None,
+                    include_in_context: false,
+                    timeout_ms: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(blocked.code, ErrorCode::InvalidState);
+        }
+
+        let _ = writer_release_tx.send(());
+        wait_join("configure after dropped close", cfg_task)
+            .await
+            .unwrap();
+
+        let resumed_active = phase1_engine
+            .resume_session(phase1_session.id())
+            .await
+            .unwrap();
+        let mut after_drop_cmd = phase1_env.push_ready(Ok(()));
+        let mut after_drop_stream = resumed_active.subscribe(None).await.unwrap();
+        let after_drop_id = resumed_active
+            .exec_shell(ShellCommandRequest {
+                command: "works after dropped phase 1 close".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        after_drop_cmd.close_output();
+        after_drop_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (_, after_drop_exec) =
+            collect_until_shell_finished(&mut after_drop_stream, &after_drop_id).await;
+        assert_eq!(after_drop_exec.status, ToolStatus::Succeeded);
+        phase1_engine
+            .close_session(phase1_session.id())
+            .await
+            .unwrap();
+
+        struct GatedCloseObserver {
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait]
+        impl SessionObserver for GatedCloseObserver {
+            fn name(&self) -> &str {
+                "gated-close-observer"
+            }
+
+            async fn on_event(&self, envelope: &EventEnvelope) {
+                if matches!(envelope.event, EngineEvent::ProcessUpdated { .. }) {
+                    let entered = self.entered.lock().unwrap().take();
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    let release = self.release.lock().unwrap().take();
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                }
+            }
+        }
+
+        let (obs_entered_tx, obs_entered_rx) = oneshot::channel();
+        let (obs_release_tx, obs_release_rx) = oneshot::channel();
+        let obs_env = Arc::new(FakeExecutionEnvironment::new());
+        let obs_engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_clock(Arc::new(StepClock::new(15_000)))
+            .with_execution_environment(Arc::clone(&obs_env) as _)
+            .with_observer(Arc::new(GatedCloseObserver {
+                entered: Mutex::new(Some(obs_entered_tx)),
+                release: Mutex::new(Some(obs_release_rx)),
+            }))
+            .build()
+            .unwrap();
+        let obs_session = obs_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let obs_session_id = obs_session.id();
+        let obs_cmd = obs_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "kill failed before observer wait drop",
+        )
+        .with_detail("source", "dropped-observer-wait-kill")));
+        obs_session
+            .exec_shell(ShellCommandRequest {
+                command: "unkillable before observer wait".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        wait_signal("observer entered on process update", obs_entered_rx).await;
+
+        {
+            let mut close_fut = std::pin::pin!(obs_engine.close_session(obs_session_id));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let noop_waker = std::task::Waker::noop();
+                let mut noop_cx = std::task::Context::from_waker(noop_waker);
+                while Arc::strong_count(&obs_session) > 1 {
+                    assert!(close_fut.as_mut().poll(&mut noop_cx).is_pending());
+                    tokio::task::yield_now().await;
+                }
+                assert!(close_fut.as_mut().poll(&mut noop_cx).is_pending());
+            })
+            .await
+            .expect("timed out waiting for close to reach observer wait");
+        }
+
+        let _ = obs_release_tx.send(());
+        let obs_retry_err = obs_engine.close_session(obs_session_id).await.unwrap_err();
+        assert_eq!(obs_retry_err.code, ErrorCode::Internal);
+        assert_eq!(
+            obs_retry_err.details.get("source"),
+            Some(&json!("dropped-observer-wait-kill"))
+        );
+        assert_eq!(obs_cmd.kill_count(), 1);
     });
 }
