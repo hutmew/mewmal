@@ -631,7 +631,7 @@ impl Engine for DefaultEngine {
 
     async fn close_session(&self, session_id: SessionId) -> Result<()> {
         let observer_ctx = crate::events::current_observer_context();
-        let (flush_result, observer_task) = {
+        let (instance_id, flush_result, observer_task) = {
             let _op_guard = self.session_ops.lock(session_id).await;
             let runtime = {
                 let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
@@ -671,13 +671,13 @@ impl Engine for DefaultEngine {
                     sessions.finish_close(session_id, instance_id, close_result.clone());
                 })
                 .await;
-            self.sessions
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .clear_undelivered_close_for_instance(session_id, instance_id);
-            (result, observer_task)
+            (instance_id, result, observer_task)
         };
         SessionRuntime::finish_close_observers(observer_task).await;
+        self.sessions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear_undelivered_close_for_instance(session_id, instance_id);
         flush_result
     }
 

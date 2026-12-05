@@ -13244,5 +13244,90 @@ fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_o
             .close_session(phase1_session.id())
             .await
             .unwrap();
+
+        struct GatedCloseObserver {
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait]
+        impl SessionObserver for GatedCloseObserver {
+            fn name(&self) -> &str {
+                "gated-close-observer"
+            }
+
+            async fn on_event(&self, envelope: &EventEnvelope) {
+                if matches!(envelope.event, EngineEvent::ProcessUpdated { .. }) {
+                    let entered = self.entered.lock().unwrap().take();
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    let release = self.release.lock().unwrap().take();
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                }
+            }
+        }
+
+        let (obs_entered_tx, obs_entered_rx) = oneshot::channel();
+        let (obs_release_tx, obs_release_rx) = oneshot::channel();
+        let obs_env = Arc::new(FakeExecutionEnvironment::new());
+        let obs_engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_clock(Arc::new(StepClock::new(15_000)))
+            .with_execution_environment(Arc::clone(&obs_env) as _)
+            .with_observer(Arc::new(GatedCloseObserver {
+                entered: Mutex::new(Some(obs_entered_tx)),
+                release: Mutex::new(Some(obs_release_rx)),
+            }))
+            .build()
+            .unwrap();
+        let obs_session = obs_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let obs_session_id = obs_session.id();
+        let obs_cmd = obs_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "kill failed before observer wait drop",
+        )
+        .with_detail("source", "dropped-observer-wait-kill")));
+        obs_session
+            .exec_shell(ShellCommandRequest {
+                command: "unkillable before observer wait".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        wait_signal("observer entered on process update", obs_entered_rx).await;
+
+        {
+            let mut close_fut = std::pin::pin!(obs_engine.close_session(obs_session_id));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let noop_waker = std::task::Waker::noop();
+                let mut noop_cx = std::task::Context::from_waker(noop_waker);
+                while Arc::strong_count(&obs_session) > 1 {
+                    assert!(close_fut.as_mut().poll(&mut noop_cx).is_pending());
+                    tokio::task::yield_now().await;
+                }
+                assert!(close_fut.as_mut().poll(&mut noop_cx).is_pending());
+            })
+            .await
+            .expect("timed out waiting for close to reach observer wait");
+        }
+
+        let _ = obs_release_tx.send(());
+        let obs_retry_err = obs_engine.close_session(obs_session_id).await.unwrap_err();
+        assert_eq!(obs_retry_err.code, ErrorCode::Internal);
+        assert_eq!(
+            obs_retry_err.details.get("source"),
+            Some(&json!("dropped-observer-wait-kill"))
+        );
+        assert_eq!(obs_cmd.kill_count(), 1);
     });
 }
