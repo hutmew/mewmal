@@ -261,6 +261,7 @@ struct SessionInner {
     instance_id: u64,
     deps: Arc<EngineDeps>,
     writer: Arc<tokio::sync::Mutex<Box<dyn SessionWriter>>>,
+    close_cancel: CancellationToken,
     core: Mutex<SessionCore>,
 }
 
@@ -302,6 +303,7 @@ impl SessionRuntime {
                 instance_id,
                 deps,
                 writer: Arc::new(tokio::sync::Mutex::new(writer)),
+                close_cancel: CancellationToken::new(),
                 core: Mutex::new(SessionCore {
                     header,
                     metadata,
@@ -359,6 +361,7 @@ impl SessionRuntime {
                 TurnLifecycle::Idle | TurnLifecycle::Mutating(_) | TurnLifecycle::Closed => {}
             }
             core.background_compaction = None;
+            self.inner.close_cancel.cancel();
             core.processes.signal_close_all();
         }
 
@@ -379,6 +382,7 @@ impl SessionRuntime {
                 core.generation = core.generation.saturating_add(1);
                 core.interactions.cancel_all();
                 core.background_compaction = None;
+                self.inner.close_cancel.cancel();
                 let process_tasks = core.processes.drain_for_close();
                 let task = match previous {
                     TurnLifecycle::Running(mut active) => {

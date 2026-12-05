@@ -10,7 +10,10 @@ use mewmal_core::{
     EngineError, EngineEvent, ErrorCode, ExecutionId, ProcessSnapshot, ProcessStatus, Record,
     Result, ShellCommandRequest, ShellExecution, ToolStatus,
     event::ProcessOrigin,
-    ports::{BoxOutputStream, CommandHandle, CommandOutputChunk, CommandSpec, ExecExitStatus},
+    ports::{
+        BoxOutputStream, CommandHandle, CommandOutputChunk, CommandSpec, ExecExitStatus,
+        OutputStreamKind,
+    },
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -53,6 +56,31 @@ impl Utf8ChunkDecoder {
         }
         self.pending.clear();
         "\u{FFFD}".to_string()
+    }
+}
+
+#[derive(Default)]
+struct StreamUtf8Decoders {
+    stdout: Utf8ChunkDecoder,
+    stderr: Utf8ChunkDecoder,
+    combined: Utf8ChunkDecoder,
+}
+
+impl StreamUtf8Decoders {
+    fn push(&mut self, stream: OutputStreamKind, bytes: &[u8]) -> String {
+        match stream {
+            OutputStreamKind::Stdout => self.stdout.push(bytes),
+            OutputStreamKind::Stderr => self.stderr.push(bytes),
+            OutputStreamKind::Combined => self.combined.push(bytes),
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        let mut out = String::new();
+        out.push_str(&self.stdout.finish());
+        out.push_str(&self.stderr.finish());
+        out.push_str(&self.combined.finish());
+        out
     }
 }
 
@@ -319,6 +347,42 @@ impl Drop for SpawnCancelGuard {
     }
 }
 
+struct ProcessExitGuard {
+    inner: Arc<SessionInner>,
+    execution_id: ExecutionId,
+    cancel: CancellationToken,
+    armed: bool,
+}
+
+impl ProcessExitGuard {
+    fn new(inner: Arc<SessionInner>, execution_id: ExecutionId, cancel: CancellationToken) -> Self {
+        Self {
+            inner,
+            execution_id,
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessExitGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+            let mut core = self
+                .inner
+                .core
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let _ = core.processes.remove(&self.execution_id);
+        }
+    }
+}
+
 struct ShellTaskParams {
     inner: Arc<SessionInner>,
     execution_id: ExecutionId,
@@ -392,12 +456,14 @@ fn is_session_closing(stop_rx: &mut watch::Receiver<Option<StopReason>>) -> bool
 fn finish_closing(
     inner: &SessionInner,
     execution_id: &ExecutionId,
+    exit_guard: &mut ProcessExitGuard,
     kill_done_tx: &watch::Sender<Option<Result<()>>>,
     kill_result: Result<()>,
 ) {
     {
         let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
         let _ = core.processes.remove(execution_id);
+        exit_guard.disarm();
     }
     let _ = kill_done_tx.send(Some(kill_result));
 }
@@ -405,7 +471,7 @@ fn finish_closing(
 async fn drain_remaining_output(
     output_stream: &mut Option<BoxOutputStream>,
     stop_rx: &mut watch::Receiver<Option<StopReason>>,
-    decoder: &mut Utf8ChunkDecoder,
+    decoders: &mut StreamUtf8Decoders,
     preview: &mut BoundedPreview,
     inner: &SessionInner,
     execution_id: &ExecutionId,
@@ -446,7 +512,12 @@ async fn drain_remaining_output(
                 }
                 DrainStep::TimedOut => break,
                 DrainStep::Chunk(Some(chunk)) => {
-                    handle_decoded_output(decoder.push(&chunk.bytes), preview, inner, execution_id);
+                    handle_decoded_output(
+                        decoders.push(chunk.stream, &chunk.bytes),
+                        preview,
+                        inner,
+                        execution_id,
+                    );
                 }
                 DrainStep::Chunk(None) => {
                     *output_stream = None;
@@ -455,7 +526,7 @@ async fn drain_remaining_output(
             }
         }
     }
-    handle_decoded_output(decoder.finish(), preview, inner, execution_id);
+    handle_decoded_output(decoders.finish(), preview, inner, execution_id);
     false
 }
 
@@ -509,8 +580,10 @@ async fn run_shell_process(params: ShellTaskParams) {
         kill_done_tx,
     } = params;
 
+    let mut exit_guard =
+        ProcessExitGuard::new(Arc::clone(&inner), execution_id.clone(), cancel.clone());
     let mut output_stream = handle.output();
-    let mut decoder = Utf8ChunkDecoder::default();
+    let mut decoders = StreamUtf8Decoders::default();
     let mut preview = BoundedPreview::new(MAX_SHELL_OUTPUT_PREVIEW_BYTES);
     let mut timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>> = timeout_ms.and_then(|ms| {
         tokio::time::Instant::now()
@@ -562,7 +635,7 @@ async fn run_shell_process(params: ShellTaskParams) {
                 RunStep::Exited(wait_result) => break LoopOutcome::Exited(wait_result),
                 RunStep::Chunk(Some(chunk)) => {
                     handle_decoded_output(
-                        decoder.push(&chunk.bytes),
+                        decoders.push(chunk.stream, &chunk.bytes),
                         &mut preview,
                         &inner,
                         &execution_id,
@@ -570,6 +643,7 @@ async fn run_shell_process(params: ShellTaskParams) {
                 }
                 RunStep::Chunk(None) => {
                     output_stream = None;
+                    handle_decoded_output(decoders.finish(), &mut preview, &inner, &execution_id);
                 }
             }
         }
@@ -580,7 +654,13 @@ async fn run_shell_process(params: ShellTaskParams) {
             drop(output_stream);
             cancel.cancel();
             let kill_res = handle.kill().await;
-            finish_closing(&inner, &execution_id, &kill_done_tx, kill_res);
+            finish_closing(
+                &inner,
+                &execution_id,
+                &mut exit_guard,
+                &kill_done_tx,
+                kill_res,
+            );
             return;
         }
         LoopOutcome::Stop(StopReason::UserStop) => {
@@ -590,7 +670,7 @@ async fn run_shell_process(params: ShellTaskParams) {
                 || drain_remaining_output(
                     &mut output_stream,
                     &mut stop_rx,
-                    &mut decoder,
+                    &mut decoders,
                     &mut preview,
                     &inner,
                     &execution_id,
@@ -598,7 +678,13 @@ async fn run_shell_process(params: ShellTaskParams) {
                 .await
             {
                 drop(output_stream);
-                finish_closing(&inner, &execution_id, &kill_done_tx, kill_res);
+                finish_closing(
+                    &inner,
+                    &execution_id,
+                    &mut exit_guard,
+                    &kill_done_tx,
+                    kill_res,
+                );
                 return;
             }
             let (proc_status, tool_status, warning_err) = match &kill_res {
@@ -618,7 +704,7 @@ async fn run_shell_process(params: ShellTaskParams) {
                 || drain_remaining_output(
                     &mut output_stream,
                     &mut stop_rx,
-                    &mut decoder,
+                    &mut decoders,
                     &mut preview,
                     &inner,
                     &execution_id,
@@ -626,7 +712,13 @@ async fn run_shell_process(params: ShellTaskParams) {
                 .await
             {
                 drop(output_stream);
-                finish_closing(&inner, &execution_id, &kill_done_tx, kill_res);
+                finish_closing(
+                    &inner,
+                    &execution_id,
+                    &mut exit_guard,
+                    &kill_done_tx,
+                    kill_res,
+                );
                 return;
             }
             let warning_err = kill_res.as_ref().err().cloned();
@@ -643,7 +735,7 @@ async fn run_shell_process(params: ShellTaskParams) {
                 || drain_remaining_output(
                     &mut output_stream,
                     &mut stop_rx,
-                    &mut decoder,
+                    &mut decoders,
                     &mut preview,
                     &inner,
                     &execution_id,
@@ -651,7 +743,13 @@ async fn run_shell_process(params: ShellTaskParams) {
                 .await
             {
                 drop(output_stream);
-                finish_closing(&inner, &execution_id, &kill_done_tx, Ok(()));
+                finish_closing(
+                    &inner,
+                    &execution_id,
+                    &mut exit_guard,
+                    &kill_done_tx,
+                    Ok(()),
+                );
                 return;
             }
             let (proc_status, tool_status, exit_code, warning_err) = map_exit_result(wait_result);
@@ -680,6 +778,7 @@ async fn run_shell_process(params: ShellTaskParams) {
     let should_persist = {
         let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
         let _ = core.processes.remove(&execution_id);
+        exit_guard.disarm();
         if matches!(core.lifecycle, TurnLifecycle::Closed) {
             drop(core);
             let _ = kill_done_tx.send(Some(kill_res_for_waiter));
@@ -702,69 +801,70 @@ async fn run_shell_process(params: ShellTaskParams) {
         core.history_epoch == started_epoch
     };
 
+    if should_persist {
+        let execution = ShellExecution {
+            execution_id,
+            command,
+            cwd,
+            include_in_context,
+            status: tool_status,
+            exit_code,
+            output_preview: final_preview,
+            full_log_path: None,
+            duration_ms,
+            created_at_ms: finished_at_ms,
+        };
+
+        let mut writer = inner.writer.lock().await;
+        let still_valid = {
+            let core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+            !matches!(core.lifecycle, TurnLifecycle::Closed) && core.history_epoch == started_epoch
+        };
+
+        if still_valid {
+            match writer.append(Record::Shell(execution.clone())).await {
+                Ok(()) => {
+                    let updated_metadata = {
+                        let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+                        if matches!(core.lifecycle, TurnLifecycle::Closed) {
+                            None
+                        } else {
+                            inner.commit_appended_record_locked(
+                                &mut core,
+                                Record::Shell(execution.clone()),
+                                Some(EngineEvent::ShellFinished { execution }),
+                            );
+                            Some(core.metadata.clone())
+                        }
+                    };
+                    if let Some(updated_metadata) = updated_metadata
+                        && let Err(error) = writer.update_metadata(updated_metadata).await
+                    {
+                        let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+                        if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                            core.events.emit(
+                                Some(inner.id),
+                                inner.deps.clock.now_ms(),
+                                EngineEvent::Warning { error },
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+                    if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                        core.events.emit(
+                            Some(inner.id),
+                            inner.deps.clock.now_ms(),
+                            EngineEvent::Warning { error },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let _ = kill_done_tx.send(Some(kill_res_for_waiter));
-
-    if !should_persist {
-        return;
-    }
-
-    let execution = ShellExecution {
-        execution_id,
-        command,
-        cwd,
-        include_in_context,
-        status: tool_status,
-        exit_code,
-        output_preview: final_preview,
-        full_log_path: None,
-        duration_ms,
-        created_at_ms: finished_at_ms,
-    };
-
-    let mut writer = inner.writer.lock().await;
-    {
-        let core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-        if matches!(core.lifecycle, TurnLifecycle::Closed) || core.history_epoch != started_epoch {
-            return;
-        }
-    }
-
-    match writer.append(Record::Shell(execution.clone())).await {
-        Ok(()) => {
-            let updated_metadata = {
-                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                if matches!(core.lifecycle, TurnLifecycle::Closed) {
-                    return;
-                }
-                inner.commit_appended_record_locked(
-                    &mut core,
-                    Record::Shell(execution.clone()),
-                    Some(EngineEvent::ShellFinished { execution }),
-                );
-                core.metadata.clone()
-            };
-            if let Err(error) = writer.update_metadata(updated_metadata).await {
-                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                if !matches!(core.lifecycle, TurnLifecycle::Closed) {
-                    core.events.emit(
-                        Some(inner.id),
-                        inner.deps.clock.now_ms(),
-                        EngineEvent::Warning { error },
-                    );
-                }
-            }
-        }
-        Err(error) => {
-            let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-            if !matches!(core.lifecycle, TurnLifecycle::Closed) {
-                core.events.emit(
-                    Some(inner.id),
-                    inner.deps.clock.now_ms(),
-                    EngineEvent::Warning { error },
-                );
-            }
-        }
-    }
 }
 
 impl SessionRuntime {
@@ -796,7 +896,7 @@ impl SessionRuntime {
             (cwd, core.history_epoch)
         };
 
-        let cancel = CancellationToken::new();
+        let cancel = self.inner.close_cancel.child_token();
         let mut spawn_guard = SpawnCancelGuard::new(cancel.clone());
         let spec = build_shell_command_spec(&request.command, &cwd);
         let handle = self
@@ -810,14 +910,21 @@ impl SessionRuntime {
         let execution_id = ExecutionId::parse(format!("shell-{}", Uuid::now_v7()))
             .expect("generated shell execution id is valid");
 
-        let closed_handle = {
+        enum PostSpawnReject {
+            Closed(Box<dyn CommandHandle>),
+            ReadOnly(Box<dyn CommandHandle>),
+        }
+
+        let rejected = {
             let mut core = self
                 .inner
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             if matches!(core.lifecycle, TurnLifecycle::Closed) {
-                Some(handle)
+                Some(PostSpawnReject::Closed(handle))
+            } else if core.config.read_only {
+                Some(PostSpawnReject::ReadOnly(handle))
             } else {
                 spawn_guard.disarm();
                 let started_at_ms = self.inner.deps.clock.now_ms();
@@ -869,14 +976,25 @@ impl SessionRuntime {
             }
         };
 
-        if let Some(mut handle) = closed_handle {
+        if let Some(rejection) = rejected {
             cancel.cancel();
             spawn_guard.disarm();
-            let _ = handle.kill().await;
-            return Err(EngineError::new(
-                ErrorCode::InvalidState,
-                "session is closed",
-            ));
+            match rejection {
+                PostSpawnReject::Closed(mut handle) => {
+                    let _ = handle.kill().await;
+                    return Err(EngineError::new(
+                        ErrorCode::InvalidState,
+                        "session is closed",
+                    ));
+                }
+                PostSpawnReject::ReadOnly(mut handle) => {
+                    let _ = handle.kill().await;
+                    return Err(EngineError::new(
+                        ErrorCode::PermissionDenied,
+                        "cannot execute shell commands in a read-only session",
+                    ));
+                }
+            }
         }
 
         Ok(execution_id)
@@ -940,6 +1058,20 @@ mod tests {
         assert_eq!(decoder.push(b"A\xFF\xE3\x81"), "\u{FFFD}A\u{FFFD}");
         assert_eq!(decoder.finish(), "\u{FFFD}");
         assert_eq!(decoder.finish(), "");
+
+        let mut streams = StreamUtf8Decoders::default();
+        assert_eq!(
+            streams.push(OutputStreamKind::Stdout, b"ok \xF0\x9F"),
+            "ok "
+        );
+        assert_eq!(streams.push(OutputStreamKind::Stderr, b"warn\n"), "warn\n");
+        assert_eq!(
+            streams.push(OutputStreamKind::Stdout, b"\xA6\x80\n"),
+            "🦀\n"
+        );
+        assert_eq!(streams.push(OutputStreamKind::Combined, b"\xE3\x81"), "");
+        assert_eq!(streams.finish(), "\u{FFFD}");
+        assert_eq!(streams.finish(), "");
     }
 
     #[test]

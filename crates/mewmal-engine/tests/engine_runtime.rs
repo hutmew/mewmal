@@ -11401,12 +11401,13 @@ fn exec_shell_fences_rewind_cleans_up_on_close_and_survives_interleaved_tool_tur
             .await
             .expect("timed out waiting for gated spawn")
             .unwrap();
+        assert!(!race_cancel.is_cancelled());
         engine.close_session(race_session.id()).await.unwrap();
+        assert!(race_cancel.is_cancelled());
         let _ = race_release_tx.send(());
         let race_err = wait_join("race exec_shell", race_task).await.unwrap_err();
         assert_eq!(race_err.code, ErrorCode::InvalidState);
         assert_eq!(race_ctrl.kill_count(), 1);
-        assert!(race_cancel.is_cancelled());
         assert!(race_session.list_processes().await.unwrap().is_empty());
 
         let drop_session = engine
@@ -11587,5 +11588,361 @@ fn exec_shell_fences_rewind_cleans_up_on_close_and_survives_interleaved_tool_tur
                 .any(|r| matches!(r, Record::Shell(_)))
         );
         fail_engine.close_session(fail_session.id()).await.unwrap();
+    });
+}
+
+#[test]
+fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_and_panic_cleanup() {
+    block_on(async {
+        let store = Arc::new(InMemorySessionStore::default());
+        let env = Arc::new(FakeExecutionEnvironment::new());
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_clock(Arc::new(StepClock::new(5_000)))
+            .with_execution_environment(Arc::clone(&env) as _)
+            .build()
+            .unwrap();
+
+        let ro_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let (ro_entered_rx, ro_release_tx, ro_ctrl) = env.push_gated(Ok(()));
+        let ro_session_clone = Arc::clone(&ro_session);
+        let ro_task = tokio::spawn(async move {
+            ro_session_clone
+                .exec_shell(ShellCommandRequest {
+                    command: "touch forbidden".into(),
+                    cwd: None,
+                    include_in_context: true,
+                    timeout_ms: None,
+                })
+                .await
+        });
+        let ro_cancel = tokio::time::timeout(Duration::from_secs(5), ro_entered_rx)
+            .await
+            .expect("timed out waiting for gated spawn")
+            .unwrap();
+        ro_session
+            .configure(SessionConfig {
+                read_only: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _ = ro_release_tx.send(());
+        let ro_err = wait_join("read_only race exec_shell", ro_task)
+            .await
+            .unwrap_err();
+        assert_eq!(ro_err.code, ErrorCode::PermissionDenied);
+        assert_eq!(ro_ctrl.kill_count(), 1);
+        assert!(ro_cancel.is_cancelled());
+        assert!(ro_session.list_processes().await.unwrap().is_empty());
+        assert!(
+            !ro_session
+                .snapshot()
+                .await
+                .unwrap()
+                .records
+                .iter()
+                .any(|r| matches!(r, Record::Shell(_)))
+        );
+        engine.close_session(ro_session.id()).await.unwrap();
+
+        let utf8_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut utf8_stream = utf8_session.subscribe(None).await.unwrap();
+        let mut utf8_cmd = env.push_ready(Ok(()));
+        let utf8_id = utf8_session
+            .exec_shell(ShellCommandRequest {
+                command: "mixed streams".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut utf8_stream, &utf8_id, ProcessStatus::Running).await;
+        utf8_cmd.send_bytes(OutputStreamKind::Stdout, b"ok \xF0\x9F");
+        utf8_cmd.send_bytes(OutputStreamKind::Stderr, b"warn\n");
+        utf8_cmd.send_bytes(OutputStreamKind::Stdout, b"\xA6\x80\n");
+        utf8_cmd.close_output();
+        utf8_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (utf8_events, utf8_exec) =
+            collect_until_shell_finished(&mut utf8_stream, &utf8_id).await;
+        let streamed: String = utf8_events
+            .iter()
+            .filter_map(|e| match &e.event {
+                EngineEvent::ShellOutput {
+                    execution_id,
+                    output,
+                } if *execution_id == utf8_id => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, "ok warn\n🦀\n");
+        assert_eq!(utf8_exec.output_preview, "ok warn\n🦀\n");
+        engine.close_session(utf8_session.id()).await.unwrap();
+
+        struct GatedShellAppendWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedShellAppendWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                if matches!(record, Record::Shell(_)) {
+                    let entered = self.entered.lock().unwrap().take();
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    let release = self.release.lock().unwrap().take();
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                self.inner.flush().await
+            }
+        }
+
+        struct GatedShellAppendStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedShellAppendStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedShellAppendWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedShellAppendWriter {
+                    inner: self.inner.open(session_id).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                }))
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (append_entered_tx, append_entered_rx) = oneshot::channel();
+        let (append_release_tx, append_release_rx) = oneshot::channel();
+        let stop_backing = Arc::new(InMemorySessionStore::default());
+        let stop_env = Arc::new(FakeExecutionEnvironment::new());
+        let stop_engine = EngineBuilder::new(Arc::new(GatedShellAppendStore {
+            inner: Arc::clone(&stop_backing),
+            entered: Arc::new(Mutex::new(Some(append_entered_tx))),
+            release: Arc::new(Mutex::new(Some(append_release_rx))),
+        }))
+        .with_clock(Arc::new(StepClock::new(6_000)))
+        .with_execution_environment(Arc::clone(&stop_env) as _)
+        .build()
+        .unwrap();
+        let stop_session = stop_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut stop_stream = stop_session.subscribe(None).await.unwrap();
+        let mut stop_cmd = stop_env.push_ready(Ok(()));
+        let stop_id = stop_session
+            .exec_shell(ShellCommandRequest {
+                command: "long task".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut stop_stream, &stop_id, ProcessStatus::Running).await;
+        stop_cmd.close_output();
+
+        let stop_session_clone = Arc::clone(&stop_session);
+        let stop_id_clone = stop_id.clone();
+        let stop_task =
+            tokio::spawn(async move { stop_session_clone.stop_process(&stop_id_clone).await });
+        wait_signal(
+            "shell append entered during stop_process",
+            append_entered_rx,
+        )
+        .await;
+        assert!(!stop_task.is_finished());
+        let _ = append_release_tx.send(());
+        wait_join("stop_process after append", stop_task)
+            .await
+            .unwrap();
+
+        let snap_after_stop = stop_session.snapshot().await.unwrap();
+        assert!(snap_after_stop.active_processes.is_empty());
+        assert!(snap_after_stop.records.iter().any(|r| matches!(
+            r,
+            Record::Shell(s) if s.execution_id == stop_id && s.status == ToolStatus::Interrupted
+        )));
+        stop_engine.close_session(stop_session.id()).await.unwrap();
+        assert!(
+            stop_backing
+                .stored_records(stop_session.id())
+                .iter()
+                .any(|r| matches!(
+                    r,
+                    Record::Shell(s) if s.execution_id == stop_id && s.status == ToolStatus::Interrupted
+                ))
+        );
+
+        struct PanickingKillHandle;
+
+        #[async_trait]
+        impl CommandHandle for PanickingKillHandle {
+            fn output(&mut self) -> Option<BoxOutputStream> {
+                None
+            }
+
+            async fn wait(&mut self) -> Result<ExecExitStatus> {
+                std::future::pending().await
+            }
+
+            async fn kill(&mut self) -> Result<()> {
+                panic!("simulated command handle kill panic");
+            }
+        }
+
+        struct PanickingCommandRunner;
+
+        #[async_trait]
+        impl CommandRunner for PanickingCommandRunner {
+            async fn spawn(
+                &self,
+                _spec: CommandSpec,
+                _cancel: CancellationToken,
+            ) -> Result<Box<dyn CommandHandle>> {
+                Ok(Box::new(PanickingKillHandle))
+            }
+        }
+
+        struct PanickingExecutionEnv {
+            fs: NoopExecutionEnvironment,
+            runner: PanickingCommandRunner,
+        }
+
+        impl ExecutionEnvironment for PanickingExecutionEnv {
+            fn kind(&self) -> &str {
+                "panicking"
+            }
+
+            fn fs(&self) -> &dyn FileSystem {
+                self.fs.fs()
+            }
+
+            fn commands(&self) -> &dyn CommandRunner {
+                &self.runner
+            }
+        }
+
+        let panic_engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_clock(Arc::new(StepClock::new(7_000)))
+            .with_execution_environment(Arc::new(PanickingExecutionEnv {
+                fs: NoopExecutionEnvironment,
+                runner: PanickingCommandRunner,
+            }))
+            .build()
+            .unwrap();
+        let panic_session = panic_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let panic_id = panic_session
+            .exec_shell(ShellCommandRequest {
+                command: "will panic on kill".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(panic_session.list_processes().await.unwrap().len(), 1);
+        let panic_err = panic_session.stop_process(&panic_id).await.unwrap_err();
+        assert_eq!(panic_err.code, ErrorCode::Internal);
+        assert!(panic_session.list_processes().await.unwrap().is_empty());
+        assert!(
+            panic_session
+                .snapshot()
+                .await
+                .unwrap()
+                .active_processes
+                .is_empty()
+        );
+        assert_eq!(
+            panic_session
+                .stop_process(&panic_id)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        panic_engine
+            .close_session(panic_session.id())
+            .await
+            .unwrap();
     });
 }
