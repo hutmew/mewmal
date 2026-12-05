@@ -261,6 +261,7 @@ struct SessionInner {
     instance_id: u64,
     deps: Arc<EngineDeps>,
     writer: Arc<tokio::sync::Mutex<Box<dyn SessionWriter>>>,
+    shell_launch_gate: Arc<tokio::sync::RwLock<()>>,
     close_cancel: CancellationToken,
     core: Mutex<SessionCore>,
 }
@@ -303,6 +304,7 @@ impl SessionRuntime {
                 instance_id,
                 deps,
                 writer: Arc::new(tokio::sync::Mutex::new(writer)),
+                shell_launch_gate: Arc::new(tokio::sync::RwLock::new(())),
                 close_cancel: CancellationToken::new(),
                 core: Mutex::new(SessionCore {
                     header,
@@ -417,8 +419,8 @@ impl SessionRuntime {
             (observer_task, flush_result, process_tasks)
         };
 
-        shell::await_closed_processes(process_tasks).await;
-        (flush_result, observer_task)
+        let process_close_result = shell::await_closed_processes(process_tasks).await;
+        (flush_result.and(process_close_result), observer_task)
     }
 
     pub(crate) async fn finish_close_observers(observer_task: Option<JoinHandle<()>>) {

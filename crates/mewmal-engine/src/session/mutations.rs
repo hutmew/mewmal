@@ -210,6 +210,15 @@ impl SessionRuntime {
     }
 
     pub(super) async fn configure_session(&self, config: SessionConfig) -> Result<()> {
+        let shell_launch_guard = if config.read_only {
+            Some(
+                Arc::clone(&self.inner.shell_launch_gate)
+                    .write_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
         let mut writer = Arc::clone(&self.inner.writer).lock_owned().await;
         let (record_to_append, selection_changed) = {
             let mut core = self
@@ -287,6 +296,7 @@ impl SessionRuntime {
             if let Err(err) = writer.append(record.clone()).await {
                 drop(guard);
                 drop(writer);
+                drop(shell_launch_guard);
                 let _ = tx.send(Err(err));
                 return;
             }
@@ -319,6 +329,7 @@ impl SessionRuntime {
                 }
             }
             drop(writer);
+            drop(shell_launch_guard);
             let _ = tx.send(Ok(()));
         });
 

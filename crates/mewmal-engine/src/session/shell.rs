@@ -8,21 +8,22 @@ use std::time::Duration;
 
 use mewmal_core::{
     EngineError, EngineEvent, ErrorCode, ExecutionId, ProcessSnapshot, ProcessStatus, Record,
-    Result, ShellCommandRequest, ShellExecution, ToolStatus,
+    Result, SessionId, ShellCommandRequest, ShellExecution, ToolStatus,
     event::ProcessOrigin,
     ports::{
         BoxOutputStream, CommandHandle, CommandOutputChunk, CommandSpec, ExecExitStatus,
         OutputStreamKind,
     },
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{SessionInner, SessionRuntime, TurnLifecycle};
+use super::{SessionCore, SessionInner, SessionRuntime, TurnLifecycle};
 
 const MAX_SHELL_OUTPUT_PREVIEW_BYTES: usize = 16_384;
+const MAX_SHELL_OUTPUT_EVENT_BYTES: usize = 16_384;
 const TRUNCATED_OUTPUT_PREFIX: &str = "...[output truncated]\n";
 const POST_EXIT_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const CLOSE_PROCESS_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -214,18 +215,12 @@ fn build_shell_command_spec(command: &str, cwd: &Path) -> CommandSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StopReason {
-    UserStop,
-    SessionClosing,
-}
-
 struct ActiveProcess {
     snapshot: ProcessSnapshot,
     cancel: CancellationToken,
-    stop_tx: watch::Sender<Option<StopReason>>,
-    kill_done_rx: watch::Receiver<Option<Result<()>>>,
-    task: JoinHandle<()>,
+    stop_tx: mpsc::UnboundedSender<oneshot::Sender<Result<()>>>,
+    close_tx: watch::Sender<bool>,
+    task: JoinHandle<Result<()>>,
 }
 
 #[derive(Default)]
@@ -257,6 +252,19 @@ impl ProcessRegistry {
         true
     }
 
+    fn update_status(
+        &mut self,
+        execution_id: &ExecutionId,
+        status: ProcessStatus,
+    ) -> Option<ProcessSnapshot> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.snapshot.execution_id == *execution_id)?;
+        entry.snapshot.status = status;
+        Some(entry.snapshot.clone())
+    }
+
     fn remove(&mut self, execution_id: &ExecutionId) -> Option<ActiveProcess> {
         let index = self
             .entries
@@ -268,28 +276,22 @@ impl ProcessRegistry {
     fn request_user_stop(
         &self,
         execution_id: &ExecutionId,
-    ) -> Option<watch::Receiver<Option<Result<()>>>> {
+    ) -> Option<oneshot::Receiver<Result<()>>> {
         let entry = self
             .entries
             .iter()
             .find(|entry| entry.snapshot.execution_id == *execution_id)?;
-        entry.stop_tx.send_if_modified(|reason| {
-            if reason.is_none() {
-                *reason = Some(StopReason::UserStop);
-                true
-            } else {
-                false
-            }
-        });
+        let (tx, rx) = oneshot::channel();
+        let _ = entry.stop_tx.send(tx);
         entry.cancel.cancel();
-        Some(entry.kill_done_rx.clone())
+        Some(rx)
     }
 
     pub(super) fn signal_close_all(&self) {
         for entry in &self.entries {
-            entry.stop_tx.send_if_modified(|reason| {
-                if *reason != Some(StopReason::SessionClosing) {
-                    *reason = Some(StopReason::SessionClosing);
+            entry.close_tx.send_if_modified(|closing| {
+                if !*closing {
+                    *closing = true;
                     true
                 } else {
                     false
@@ -299,25 +301,51 @@ impl ProcessRegistry {
         }
     }
 
-    pub(super) fn drain_for_close(&mut self) -> Vec<JoinHandle<()>> {
+    pub(super) fn drain_for_close(&mut self) -> Vec<JoinHandle<Result<()>>> {
         self.signal_close_all();
         self.entries.drain(..).map(|entry| entry.task).collect()
     }
 }
 
-pub(super) async fn await_closed_processes(tasks: Vec<JoinHandle<()>>) {
+pub(super) async fn await_closed_processes(tasks: Vec<JoinHandle<Result<()>>>) -> Result<()> {
     if tasks.is_empty() {
-        return;
+        return Ok(());
     }
     let deadline = tokio::time::Instant::now() + CLOSE_PROCESS_WAIT_TIMEOUT;
+    let mut first_error: Option<EngineError> = None;
     for mut task in tasks {
-        if task.is_finished() {
-            let _ = task.await;
-            continue;
+        let outcome = if task.is_finished() {
+            Ok((&mut task).await)
+        } else {
+            tokio::time::timeout_at(deadline, &mut task).await
+        };
+        match outcome {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                first_error.get_or_insert(err);
+            }
+            Ok(Err(_)) => {
+                first_error.get_or_insert_with(|| {
+                    EngineError::new(
+                        ErrorCode::Internal,
+                        "shell process task terminated unexpectedly during close",
+                    )
+                });
+            }
+            Err(_) => {
+                task.abort();
+                first_error.get_or_insert_with(|| {
+                    EngineError::new(
+                        ErrorCode::Timeout,
+                        "timed out waiting for shell process shutdown during close",
+                    )
+                });
+            }
         }
-        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
-            task.abort();
-        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -394,27 +422,69 @@ struct ShellTaskParams {
     started_epoch: u64,
     cancel: CancellationToken,
     handle: Box<dyn CommandHandle>,
-    stop_rx: watch::Receiver<Option<StopReason>>,
-    kill_done_tx: watch::Sender<Option<Result<()>>>,
+    stop_rx: mpsc::UnboundedReceiver<oneshot::Sender<Result<()>>>,
+    close_rx: watch::Receiver<bool>,
 }
 
 enum LoopOutcome {
-    Stop(StopReason),
+    Closing,
+    UserStop,
+    TimedOut,
+    Exited(Result<ExecExitStatus>),
+}
+
+enum FinalOutcome {
+    Stopped,
     TimedOut,
     Exited(Result<ExecExitStatus>),
 }
 
 enum DrainStep {
-    StopChanged(std::result::Result<(), watch::error::RecvError>),
+    CloseChanged(std::result::Result<(), watch::error::RecvError>),
     TimedOut,
     Chunk(Option<CommandOutputChunk>),
 }
 
 enum RunStep {
-    StopChanged(std::result::Result<(), watch::error::RecvError>),
+    CloseChanged(std::result::Result<(), watch::error::RecvError>),
+    StopRequested(Option<oneshot::Sender<Result<()>>>),
     TimedOut,
     Exited(Result<ExecExitStatus>),
     Chunk(Option<CommandOutputChunk>),
+}
+
+fn emit_shell_output_chunks(
+    core: &mut SessionCore,
+    session_id: SessionId,
+    timestamp_ms: u64,
+    execution_id: &ExecutionId,
+    mut remaining: &str,
+) {
+    while !remaining.is_empty() {
+        let split_at = if remaining.len() <= MAX_SHELL_OUTPUT_EVENT_BYTES {
+            remaining.len()
+        } else {
+            let boundary = floor_char_boundary(remaining, MAX_SHELL_OUTPUT_EVENT_BYTES);
+            if boundary == 0 {
+                remaining
+                    .chars()
+                    .next()
+                    .map_or(remaining.len(), char::len_utf8)
+            } else {
+                boundary
+            }
+        };
+        let (head, tail) = remaining.split_at(split_at);
+        core.events.emit(
+            Some(session_id),
+            timestamp_ms,
+            EngineEvent::ShellOutput {
+                execution_id: execution_id.clone(),
+                output: head.to_string(),
+            },
+        );
+        remaining = tail;
+    }
 }
 
 fn handle_decoded_output(
@@ -435,62 +505,71 @@ fn handle_decoded_output(
         .processes
         .update_preview(execution_id, preview.render())
     {
-        core.events.emit(
-            Some(inner.id),
-            inner.deps.clock.now_ms(),
-            EngineEvent::ShellOutput {
-                execution_id: execution_id.clone(),
-                output: decoded,
-            },
-        );
+        let now = inner.deps.clock.now_ms();
+        emit_shell_output_chunks(&mut core, inner.id, now, execution_id, &decoded);
     }
 }
 
-fn is_session_closing(stop_rx: &mut watch::Receiver<Option<StopReason>>) -> bool {
-    matches!(
-        *stop_rx.borrow_and_update(),
-        Some(StopReason::SessionClosing)
-    )
+fn is_session_closing(close_rx: &mut watch::Receiver<bool>) -> bool {
+    *close_rx.borrow_and_update()
+}
+
+fn drain_pending_stop_waiters(
+    stop_rx: &mut mpsc::UnboundedReceiver<oneshot::Sender<Result<()>>>,
+    stop_waiters: &mut Vec<oneshot::Sender<Result<()>>>,
+) {
+    while let Ok(waiter) = stop_rx.try_recv() {
+        stop_waiters.push(waiter);
+    }
+}
+
+fn notify_stop_waiters(stop_waiters: &mut Vec<oneshot::Sender<Result<()>>>, result: &Result<()>) {
+    for waiter in stop_waiters.drain(..) {
+        let _ = waiter.send(result.clone());
+    }
 }
 
 fn finish_closing(
     inner: &SessionInner,
     execution_id: &ExecutionId,
     exit_guard: &mut ProcessExitGuard,
-    kill_done_tx: &watch::Sender<Option<Result<()>>>,
+    stop_rx: &mut mpsc::UnboundedReceiver<oneshot::Sender<Result<()>>>,
+    stop_waiters: &mut Vec<oneshot::Sender<Result<()>>>,
     kill_result: Result<()>,
-) {
+) -> Result<()> {
     {
         let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
         let _ = core.processes.remove(execution_id);
         exit_guard.disarm();
     }
-    let _ = kill_done_tx.send(Some(kill_result));
+    drain_pending_stop_waiters(stop_rx, stop_waiters);
+    notify_stop_waiters(stop_waiters, &kill_result);
+    kill_result
 }
 
 async fn drain_remaining_output(
     output_stream: &mut Option<BoxOutputStream>,
-    stop_rx: &mut watch::Receiver<Option<StopReason>>,
+    close_rx: &mut watch::Receiver<bool>,
     decoders: &mut StreamUtf8Decoders,
     preview: &mut BoundedPreview,
     inner: &SessionInner,
     execution_id: &ExecutionId,
 ) -> bool {
-    if is_session_closing(stop_rx) {
+    if is_session_closing(close_rx) {
         return true;
     }
     if output_stream.is_some() {
         let deadline = tokio::time::Instant::now() + POST_EXIT_OUTPUT_DRAIN_TIMEOUT;
         let mut sleep = pin!(tokio::time::sleep_until(deadline));
         loop {
-            if is_session_closing(stop_rx) {
+            if is_session_closing(close_rx) {
                 return true;
             }
             let step = {
-                let mut stop_changed = pin!(stop_rx.changed());
+                let mut close_changed = pin!(close_rx.changed());
                 poll_fn(|cx| {
-                    if let Poll::Ready(changed) = stop_changed.as_mut().poll(cx) {
-                        return Poll::Ready(DrainStep::StopChanged(changed));
+                    if let Poll::Ready(changed) = close_changed.as_mut().poll(cx) {
+                        return Poll::Ready(DrainStep::CloseChanged(changed));
                     }
                     if sleep.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(DrainStep::TimedOut);
@@ -505,8 +584,8 @@ async fn drain_remaining_output(
                 .await
             };
             match step {
-                DrainStep::StopChanged(changed) => {
-                    if changed.is_err() || is_session_closing(stop_rx) {
+                DrainStep::CloseChanged(changed) => {
+                    if changed.is_err() || is_session_closing(close_rx) {
                         return true;
                     }
                 }
@@ -564,7 +643,7 @@ fn map_exit_result(
     }
 }
 
-async fn run_shell_process(params: ShellTaskParams) {
+async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
     let ShellTaskParams {
         inner,
         execution_id,
@@ -577,9 +656,10 @@ async fn run_shell_process(params: ShellTaskParams) {
         cancel,
         mut handle,
         mut stop_rx,
-        kill_done_tx,
+        mut close_rx,
     } = params;
 
+    let mut stop_waiters: Vec<oneshot::Sender<Result<()>>> = Vec::new();
     let mut exit_guard =
         ProcessExitGuard::new(Arc::clone(&inner), execution_id.clone(), cancel.clone());
     let mut output_stream = handle.output();
@@ -591,173 +671,230 @@ async fn run_shell_process(params: ShellTaskParams) {
             .map(|deadline| Box::pin(tokio::time::sleep_until(deadline)))
     });
 
-    let outcome = {
-        let mut wait_fut = pin!(handle.wait());
-        loop {
-            if let Some(reason) = *stop_rx.borrow_and_update() {
-                break LoopOutcome::Stop(reason);
+    let final_outcome = loop {
+        let outcome = {
+            let mut wait_fut = pin!(handle.wait());
+            loop {
+                if is_session_closing(&mut close_rx) {
+                    break LoopOutcome::Closing;
+                }
+                let step = {
+                    let mut close_changed = pin!(close_rx.changed());
+                    poll_fn(|cx| {
+                        if let Poll::Ready(changed) = close_changed.as_mut().poll(cx) {
+                            return Poll::Ready(RunStep::CloseChanged(changed));
+                        }
+                        if let Poll::Ready(waiter) = stop_rx.poll_recv(cx) {
+                            return Poll::Ready(RunStep::StopRequested(waiter));
+                        }
+                        if let Some(sleep) = timeout_sleep.as_mut()
+                            && sleep.as_mut().poll(cx).is_ready()
+                        {
+                            return Poll::Ready(RunStep::TimedOut);
+                        }
+                        if let Poll::Ready(wait_result) = wait_fut.as_mut().poll(cx) {
+                            return Poll::Ready(RunStep::Exited(wait_result));
+                        }
+                        if let Some(stream) = output_stream.as_mut()
+                            && let Poll::Ready(chunk) = stream.as_mut().poll_next(cx)
+                        {
+                            return Poll::Ready(RunStep::Chunk(chunk));
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                };
+                match step {
+                    RunStep::CloseChanged(Ok(())) => {
+                        if is_session_closing(&mut close_rx) {
+                            break LoopOutcome::Closing;
+                        }
+                    }
+                    RunStep::CloseChanged(Err(_)) => break LoopOutcome::Closing,
+                    RunStep::StopRequested(Some(waiter)) => {
+                        stop_waiters.push(waiter);
+                        drain_pending_stop_waiters(&mut stop_rx, &mut stop_waiters);
+                        break LoopOutcome::UserStop;
+                    }
+                    RunStep::StopRequested(None) => break LoopOutcome::Closing,
+                    RunStep::TimedOut => break LoopOutcome::TimedOut,
+                    RunStep::Exited(wait_result) => break LoopOutcome::Exited(wait_result),
+                    RunStep::Chunk(Some(chunk)) => {
+                        handle_decoded_output(
+                            decoders.push(chunk.stream, &chunk.bytes),
+                            &mut preview,
+                            &inner,
+                            &execution_id,
+                        );
+                    }
+                    RunStep::Chunk(None) => {
+                        output_stream = None;
+                        handle_decoded_output(
+                            decoders.finish(),
+                            &mut preview,
+                            &inner,
+                            &execution_id,
+                        );
+                    }
+                }
             }
-            let step = {
-                let mut stop_changed = pin!(stop_rx.changed());
-                poll_fn(|cx| {
-                    if let Poll::Ready(changed) = stop_changed.as_mut().poll(cx) {
-                        return Poll::Ready(RunStep::StopChanged(changed));
-                    }
-                    if let Some(sleep) = timeout_sleep.as_mut()
-                        && sleep.as_mut().poll(cx).is_ready()
-                    {
-                        return Poll::Ready(RunStep::TimedOut);
-                    }
-                    if let Poll::Ready(wait_result) = wait_fut.as_mut().poll(cx) {
-                        return Poll::Ready(RunStep::Exited(wait_result));
-                    }
-                    if let Some(stream) = output_stream.as_mut()
-                        && let Poll::Ready(chunk) = stream.as_mut().poll_next(cx)
-                    {
-                        return Poll::Ready(RunStep::Chunk(chunk));
-                    }
-                    Poll::Pending
-                })
-                .await
-            };
-            match step {
-                RunStep::StopChanged(Ok(())) => {
-                    if let Some(reason) = *stop_rx.borrow_and_update() {
-                        break LoopOutcome::Stop(reason);
-                    }
-                }
-                RunStep::StopChanged(Err(_)) => {
-                    let reason =
-                        (*stop_rx.borrow_and_update()).unwrap_or(StopReason::SessionClosing);
-                    break LoopOutcome::Stop(reason);
-                }
-                RunStep::TimedOut => break LoopOutcome::TimedOut,
-                RunStep::Exited(wait_result) => break LoopOutcome::Exited(wait_result),
-                RunStep::Chunk(Some(chunk)) => {
-                    handle_decoded_output(
-                        decoders.push(chunk.stream, &chunk.bytes),
-                        &mut preview,
+        };
+
+        match outcome {
+            LoopOutcome::Closing => {
+                drop(output_stream);
+                cancel.cancel();
+                let kill_res = handle.kill().await;
+                return finish_closing(
+                    &inner,
+                    &execution_id,
+                    &mut exit_guard,
+                    &mut stop_rx,
+                    &mut stop_waiters,
+                    kill_res,
+                );
+            }
+            LoopOutcome::UserStop => {
+                cancel.cancel();
+                let kill_res = handle.kill().await;
+                drain_pending_stop_waiters(&mut stop_rx, &mut stop_waiters);
+                if is_session_closing(&mut close_rx) {
+                    drop(output_stream);
+                    return finish_closing(
                         &inner,
                         &execution_id,
+                        &mut exit_guard,
+                        &mut stop_rx,
+                        &mut stop_waiters,
+                        kill_res,
                     );
                 }
-                RunStep::Chunk(None) => {
-                    output_stream = None;
-                    handle_decoded_output(decoders.finish(), &mut preview, &inner, &execution_id);
+                match kill_res {
+                    Ok(()) => break FinalOutcome::Stopped,
+                    Err(err) => {
+                        {
+                            let mut core = inner.core.lock().unwrap_or_else(|e| e.into_inner());
+                            if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                                core.events.emit(
+                                    Some(inner.id),
+                                    inner.deps.clock.now_ms(),
+                                    EngineEvent::Warning { error: err.clone() },
+                                );
+                            }
+                        }
+                        notify_stop_waiters(&mut stop_waiters, &Err(err));
+                    }
                 }
             }
+            LoopOutcome::TimedOut => {
+                timeout_sleep = None;
+                cancel.cancel();
+                let kill_res = handle.kill().await;
+                drain_pending_stop_waiters(&mut stop_rx, &mut stop_waiters);
+                if is_session_closing(&mut close_rx) {
+                    drop(output_stream);
+                    return finish_closing(
+                        &inner,
+                        &execution_id,
+                        &mut exit_guard,
+                        &mut stop_rx,
+                        &mut stop_waiters,
+                        kill_res,
+                    );
+                }
+                match kill_res {
+                    Ok(()) => break FinalOutcome::TimedOut,
+                    Err(err) => {
+                        {
+                            let mut core = inner.core.lock().unwrap_or_else(|e| e.into_inner());
+                            if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                                let now = inner.deps.clock.now_ms();
+                                if let Some(snapshot) = core
+                                    .processes
+                                    .update_status(&execution_id, ProcessStatus::Unknown)
+                                {
+                                    core.events.emit(
+                                        Some(inner.id),
+                                        now,
+                                        EngineEvent::ProcessUpdated { snapshot },
+                                    );
+                                }
+                                core.events.emit(
+                                    Some(inner.id),
+                                    now,
+                                    EngineEvent::Warning { error: err.clone() },
+                                );
+                            }
+                        }
+                        notify_stop_waiters(&mut stop_waiters, &Err(err));
+                    }
+                }
+            }
+            LoopOutcome::Exited(wait_result) => break FinalOutcome::Exited(wait_result),
         }
     };
 
-    let (proc_status, tool_status, exit_code, warning_err, kill_res_for_waiter) = match outcome {
-        LoopOutcome::Stop(StopReason::SessionClosing) => {
-            drop(output_stream);
-            cancel.cancel();
-            let kill_res = handle.kill().await;
-            finish_closing(
-                &inner,
-                &execution_id,
-                &mut exit_guard,
-                &kill_done_tx,
-                kill_res,
-            );
-            return;
-        }
-        LoopOutcome::Stop(StopReason::UserStop) => {
-            cancel.cancel();
-            let kill_res = handle.kill().await;
-            if is_session_closing(&mut stop_rx)
-                || drain_remaining_output(
-                    &mut output_stream,
-                    &mut stop_rx,
-                    &mut decoders,
-                    &mut preview,
-                    &inner,
-                    &execution_id,
-                )
-                .await
-            {
-                drop(output_stream);
-                finish_closing(
-                    &inner,
-                    &execution_id,
-                    &mut exit_guard,
-                    &kill_done_tx,
-                    kill_res,
-                );
-                return;
+    if is_session_closing(&mut close_rx)
+        || drain_remaining_output(
+            &mut output_stream,
+            &mut close_rx,
+            &mut decoders,
+            &mut preview,
+            &inner,
+            &execution_id,
+        )
+        .await
+    {
+        drop(output_stream);
+        let close_res = match &final_outcome {
+            FinalOutcome::Exited(Err(_)) => {
+                cancel.cancel();
+                handle.kill().await
             }
-            let (proc_status, tool_status, warning_err) = match &kill_res {
-                Ok(()) => (ProcessStatus::Stopped, ToolStatus::Interrupted, None),
-                Err(err) => (
-                    ProcessStatus::Unknown,
-                    ToolStatus::Failed,
-                    Some(err.clone()),
-                ),
-            };
-            (proc_status, tool_status, None, warning_err, kill_res)
-        }
-        LoopOutcome::TimedOut => {
-            cancel.cancel();
-            let kill_res = handle.kill().await;
-            if is_session_closing(&mut stop_rx)
-                || drain_remaining_output(
-                    &mut output_stream,
-                    &mut stop_rx,
-                    &mut decoders,
-                    &mut preview,
-                    &inner,
-                    &execution_id,
-                )
-                .await
-            {
-                drop(output_stream);
-                finish_closing(
-                    &inner,
-                    &execution_id,
-                    &mut exit_guard,
-                    &kill_done_tx,
-                    kill_res,
-                );
-                return;
-            }
-            let warning_err = kill_res.as_ref().err().cloned();
-            (
-                ProcessStatus::TimedOut,
-                ToolStatus::TimedOut,
-                None,
-                warning_err,
-                kill_res,
-            )
-        }
-        LoopOutcome::Exited(wait_result) => {
-            if is_session_closing(&mut stop_rx)
-                || drain_remaining_output(
-                    &mut output_stream,
-                    &mut stop_rx,
-                    &mut decoders,
-                    &mut preview,
-                    &inner,
-                    &execution_id,
-                )
-                .await
-            {
-                drop(output_stream);
-                finish_closing(
-                    &inner,
-                    &execution_id,
-                    &mut exit_guard,
-                    &kill_done_tx,
-                    Ok(()),
-                );
-                return;
-            }
-            let (proc_status, tool_status, exit_code, warning_err) = map_exit_result(wait_result);
-            (proc_status, tool_status, exit_code, warning_err, Ok(()))
-        }
-    };
+            _ => Ok(()),
+        };
+        return finish_closing(
+            &inner,
+            &execution_id,
+            &mut exit_guard,
+            &mut stop_rx,
+            &mut stop_waiters,
+            close_res,
+        );
+    }
 
     drop(output_stream);
+
+    let (proc_status, tool_status, exit_code, warning_err, waiter_result) = match final_outcome {
+        FinalOutcome::Stopped => (
+            ProcessStatus::Stopped,
+            ToolStatus::Interrupted,
+            None,
+            None,
+            Ok(()),
+        ),
+        FinalOutcome::TimedOut => (
+            ProcessStatus::TimedOut,
+            ToolStatus::TimedOut,
+            None,
+            None,
+            Ok(()),
+        ),
+        FinalOutcome::Exited(wait_result) => {
+            let (proc_status, tool_status, exit_code, warning_err) = map_exit_result(wait_result);
+            let waiter_result = match &warning_err {
+                Some(err) => Err(err.clone()),
+                None => Ok(()),
+            };
+            (
+                proc_status,
+                tool_status,
+                exit_code,
+                warning_err,
+                waiter_result,
+            )
+        }
+    };
 
     let finished_at_ms = inner.deps.clock.now_ms();
     let duration_ms = finished_at_ms.saturating_sub(started_at_ms);
@@ -781,8 +918,9 @@ async fn run_shell_process(params: ShellTaskParams) {
         exit_guard.disarm();
         if matches!(core.lifecycle, TurnLifecycle::Closed) {
             drop(core);
-            let _ = kill_done_tx.send(Some(kill_res_for_waiter));
-            return;
+            drain_pending_stop_waiters(&mut stop_rx, &mut stop_waiters);
+            notify_stop_waiters(&mut stop_waiters, &waiter_result);
+            return Ok(());
         }
         core.events.emit(
             Some(inner.id),
@@ -864,7 +1002,9 @@ async fn run_shell_process(params: ShellTaskParams) {
         }
     }
 
-    let _ = kill_done_tx.send(Some(kill_res_for_waiter));
+    drain_pending_stop_waiters(&mut stop_rx, &mut stop_waiters);
+    notify_stop_waiters(&mut stop_waiters, &waiter_result);
+    Ok(())
 }
 
 impl SessionRuntime {
@@ -874,13 +1014,17 @@ impl SessionRuntime {
     ) -> Result<ExecutionId> {
         request.validate()?;
 
+        let _launch_guard = self.inner.shell_launch_gate.read().await;
+
         let (cwd, started_epoch) = {
             let core = self
                 .inner
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if matches!(core.lifecycle, TurnLifecycle::Closed) {
+            if matches!(core.lifecycle, TurnLifecycle::Closed)
+                || self.inner.close_cancel.is_cancelled()
+            {
                 return Err(EngineError::new(
                     ErrorCode::InvalidState,
                     "session is closed",
@@ -921,7 +1065,9 @@ impl SessionRuntime {
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if matches!(core.lifecycle, TurnLifecycle::Closed) {
+            if matches!(core.lifecycle, TurnLifecycle::Closed)
+                || self.inner.close_cancel.is_cancelled()
+            {
                 Some(PostSpawnReject::Closed(handle))
             } else if core.config.read_only {
                 Some(PostSpawnReject::ReadOnly(handle))
@@ -941,8 +1087,8 @@ impl SessionRuntime {
                     full_log_path: None,
                 };
 
-                let (stop_tx, stop_rx) = watch::channel(None);
-                let (kill_done_tx, kill_done_rx) = watch::channel(None);
+                let (stop_tx, stop_rx) = mpsc::unbounded_channel();
+                let (close_tx, close_rx) = watch::channel(false);
                 let task = tokio::spawn(run_shell_process(ShellTaskParams {
                     inner: Arc::clone(&self.inner),
                     execution_id: execution_id.clone(),
@@ -955,14 +1101,14 @@ impl SessionRuntime {
                     cancel: cancel.clone(),
                     handle,
                     stop_rx,
-                    kill_done_tx,
+                    close_rx,
                 }));
 
                 core.processes.insert(ActiveProcess {
                     snapshot: initial_snapshot.clone(),
                     cancel: cancel.clone(),
                     stop_tx,
-                    kill_done_rx,
+                    close_tx,
                     task,
                 });
                 core.events.emit(
@@ -1010,7 +1156,7 @@ impl SessionRuntime {
     }
 
     pub(super) async fn stop_process_session(&self, execution_id: &ExecutionId) -> Result<()> {
-        let mut kill_done_rx = {
+        let stop_rx = {
             let core = self
                 .inner
                 .core
@@ -1029,16 +1175,12 @@ impl SessionRuntime {
             rx
         };
 
-        match kill_done_rx.wait_for(|value| value.is_some()).await {
-            Ok(guard) => guard
-                .as_ref()
-                .expect("wait_for ensured kill_done value is Some")
-                .clone(),
-            Err(_) => Err(EngineError::new(
+        stop_rx.await.unwrap_or_else(|_| {
+            Err(EngineError::new(
                 ErrorCode::Internal,
                 "shell process task terminated unexpectedly",
-            )),
-        }
+            ))
+        })
     }
 }
 
