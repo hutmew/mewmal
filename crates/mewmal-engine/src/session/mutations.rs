@@ -168,6 +168,7 @@ impl SessionRuntime {
                 core.records = new_records;
                 core.metadata = new_metadata;
                 core.generation = new_generation;
+                core.history_epoch = core.history_epoch.saturating_add(1);
                 core.lifecycle = TurnLifecycle::Idle;
                 guard.disarm();
                 let record_count = core.records.len();

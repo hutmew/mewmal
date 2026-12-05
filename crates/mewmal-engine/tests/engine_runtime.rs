@@ -2791,7 +2791,7 @@ fn explicit_placeholders_and_noop_env_return_structured_unsupported_errors() {
                 .await
                 .unwrap_err()
                 .code,
-            ErrorCode::UnsupportedCapability
+            ErrorCode::NotFound
         );
 
         let pid = ProviderId::parse("synthetic-oauth").unwrap();

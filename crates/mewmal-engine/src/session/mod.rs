@@ -1,5 +1,6 @@
 mod compaction;
 mod mutations;
+mod shell;
 mod turn;
 
 use std::collections::{HashMap, VecDeque};
@@ -27,6 +28,7 @@ use crate::events::{EventHub, next_runtime_instance_id};
 use crate::interaction::InteractionBroker;
 use crate::locks::ResourceLockTable;
 use crate::projection;
+use shell::ProcessRegistry;
 
 pub(crate) struct EngineDeps {
     pub config: EngineConfig,
@@ -211,8 +213,10 @@ struct SessionCore {
     instructions: Vec<InstructionEntry>,
     records: Vec<Record>,
     generation: u64,
+    history_epoch: u64,
     lifecycle: TurnLifecycle,
     background_compaction: Option<BackgroundCompaction>,
+    processes: ProcessRegistry,
     events: EventHub,
     interactions: InteractionBroker,
     observer_task: Option<JoinHandle<()>>,
@@ -305,8 +309,10 @@ impl SessionRuntime {
                     instructions,
                     records,
                     generation,
+                    history_epoch: 0,
                     lifecycle: TurnLifecycle::Idle,
                     background_compaction: None,
+                    processes: ProcessRegistry::default(),
                     events,
                     interactions: InteractionBroker::default(),
                     observer_task,
@@ -353,11 +359,12 @@ impl SessionRuntime {
                 TurnLifecycle::Idle | TurnLifecycle::Mutating(_) | TurnLifecycle::Closed => {}
             }
             core.background_compaction = None;
+            core.processes.signal_close_all();
         }
 
-        let (observer_task, flush_result) = {
+        let (observer_task, flush_result, process_tasks) = {
             let mut writer = self.inner.writer.lock().await;
-            let (active_task, observer_task) = {
+            let (active_task, observer_task, process_tasks) = {
                 let mut core = self
                     .inner
                     .core
@@ -372,6 +379,7 @@ impl SessionRuntime {
                 core.generation = core.generation.saturating_add(1);
                 core.interactions.cancel_all();
                 core.background_compaction = None;
+                let process_tasks = core.processes.drain_for_close();
                 let task = match previous {
                     TurnLifecycle::Running(mut active) => {
                         active.cancel.cancel();
@@ -395,16 +403,17 @@ impl SessionRuntime {
                     }
                 };
                 core.events.close_channels();
-                (task, core.observer_task.take())
+                (task, core.observer_task.take(), process_tasks)
             };
             on_closed();
             if let Some(handle) = active_task {
                 handle.abort();
             }
             let flush_result = writer.flush().await;
-            (observer_task, flush_result)
+            (observer_task, flush_result, process_tasks)
         };
 
+        shell::await_closed_processes(process_tasks).await;
         (flush_result, observer_task)
     }
 
@@ -729,7 +738,7 @@ impl SessionHandle for SessionRuntime {
             active_turn,
             last_response_status: projection::last_response_status(&core.records),
             pending_interactions,
-            active_processes: Vec::new(),
+            active_processes: core.processes.snapshots(),
             total_usage: projection::compute_total_usage(&core.records),
             estimated_context_tokens: projection::estimate_context_tokens(
                 &core.records,
@@ -985,21 +994,15 @@ impl SessionHandle for SessionRuntime {
         self.configure_session(config).await
     }
 
-    async fn exec_shell(&self, _request: ShellCommandRequest) -> Result<ExecutionId> {
-        Err(EngineError::new(
-            ErrorCode::UnsupportedCapability,
-            "exec_shell is not yet implemented",
-        ))
+    async fn exec_shell(&self, request: ShellCommandRequest) -> Result<ExecutionId> {
+        self.exec_shell_session(request).await
     }
 
     async fn list_processes(&self) -> Result<Vec<ProcessSnapshot>> {
-        Ok(Vec::new())
+        self.list_processes_session().await
     }
 
-    async fn stop_process(&self, _execution_id: &ExecutionId) -> Result<()> {
-        Err(EngineError::new(
-            ErrorCode::UnsupportedCapability,
-            "stop_process is not yet implemented",
-        ))
+    async fn stop_process(&self, execution_id: &ExecutionId) -> Result<()> {
+        self.stop_process_session(execution_id).await
     }
 }
