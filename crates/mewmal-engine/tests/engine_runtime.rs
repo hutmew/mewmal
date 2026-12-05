@@ -10345,6 +10345,7 @@ impl futures_core::Stream for ChannelOutputStream {
 struct CommandController {
     output_tx: Option<mpsc::UnboundedSender<CommandOutputChunk>>,
     exit_tx: Option<oneshot::Sender<Result<ExecExitStatus>>>,
+    wait_returned_rx: Option<oneshot::Receiver<()>>,
     kill_called_rx: Option<oneshot::Receiver<()>>,
     kill_count: Arc<AtomicUsize>,
     spawn_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -10373,6 +10374,12 @@ impl CommandController {
         }
     }
 
+    async fn wait_returned(&mut self) {
+        if let Some(rx) = self.wait_returned_rx.take() {
+            wait_signal("command wait returned", rx).await;
+        }
+    }
+
     async fn wait_kill_called(&mut self) {
         if let Some(rx) = self.kill_called_rx.take() {
             wait_signal("command kill", rx).await;
@@ -10395,6 +10402,7 @@ impl CommandController {
 struct ControlledCommandHandle {
     output_rx: Option<mpsc::UnboundedReceiver<CommandOutputChunk>>,
     exit_rx: Option<oneshot::Receiver<Result<ExecExitStatus>>>,
+    wait_returned_tx: Option<oneshot::Sender<()>>,
     kill_results: VecDeque<Result<()>>,
     default_kill_result: Result<()>,
     kill_called_tx: Option<oneshot::Sender<()>>,
@@ -10411,13 +10419,21 @@ impl CommandHandle for ControlledCommandHandle {
     }
 
     async fn wait(&mut self) -> Result<ExecExitStatus> {
-        match self.exit_rx.take() {
-            Some(rx) => match rx.await {
-                Ok(result) => result,
-                Err(_) => std::future::pending().await,
-            },
-            None => std::future::pending().await,
+        let Some(rx) = self.exit_rx.as_mut() else {
+            return std::future::pending().await;
+        };
+        let result = match rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                self.exit_rx = None;
+                return std::future::pending().await;
+            }
+        };
+        self.exit_rx = None;
+        if let Some(tx) = self.wait_returned_tx.take() {
+            let _ = tx.send(());
         }
+        result
     }
 
     async fn kill(&mut self) -> Result<()> {
@@ -10459,12 +10475,14 @@ impl FakeCommandRunner {
     ) -> (ControlledCommandHandle, CommandController) {
         let (output_tx, output_rx) = mpsc::unbounded_channel();
         let (exit_tx, exit_rx) = oneshot::channel();
+        let (wait_returned_tx, wait_returned_rx) = oneshot::channel();
         let (kill_called_tx, kill_called_rx) = oneshot::channel();
         let kill_count = Arc::new(AtomicUsize::new(0));
         let spawn_cancel = Arc::new(Mutex::new(None));
         let handle = ControlledCommandHandle {
             output_rx: Some(output_rx),
             exit_rx: Some(exit_rx),
+            wait_returned_tx: Some(wait_returned_tx),
             kill_results: kill_results.into(),
             default_kill_result,
             kill_called_tx: Some(kill_called_tx),
@@ -10474,6 +10492,7 @@ impl FakeCommandRunner {
         let controller = CommandController {
             output_tx: Some(output_tx),
             exit_tx: Some(exit_tx),
+            wait_returned_rx: Some(wait_returned_rx),
             kill_called_rx: Some(kill_called_rx),
             kill_count,
             spawn_cancel,
@@ -11808,25 +11827,24 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             cfg_append_entered_rx,
         )
         .await;
-        let gate_ro_exec_session = Arc::clone(&gate_ro_session);
-        let gate_ro_exec_task = tokio::spawn(async move {
-            gate_ro_exec_session
-                .exec_shell(ShellCommandRequest {
-                    command: "must never spawn".into(),
-                    cwd: None,
-                    include_in_context: true,
-                    timeout_ms: None,
-                })
-                .await
-        });
-        tokio::task::yield_now().await;
+        let mut gate_ro_exec_fut =
+            std::pin::pin!(gate_ro_session.exec_shell(ShellCommandRequest {
+                command: "must never spawn".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            }));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(gate_ro_exec_fut.as_mut().poll(&mut noop_cx).is_pending());
         assert!(gate_ro_env.recorded_specs().is_empty());
         let _ = cfg_append_release_tx.send(());
         wait_join("configure(read_only: true) commit", gate_ro_cfg_task)
             .await
             .unwrap();
-        let blocked_err = wait_join("exec_shell gated behind configure", gate_ro_exec_task)
+        let blocked_err = tokio::time::timeout(Duration::from_secs(5), gate_ro_exec_fut)
             .await
+            .expect("timed out waiting for exec_shell behind configure")
             .unwrap_err();
         assert_eq!(blocked_err.code, ErrorCode::PermissionDenied);
         assert!(gate_ro_env.recorded_specs().is_empty());
@@ -12205,18 +12223,22 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             .await
             .unwrap();
 
-        let late_stop_session = extra_engine
+        let natural_after_fail_session = extra_engine
             .create_session(CreateSessionRequest {
                 cwd: PathBuf::from("/workspace"),
                 config: SessionConfig::default(),
             })
             .await
             .unwrap();
-        let mut late_stop_stream = late_stop_session.subscribe(None).await.unwrap();
-        let mut wait_fail_cmd = extra_env.push_ready(Ok(()));
-        let wait_fail_id = late_stop_session
+        let mut natural_after_fail_stream =
+            natural_after_fail_session.subscribe(None).await.unwrap();
+        let mut natural_after_fail_cmd = extra_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "first kill failed",
+        )));
+        let natural_after_fail_id = natural_after_fail_session
             .exec_shell(ShellCommandRequest {
-                command: "wait fails".into(),
+                command: "exits naturally after failed kill".into(),
                 cwd: None,
                 include_in_context: false,
                 timeout_ms: None,
@@ -12224,7 +12246,76 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             .await
             .unwrap();
         let _ = collect_until_process_status(
-            &mut late_stop_stream,
+            &mut natural_after_fail_stream,
+            &natural_after_fail_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        let first_stop_err = natural_after_fail_session
+            .stop_process(&natural_after_fail_id)
+            .await
+            .unwrap_err();
+        assert_eq!(first_stop_err.code, ErrorCode::Internal);
+        assert_eq!(natural_after_fail_cmd.kill_count(), 1);
+        assert_eq!(
+            natural_after_fail_session
+                .list_processes()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        natural_after_fail_cmd.close_output();
+        natural_after_fail_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (natural_events, natural_exec) =
+            collect_until_shell_finished(&mut natural_after_fail_stream, &natural_after_fail_id)
+                .await;
+        assert!(natural_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == natural_after_fail_id
+                        && snapshot.status == ProcessStatus::Succeeded
+            )
+        }));
+        assert_eq!(natural_exec.status, ToolStatus::Succeeded);
+        assert_eq!(natural_exec.exit_code, Some(0));
+        assert!(
+            natural_after_fail_session
+                .list_processes()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        extra_engine
+            .close_session(natural_after_fail_session.id())
+            .await
+            .unwrap();
+
+        let wait_fail_session = extra_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut wait_fail_stream = wait_fail_session.subscribe(None).await.unwrap();
+        let mut wait_fail_cmd = extra_env.push_ready(Ok(()));
+        let wait_fail_id = wait_fail_session
+            .exec_shell(ShellCommandRequest {
+                command: "wait fails then stop kills".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut wait_fail_stream,
             &wait_fail_id,
             ProcessStatus::Running,
         )
@@ -12233,36 +12324,187 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             ErrorCode::Internal,
             "wait failed unexpectedly",
         )));
-        wait_fail_cmd.send_bytes(OutputStreamKind::Stdout, b"draining");
+        wait_fail_cmd.wait_returned().await;
+        let mut saw_unknown = false;
+        let mut saw_warning = false;
+        while !(saw_unknown && saw_warning) {
+            let envelope = next_event(&mut wait_fail_stream)
+                .await
+                .expect("expected ProcessUpdated(Unknown) and Warning after wait failure");
+            match envelope.event {
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == wait_fail_id
+                        && snapshot.status == ProcessStatus::Unknown =>
+                {
+                    saw_unknown = true;
+                }
+                EngineEvent::Warning { error } if error.code == ErrorCode::Internal => {
+                    saw_warning = true;
+                }
+                _ => {}
+            }
+        }
+        let supervised_after_wait_err = wait_fail_session.list_processes().await.unwrap();
+        assert_eq!(supervised_after_wait_err.len(), 1);
+        assert_eq!(supervised_after_wait_err[0].execution_id, wait_fail_id);
+        assert_eq!(supervised_after_wait_err[0].status, ProcessStatus::Unknown);
+        assert_eq!(wait_fail_cmd.kill_count(), 0);
+        wait_fail_cmd.close_output();
+        wait_fail_session.stop_process(&wait_fail_id).await.unwrap();
+        assert_eq!(wait_fail_cmd.kill_count(), 1);
+        assert!(wait_fail_session.list_processes().await.unwrap().is_empty());
+        let (wait_fail_stop_events, wait_fail_stop_exec) =
+            collect_until_shell_finished(&mut wait_fail_stream, &wait_fail_id).await;
+        assert!(wait_fail_stop_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == wait_fail_id
+                        && snapshot.status == ProcessStatus::Stopped
+            )
+        }));
+        assert_eq!(wait_fail_stop_exec.status, ToolStatus::Interrupted);
+
+        let mut wait_fail_close_cmd = extra_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "kill failed on close after wait error",
+        )));
+        let wait_fail_close_id = wait_fail_session
+            .exec_shell(ShellCommandRequest {
+                command: "wait fails then close kills".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut wait_fail_stream,
+            &wait_fail_close_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        wait_fail_close_cmd.finish(Err(EngineError::new(
+            ErrorCode::Internal,
+            "wait failed before close",
+        )));
+        wait_fail_close_cmd.wait_returned().await;
+        let _ = collect_until_process_status(
+            &mut wait_fail_stream,
+            &wait_fail_close_id,
+            ProcessStatus::Unknown,
+        )
+        .await;
+        assert_eq!(wait_fail_session.list_processes().await.unwrap().len(), 1);
+        let wait_fail_close_err = extra_engine
+            .close_session(wait_fail_session.id())
+            .await
+            .unwrap_err();
+        assert_eq!(wait_fail_close_err.code, ErrorCode::Internal);
+        assert_eq!(wait_fail_close_cmd.kill_count(), 1);
+
+        let late_stop_session = extra_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut late_stop_stream = late_stop_session.subscribe(None).await.unwrap();
+        let mut late_stop_cmd = extra_env.push_ready(Ok(()));
+        let late_stop_id = late_stop_session
+            .exec_shell(ShellCommandRequest {
+                command: "exits before late stop during drain".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut late_stop_stream,
+            &late_stop_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        late_stop_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        late_stop_cmd.wait_returned().await;
+        late_stop_cmd.send_bytes(OutputStreamKind::Stdout, b"draining");
         loop {
             let envelope = next_event(&mut late_stop_stream)
                 .await
-                .expect("expected ShellOutput during post-wait drain");
+                .expect("expected ShellOutput during post-exit drain");
             if matches!(
                 envelope.event,
                 EngineEvent::ShellOutput {
                     ref execution_id,
                     ref output,
-                } if *execution_id == wait_fail_id && output == "draining"
+                } if *execution_id == late_stop_id && output == "draining"
             ) {
                 break;
             }
         }
-        let mut late_stop_fut = std::pin::pin!(late_stop_session.stop_process(&wait_fail_id));
+        let mut late_stop_fut = std::pin::pin!(late_stop_session.stop_process(&late_stop_id));
         let noop_waker = std::task::Waker::noop();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
         assert!(late_stop_fut.as_mut().poll(&mut noop_cx).is_pending());
-        wait_fail_cmd.close_output();
-        let late_stop_err = tokio::time::timeout(Duration::from_secs(5), late_stop_fut)
+        late_stop_cmd.close_output();
+        tokio::time::timeout(Duration::from_secs(5), late_stop_fut)
             .await
-            .expect("timed out waiting for late stop after wait error")
-            .unwrap_err();
-        assert_eq!(late_stop_err.code, ErrorCode::Internal);
-        assert_eq!(wait_fail_cmd.kill_count(), 0);
+            .expect("timed out waiting for late stop during post-exit drain")
+            .unwrap();
+        assert_eq!(late_stop_cmd.kill_count(), 0);
         extra_engine
             .close_session(late_stop_session.id())
             .await
             .unwrap();
+
+        let reject_kill_session = extra_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let (reject_entered_rx, reject_release_tx, reject_ctrl) = extra_env.push_gated(Err(
+            EngineError::new(ErrorCode::Internal, "cleanup kill boom"),
+        ));
+        let reject_session_clone = Arc::clone(&reject_kill_session);
+        let reject_task = tokio::spawn(async move {
+            reject_session_clone
+                .exec_shell(ShellCommandRequest {
+                    command: "rejected spawn with failing cleanup kill".into(),
+                    cwd: None,
+                    include_in_context: false,
+                    timeout_ms: None,
+                })
+                .await
+        });
+        let _reject_cancel = tokio::time::timeout(Duration::from_secs(5), reject_entered_rx)
+            .await
+            .expect("timed out waiting for gated rejected spawn")
+            .unwrap();
+        extra_engine
+            .close_session(reject_kill_session.id())
+            .await
+            .unwrap();
+        let _ = reject_release_tx.send(());
+        let reject_err = wait_join("rejected spawn cleanup kill", reject_task)
+            .await
+            .unwrap_err();
+        assert_eq!(reject_err.code, ErrorCode::InvalidState);
+        assert_eq!(reject_ctrl.kill_count(), 1);
+        assert!(
+            reject_err
+                .details
+                .get("cleanup_kill_error")
+                .and_then(|value| value.as_str())
+                .is_some_and(|message| message.contains("cleanup kill boom"))
+        );
 
         let close_fail_session = extra_engine
             .create_session(CreateSessionRequest {
@@ -12319,6 +12561,27 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             })
             .await
             .unwrap();
+        let mut closing_stream = closing_session.subscribe(None).await.unwrap();
+        let mut phase1_fail_cmd = closing_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "phase 1 close kill failed",
+        )));
+        let phase1_fail_id = closing_session
+            .exec_shell(ShellCommandRequest {
+                command: "unkillable during close phase 1".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut closing_stream,
+            &phase1_fail_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        let closing_specs_before = closing_env.recorded_specs().len();
         let closing_cfg_session = Arc::clone(&closing_session);
         let closing_cfg_task = tokio::spawn(async move {
             closing_cfg_session
@@ -12333,6 +12596,14 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
         let noop_waker = std::task::Waker::noop();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
         assert!(close_fut.as_mut().poll(&mut noop_cx).is_pending());
+        phase1_fail_cmd.wait_kill_called().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !closing_session.list_processes().await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for phase 1 close task to finish closing");
         let rejected_during_close = closing_session
             .exec_shell(ShellCommandRequest {
                 command: "launch during closing".into(),
@@ -12343,12 +12614,14 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             .await
             .unwrap_err();
         assert_eq!(rejected_during_close.code, ErrorCode::InvalidState);
-        assert!(closing_env.recorded_specs().is_empty());
+        assert_eq!(closing_env.recorded_specs().len(), closing_specs_before);
         let _ = closing_release_tx.send(());
         let _ = wait_join("configure releasing writer", closing_cfg_task).await;
-        tokio::time::timeout(Duration::from_secs(5), close_fut)
+        let phase1_close_err = tokio::time::timeout(Duration::from_secs(5), close_fut)
             .await
             .expect("timed out waiting for close_session after writer release")
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(phase1_close_err.code, ErrorCode::Internal);
+        assert_eq!(phase1_fail_cmd.kill_count(), 1);
     });
 }

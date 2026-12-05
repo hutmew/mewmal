@@ -134,7 +134,7 @@ EngineError {
 
 | Port Trait | 責務 | 設計上のポイント |
 | --- | --- | --- |
-| `ExecutionEnvironment` | FS 操作（読取・書込・一覧・メタデータ）とコマンド実行・出力ストリーム・プロセス停止 | エンジン本体（認証・セッション永続化）とワークスペース実行を分離。既定はホスト実行とし、将来のサンドボックス・コンテナ・リモート実行へ差し替え可能にする |
+| `ExecutionEnvironment` | FS 操作（読取・書込・一覧・メタデータ）とコマンド実行・出力ストリーム・プロセス停止 | エンジン本体（認証・セッション永続化）とワークスペース実行を分離。既定はホスト実行とし、将来のサンドボックス・コンテナ・リモート実行へ差し替え可能にする。`CommandHandle::wait` は `kill` 試行を跨いで再呼び出ししても同一プロセスの終了を観測できるキャンセル安全な契約とする |
 | `Tool` / `ToolProvider` | スキーマ定義、動的 `instructions`、引数検証と承認プレビュー生成（`prepare`）、排他ロックキー返却、実行（`execute`） | Built-in（FS / Bash / Web / AskUser）、MCP、Subagent、クライアント側カスタムツールを同一配列で扱う |
 | `ApprovalPolicy` | ツール呼び出しに対する `Allow` / `Deny` / `AskInteraction` 判定 | Manual・AlwaysApprove・AlwaysDeny・ルールベース・Jev 自動判定を差し替え可能にする |
 | `ApiAdapter` | `PreparedRequest` から各 LLM API へのリクエスト変換、SSE 復元、usage 正規化、不透明 `ProviderState` の再送判定 | API 形式追加時にコアの会話ループ・永続化・UI アダプタを変更しない |

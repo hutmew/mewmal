@@ -220,12 +220,13 @@ struct ActiveProcess {
     cancel: CancellationToken,
     stop_tx: mpsc::UnboundedSender<oneshot::Sender<Result<()>>>,
     close_tx: watch::Sender<bool>,
-    task: JoinHandle<Result<()>>,
+    task: Option<JoinHandle<Result<()>>>,
 }
 
 #[derive(Default)]
 pub(super) struct ProcessRegistry {
     entries: Vec<ActiveProcess>,
+    closing_tasks: Vec<JoinHandle<Result<()>>>,
 }
 
 impl ProcessRegistry {
@@ -287,8 +288,8 @@ impl ProcessRegistry {
         Some(rx)
     }
 
-    pub(super) fn signal_close_all(&self) {
-        for entry in &self.entries {
+    pub(super) fn signal_close_all(&mut self) {
+        for entry in &mut self.entries {
             entry.close_tx.send_if_modified(|closing| {
                 if !*closing {
                     *closing = true;
@@ -298,12 +299,21 @@ impl ProcessRegistry {
                 }
             });
             entry.cancel.cancel();
+            if let Some(task) = entry.task.take() {
+                self.closing_tasks.push(task);
+            }
         }
     }
 
     pub(super) fn drain_for_close(&mut self) -> Vec<JoinHandle<Result<()>>> {
         self.signal_close_all();
-        self.entries.drain(..).map(|entry| entry.task).collect()
+        let mut tasks = std::mem::take(&mut self.closing_tasks);
+        for entry in self.entries.drain(..) {
+            if let Some(task) = entry.task {
+                tasks.push(task);
+            }
+        }
+        tasks
     }
 }
 
@@ -436,7 +446,7 @@ enum LoopOutcome {
 enum FinalOutcome {
     Stopped,
     TimedOut,
-    Exited(Result<ExecExitStatus>),
+    Exited(ExecExitStatus),
 }
 
 enum DrainStep {
@@ -609,37 +619,15 @@ async fn drain_remaining_output(
     false
 }
 
-fn map_exit_result(
-    wait_result: Result<ExecExitStatus>,
-) -> (ProcessStatus, ToolStatus, Option<i32>, Option<EngineError>) {
-    match wait_result {
-        Ok(status) => {
-            if status.timed_out {
-                (
-                    ProcessStatus::TimedOut,
-                    ToolStatus::TimedOut,
-                    status.code,
-                    None,
-                )
-            } else if status.interrupted {
-                (
-                    ProcessStatus::Stopped,
-                    ToolStatus::Interrupted,
-                    status.code,
-                    None,
-                )
-            } else if status.success() {
-                (
-                    ProcessStatus::Succeeded,
-                    ToolStatus::Succeeded,
-                    status.code,
-                    None,
-                )
-            } else {
-                (ProcessStatus::Failed, ToolStatus::Failed, status.code, None)
-            }
-        }
-        Err(err) => (ProcessStatus::Unknown, ToolStatus::Failed, None, Some(err)),
+fn map_exit_status(status: ExecExitStatus) -> (ProcessStatus, ToolStatus, Option<i32>) {
+    if status.timed_out {
+        (ProcessStatus::TimedOut, ToolStatus::TimedOut, status.code)
+    } else if status.interrupted {
+        (ProcessStatus::Stopped, ToolStatus::Interrupted, status.code)
+    } else if status.success() {
+        (ProcessStatus::Succeeded, ToolStatus::Succeeded, status.code)
+    } else {
+        (ProcessStatus::Failed, ToolStatus::Failed, status.code)
     }
 }
 
@@ -670,10 +658,11 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
             .checked_add(Duration::from_millis(ms))
             .map(|deadline| Box::pin(tokio::time::sleep_until(deadline)))
     });
+    let mut wait_failed = false;
 
     let final_outcome = loop {
         let outcome = {
-            let mut wait_fut = pin!(handle.wait());
+            let mut wait_fut = (!wait_failed).then(|| handle.wait());
             loop {
                 if is_session_closing(&mut close_rx) {
                     break LoopOutcome::Closing;
@@ -692,7 +681,9 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
                         {
                             return Poll::Ready(RunStep::TimedOut);
                         }
-                        if let Poll::Ready(wait_result) = wait_fut.as_mut().poll(cx) {
+                        if let Some(wait_fut) = wait_fut.as_mut()
+                            && let Poll::Ready(wait_result) = wait_fut.as_mut().poll(cx)
+                        {
                             return Poll::Ready(RunStep::Exited(wait_result));
                         }
                         if let Some(stream) = output_stream.as_mut()
@@ -830,7 +821,28 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
                     }
                 }
             }
-            LoopOutcome::Exited(wait_result) => break FinalOutcome::Exited(wait_result),
+            LoopOutcome::Exited(Ok(status)) => break FinalOutcome::Exited(status),
+            LoopOutcome::Exited(Err(err)) => {
+                wait_failed = true;
+                if !is_session_closing(&mut close_rx) {
+                    let mut core = inner.core.lock().unwrap_or_else(|e| e.into_inner());
+                    if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                        let now = inner.deps.clock.now_ms();
+                        if let Some(snapshot) = core
+                            .processes
+                            .update_status(&execution_id, ProcessStatus::Unknown)
+                        {
+                            core.events.emit(
+                                Some(inner.id),
+                                now,
+                                EngineEvent::ProcessUpdated { snapshot },
+                            );
+                        }
+                        core.events
+                            .emit(Some(inner.id), now, EngineEvent::Warning { error: err });
+                    }
+                }
+            }
         }
     };
 
@@ -846,54 +858,22 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
         .await
     {
         drop(output_stream);
-        let close_res = match &final_outcome {
-            FinalOutcome::Exited(Err(_)) => {
-                cancel.cancel();
-                handle.kill().await
-            }
-            _ => Ok(()),
-        };
         return finish_closing(
             &inner,
             &execution_id,
             &mut exit_guard,
             &mut stop_rx,
             &mut stop_waiters,
-            close_res,
+            Ok(()),
         );
     }
 
     drop(output_stream);
 
-    let (proc_status, tool_status, exit_code, warning_err, waiter_result) = match final_outcome {
-        FinalOutcome::Stopped => (
-            ProcessStatus::Stopped,
-            ToolStatus::Interrupted,
-            None,
-            None,
-            Ok(()),
-        ),
-        FinalOutcome::TimedOut => (
-            ProcessStatus::TimedOut,
-            ToolStatus::TimedOut,
-            None,
-            None,
-            Ok(()),
-        ),
-        FinalOutcome::Exited(wait_result) => {
-            let (proc_status, tool_status, exit_code, warning_err) = map_exit_result(wait_result);
-            let waiter_result = match &warning_err {
-                Some(err) => Err(err.clone()),
-                None => Ok(()),
-            };
-            (
-                proc_status,
-                tool_status,
-                exit_code,
-                warning_err,
-                waiter_result,
-            )
-        }
+    let (proc_status, tool_status, exit_code) = match final_outcome {
+        FinalOutcome::Stopped => (ProcessStatus::Stopped, ToolStatus::Interrupted, None),
+        FinalOutcome::TimedOut => (ProcessStatus::TimedOut, ToolStatus::TimedOut, None),
+        FinalOutcome::Exited(status) => map_exit_status(status),
     };
 
     let finished_at_ms = inner.deps.clock.now_ms();
@@ -919,7 +899,7 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
         if matches!(core.lifecycle, TurnLifecycle::Closed) {
             drop(core);
             drain_pending_stop_waiters(&mut stop_rx, &mut stop_waiters);
-            notify_stop_waiters(&mut stop_waiters, &waiter_result);
+            notify_stop_waiters(&mut stop_waiters, &Ok(()));
             return Ok(());
         }
         core.events.emit(
@@ -929,13 +909,6 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
                 snapshot: terminal_snapshot,
             },
         );
-        if let Some(error) = warning_err {
-            core.events.emit(
-                Some(inner.id),
-                finished_at_ms,
-                EngineEvent::Warning { error },
-            );
-        }
         core.history_epoch == started_epoch
     };
 
@@ -1003,7 +976,7 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
     }
 
     drain_pending_stop_waiters(&mut stop_rx, &mut stop_waiters);
-    notify_stop_waiters(&mut stop_waiters, &waiter_result);
+    notify_stop_waiters(&mut stop_waiters, &Ok(()));
     Ok(())
 }
 
@@ -1109,7 +1082,7 @@ impl SessionRuntime {
                     cancel: cancel.clone(),
                     stop_tx,
                     close_tx,
-                    task,
+                    task: Some(task),
                 });
                 core.events.emit(
                     Some(self.inner.id),
@@ -1125,22 +1098,35 @@ impl SessionRuntime {
         if let Some(rejection) = rejected {
             cancel.cancel();
             spawn_guard.disarm();
-            match rejection {
-                PostSpawnReject::Closed(mut handle) => {
-                    let _ = handle.kill().await;
-                    return Err(EngineError::new(
-                        ErrorCode::InvalidState,
-                        "session is closed",
-                    ));
-                }
-                PostSpawnReject::ReadOnly(mut handle) => {
-                    let _ = handle.kill().await;
-                    return Err(EngineError::new(
+            let (mut handle, mut err, emit_warning) = match rejection {
+                PostSpawnReject::Closed(handle) => (
+                    handle,
+                    EngineError::new(ErrorCode::InvalidState, "session is closed"),
+                    false,
+                ),
+                PostSpawnReject::ReadOnly(handle) => (
+                    handle,
+                    EngineError::new(
                         ErrorCode::PermissionDenied,
                         "cannot execute shell commands in a read-only session",
-                    ));
+                    ),
+                    true,
+                ),
+            };
+            if let Err(kill_err) = handle.kill().await {
+                err = err.with_detail("cleanup_kill_error", kill_err.to_string());
+                if emit_warning {
+                    let mut core = self.inner.core.lock().unwrap_or_else(|e| e.into_inner());
+                    if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                        core.events.emit(
+                            Some(self.inner.id),
+                            self.inner.deps.clock.now_ms(),
+                            EngineEvent::Warning { error: kill_err },
+                        );
+                    }
                 }
             }
+            return Err(err);
         }
 
         Ok(execution_id)
