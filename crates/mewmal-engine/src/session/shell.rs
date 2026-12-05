@@ -27,6 +27,8 @@ const MAX_SHELL_OUTPUT_EVENT_BYTES: usize = 16_384;
 const TRUNCATED_OUTPUT_PREFIX: &str = "...[output truncated]\n";
 const POST_EXIT_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const CLOSE_PROCESS_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const INITIAL_WAIT_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_WAIT_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Utf8ChunkDecoder {
@@ -262,6 +264,9 @@ impl ProcessRegistry {
             .entries
             .iter_mut()
             .find(|entry| entry.snapshot.execution_id == *execution_id)?;
+        if entry.snapshot.status == status {
+            return None;
+        }
         entry.snapshot.status = status;
         Some(entry.snapshot.clone())
     }
@@ -440,7 +445,19 @@ enum LoopOutcome {
     Closing,
     UserStop,
     TimedOut,
+    RetryWait,
     Exited(Result<ExecExitStatus>),
+}
+
+enum WaitState {
+    Observing {
+        next_backoff: Duration,
+    },
+    RetryBackoff {
+        sleep: Pin<Box<tokio::time::Sleep>>,
+        next_backoff: Duration,
+    },
+    Failed,
 }
 
 enum FinalOutcome {
@@ -459,6 +476,7 @@ enum RunStep {
     CloseChanged(std::result::Result<(), watch::error::RecvError>),
     StopRequested(Option<oneshot::Sender<Result<()>>>),
     TimedOut,
+    RetryWait,
     Exited(Result<ExecExitStatus>),
     Chunk(Option<CommandOutputChunk>),
 }
@@ -658,11 +676,14 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
             .checked_add(Duration::from_millis(ms))
             .map(|deadline| Box::pin(tokio::time::sleep_until(deadline)))
     });
-    let mut wait_failed = false;
+    let mut wait_state = WaitState::Observing {
+        next_backoff: INITIAL_WAIT_RETRY_BACKOFF,
+    };
 
     let final_outcome = loop {
         let outcome = {
-            let mut wait_fut = (!wait_failed).then(|| handle.wait());
+            let mut wait_fut =
+                matches!(wait_state, WaitState::Observing { .. }).then(|| handle.wait());
             loop {
                 if is_session_closing(&mut close_rx) {
                     break LoopOutcome::Closing;
@@ -685,6 +706,11 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
                             && let Poll::Ready(wait_result) = wait_fut.as_mut().poll(cx)
                         {
                             return Poll::Ready(RunStep::Exited(wait_result));
+                        }
+                        if let WaitState::RetryBackoff { sleep, .. } = &mut wait_state
+                            && sleep.as_mut().poll(cx).is_ready()
+                        {
+                            return Poll::Ready(RunStep::RetryWait);
                         }
                         if let Some(stream) = output_stream.as_mut()
                             && let Poll::Ready(chunk) = stream.as_mut().poll_next(cx)
@@ -709,6 +735,7 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
                     }
                     RunStep::StopRequested(None) => break LoopOutcome::Closing,
                     RunStep::TimedOut => break LoopOutcome::TimedOut,
+                    RunStep::RetryWait => break LoopOutcome::RetryWait,
                     RunStep::Exited(wait_result) => break LoopOutcome::Exited(wait_result),
                     RunStep::Chunk(Some(chunk)) => {
                         handle_decoded_output(
@@ -821,9 +848,29 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
                     }
                 }
             }
+            LoopOutcome::RetryWait => {
+                if let WaitState::RetryBackoff { next_backoff, .. } = wait_state {
+                    wait_state = WaitState::Observing { next_backoff };
+                }
+            }
             LoopOutcome::Exited(Ok(status)) => break FinalOutcome::Exited(status),
             LoopOutcome::Exited(Err(err)) => {
-                wait_failed = true;
+                let current_backoff = match wait_state {
+                    WaitState::Observing { next_backoff } => next_backoff,
+                    WaitState::RetryBackoff { next_backoff, .. } => next_backoff,
+                    WaitState::Failed => MAX_WAIT_RETRY_BACKOFF,
+                };
+                wait_state = if err.retryable {
+                    let next_backoff = current_backoff
+                        .saturating_mul(2)
+                        .min(MAX_WAIT_RETRY_BACKOFF);
+                    WaitState::RetryBackoff {
+                        sleep: Box::pin(tokio::time::sleep(current_backoff)),
+                        next_backoff,
+                    }
+                } else {
+                    WaitState::Failed
+                };
                 if !is_session_closing(&mut close_rx) {
                     let mut core = inner.core.lock().unwrap_or_else(|e| e.into_inner());
                     if !matches!(core.lifecycle, TurnLifecycle::Closed) {

@@ -47,6 +47,15 @@ fn block_on<F: Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
+fn block_on_paused<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
 async fn wait_signal(label: &str, rx: oneshot::Receiver<()>) {
     tokio::time::timeout(Duration::from_secs(5), rx)
         .await
@@ -10344,8 +10353,9 @@ impl futures_core::Stream for ChannelOutputStream {
 
 struct CommandController {
     output_tx: Option<mpsc::UnboundedSender<CommandOutputChunk>>,
-    exit_tx: Option<oneshot::Sender<Result<ExecExitStatus>>>,
-    wait_returned_rx: Option<oneshot::Receiver<()>>,
+    exit_tx: mpsc::UnboundedSender<Result<ExecExitStatus>>,
+    wait_entered_rx: mpsc::UnboundedReceiver<()>,
+    wait_returned_rx: mpsc::UnboundedReceiver<()>,
     kill_called_rx: Option<oneshot::Receiver<()>>,
     kill_count: Arc<AtomicUsize>,
     spawn_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -10369,15 +10379,21 @@ impl CommandController {
     }
 
     fn finish(&mut self, result: Result<ExecExitStatus>) {
-        if let Some(tx) = self.exit_tx.take() {
-            let _ = tx.send(result);
-        }
+        let _ = self.exit_tx.send(result);
+    }
+
+    async fn wait_entered(&mut self) {
+        tokio::time::timeout(Duration::from_secs(5), self.wait_entered_rx.recv())
+            .await
+            .expect("timed out waiting for command wait entry")
+            .expect("wait_entered channel closed");
     }
 
     async fn wait_returned(&mut self) {
-        if let Some(rx) = self.wait_returned_rx.take() {
-            wait_signal("command wait returned", rx).await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), self.wait_returned_rx.recv())
+            .await
+            .expect("timed out waiting for command wait return")
+            .expect("wait_returned channel closed");
     }
 
     async fn wait_kill_called(&mut self) {
@@ -10401,11 +10417,13 @@ impl CommandController {
 
 struct ControlledCommandHandle {
     output_rx: Option<mpsc::UnboundedReceiver<CommandOutputChunk>>,
-    exit_rx: Option<oneshot::Receiver<Result<ExecExitStatus>>>,
-    wait_returned_tx: Option<oneshot::Sender<()>>,
+    exit_rx: mpsc::UnboundedReceiver<Result<ExecExitStatus>>,
+    wait_entered_tx: mpsc::UnboundedSender<()>,
+    wait_returned_tx: mpsc::UnboundedSender<()>,
     kill_results: VecDeque<Result<()>>,
     default_kill_result: Result<()>,
     kill_called_tx: Option<oneshot::Sender<()>>,
+    kill_release_rx: Option<oneshot::Receiver<()>>,
     kill_count: Arc<AtomicUsize>,
     spawn_cancel_slot: Arc<Mutex<Option<CancellationToken>>>,
 }
@@ -10419,20 +10437,11 @@ impl CommandHandle for ControlledCommandHandle {
     }
 
     async fn wait(&mut self) -> Result<ExecExitStatus> {
-        let Some(rx) = self.exit_rx.as_mut() else {
+        let _ = self.wait_entered_tx.send(());
+        let Some(result) = self.exit_rx.recv().await else {
             return std::future::pending().await;
         };
-        let result = match rx.await {
-            Ok(result) => result,
-            Err(_) => {
-                self.exit_rx = None;
-                return std::future::pending().await;
-            }
-        };
-        self.exit_rx = None;
-        if let Some(tx) = self.wait_returned_tx.take() {
-            let _ = tx.send(());
-        }
+        let _ = self.wait_returned_tx.send(());
         result
     }
 
@@ -10440,6 +10449,9 @@ impl CommandHandle for ControlledCommandHandle {
         self.kill_count.fetch_add(1, Ordering::SeqCst);
         if let Some(tx) = self.kill_called_tx.take() {
             let _ = tx.send(());
+        }
+        if let Some(rx) = self.kill_release_rx.take() {
+            let _ = rx.await;
         }
         self.kill_results
             .pop_front()
@@ -10474,30 +10486,48 @@ impl FakeCommandRunner {
         default_kill_result: Result<()>,
     ) -> (ControlledCommandHandle, CommandController) {
         let (output_tx, output_rx) = mpsc::unbounded_channel();
-        let (exit_tx, exit_rx) = oneshot::channel();
-        let (wait_returned_tx, wait_returned_rx) = oneshot::channel();
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+        let (wait_entered_tx, wait_entered_rx) = mpsc::unbounded_channel();
+        let (wait_returned_tx, wait_returned_rx) = mpsc::unbounded_channel();
         let (kill_called_tx, kill_called_rx) = oneshot::channel();
         let kill_count = Arc::new(AtomicUsize::new(0));
         let spawn_cancel = Arc::new(Mutex::new(None));
         let handle = ControlledCommandHandle {
             output_rx: Some(output_rx),
-            exit_rx: Some(exit_rx),
-            wait_returned_tx: Some(wait_returned_tx),
+            exit_rx,
+            wait_entered_tx,
+            wait_returned_tx,
             kill_results: kill_results.into(),
             default_kill_result,
             kill_called_tx: Some(kill_called_tx),
+            kill_release_rx: None,
             kill_count: Arc::clone(&kill_count),
             spawn_cancel_slot: Arc::clone(&spawn_cancel),
         };
         let controller = CommandController {
             output_tx: Some(output_tx),
-            exit_tx: Some(exit_tx),
-            wait_returned_rx: Some(wait_returned_rx),
+            exit_tx,
+            wait_entered_rx,
+            wait_returned_rx,
             kill_called_rx: Some(kill_called_rx),
             kill_count,
             spawn_cancel,
         };
         (handle, controller)
+    }
+
+    fn push_ready_gated_kill(
+        &self,
+        kill_result: Result<()>,
+    ) -> (CommandController, oneshot::Sender<()>) {
+        let (mut handle, controller) = Self::make_handle_pair(Vec::new(), kill_result);
+        let (release_tx, release_rx) = oneshot::channel();
+        handle.kill_release_rx = Some(release_rx);
+        self.plans
+            .lock()
+            .unwrap()
+            .push_back(FakeSpawnPlan::Ready(handle));
+        (controller, release_tx)
     }
 
     fn push_ready(&self, kill_result: Result<()>) -> CommandController {
@@ -10592,6 +10622,13 @@ impl FakeExecutionEnvironment {
 
     fn push_ready(&self, kill_result: Result<()>) -> CommandController {
         self.runner.push_ready(kill_result)
+    }
+
+    fn push_ready_gated_kill(
+        &self,
+        kill_result: Result<()>,
+    ) -> (CommandController, oneshot::Sender<()>) {
+        self.runner.push_ready_gated_kill(kill_result)
     }
 
     fn push_ready_kills(
@@ -12251,6 +12288,7 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             ProcessStatus::Running,
         )
         .await;
+        natural_after_fail_cmd.wait_entered().await;
         let first_stop_err = natural_after_fail_session
             .stop_process(&natural_after_fail_id)
             .await
@@ -12402,66 +12440,6 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             .unwrap_err();
         assert_eq!(wait_fail_close_err.code, ErrorCode::Internal);
         assert_eq!(wait_fail_close_cmd.kill_count(), 1);
-
-        let late_stop_session = extra_engine
-            .create_session(CreateSessionRequest {
-                cwd: PathBuf::from("/workspace"),
-                config: SessionConfig::default(),
-            })
-            .await
-            .unwrap();
-        let mut late_stop_stream = late_stop_session.subscribe(None).await.unwrap();
-        let mut late_stop_cmd = extra_env.push_ready(Ok(()));
-        let late_stop_id = late_stop_session
-            .exec_shell(ShellCommandRequest {
-                command: "exits before late stop during drain".into(),
-                cwd: None,
-                include_in_context: false,
-                timeout_ms: None,
-            })
-            .await
-            .unwrap();
-        let _ = collect_until_process_status(
-            &mut late_stop_stream,
-            &late_stop_id,
-            ProcessStatus::Running,
-        )
-        .await;
-        late_stop_cmd.finish(Ok(ExecExitStatus {
-            code: Some(0),
-            interrupted: false,
-            timed_out: false,
-        }));
-        late_stop_cmd.wait_returned().await;
-        late_stop_cmd.send_bytes(OutputStreamKind::Stdout, b"draining");
-        loop {
-            let envelope = next_event(&mut late_stop_stream)
-                .await
-                .expect("expected ShellOutput during post-exit drain");
-            if matches!(
-                envelope.event,
-                EngineEvent::ShellOutput {
-                    ref execution_id,
-                    ref output,
-                } if *execution_id == late_stop_id && output == "draining"
-            ) {
-                break;
-            }
-        }
-        let mut late_stop_fut = std::pin::pin!(late_stop_session.stop_process(&late_stop_id));
-        let noop_waker = std::task::Waker::noop();
-        let mut noop_cx = std::task::Context::from_waker(noop_waker);
-        assert!(late_stop_fut.as_mut().poll(&mut noop_cx).is_pending());
-        late_stop_cmd.close_output();
-        tokio::time::timeout(Duration::from_secs(5), late_stop_fut)
-            .await
-            .expect("timed out waiting for late stop during post-exit drain")
-            .unwrap();
-        assert_eq!(late_stop_cmd.kill_count(), 0);
-        extra_engine
-            .close_session(late_stop_session.id())
-            .await
-            .unwrap();
 
         let reject_kill_session = extra_engine
             .create_session(CreateSessionRequest {
@@ -12623,5 +12601,383 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             .unwrap_err();
         assert_eq!(phase1_close_err.code, ErrorCode::Internal);
         assert_eq!(phase1_fail_cmd.kill_count(), 1);
+    });
+}
+
+#[test]
+fn late_stop_during_post_exit_drain_and_retryable_wait_backoff_are_deterministic() {
+    block_on_paused(async {
+        let env = Arc::new(FakeExecutionEnvironment::new());
+        let engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_clock(Arc::new(StepClock::new(10_000)))
+            .with_execution_environment(Arc::clone(&env) as _)
+            .build()
+            .unwrap();
+
+        let late_stop_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut late_stop_stream = late_stop_session.subscribe(None).await.unwrap();
+        let mut late_stop_cmd = env.push_ready(Ok(()));
+        let late_stop_id = late_stop_session
+            .exec_shell(ShellCommandRequest {
+                command: "exits before late stop during drain".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut late_stop_stream,
+            &late_stop_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        late_stop_cmd.wait_entered().await;
+        late_stop_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        late_stop_cmd.wait_returned().await;
+        late_stop_cmd.send_bytes(OutputStreamKind::Stdout, b"draining");
+        loop {
+            let envelope = next_event(&mut late_stop_stream)
+                .await
+                .expect("expected ShellOutput during post-exit drain");
+            if matches!(
+                envelope.event,
+                EngineEvent::ShellOutput {
+                    ref execution_id,
+                    ref output,
+                } if *execution_id == late_stop_id && output == "draining"
+            ) {
+                break;
+            }
+        }
+        let mut late_stop_fut = std::pin::pin!(late_stop_session.stop_process(&late_stop_id));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(late_stop_fut.as_mut().poll(&mut noop_cx).is_pending());
+        late_stop_cmd.close_output();
+        tokio::time::timeout(Duration::from_secs(5), late_stop_fut)
+            .await
+            .expect("timed out waiting for late stop during post-exit drain")
+            .unwrap();
+        assert_eq!(late_stop_cmd.kill_count(), 0);
+        engine.close_session(late_stop_session.id()).await.unwrap();
+
+        let retry_session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut retry_stream = retry_session.subscribe(None).await.unwrap();
+        let mut retry_cmd = env.push_ready(Ok(()));
+        let retry_id = retry_session
+            .exec_shell(ShellCommandRequest {
+                command: "transient wait failure recovers".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(&mut retry_stream, &retry_id, ProcessStatus::Running)
+            .await;
+        retry_cmd.wait_entered().await;
+        retry_cmd.finish(Err(EngineError::new(
+            ErrorCode::Internal,
+            "transient wait error",
+        )
+        .retryable(true)));
+        retry_cmd.wait_returned().await;
+        let mut saw_unknown = false;
+        let mut saw_warning = false;
+        while !(saw_unknown && saw_warning) {
+            let envelope = next_event(&mut retry_stream)
+                .await
+                .expect("expected Unknown status and warning on retryable wait error");
+            match envelope.event {
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == retry_id
+                        && snapshot.status == ProcessStatus::Unknown =>
+                {
+                    saw_unknown = true;
+                }
+                EngineEvent::Warning { error } if error.code == ErrorCode::Internal => {
+                    saw_warning = true;
+                }
+                _ => {}
+            }
+        }
+        let listed_unknown = retry_session.list_processes().await.unwrap();
+        assert_eq!(listed_unknown.len(), 1);
+        assert_eq!(listed_unknown[0].status, ProcessStatus::Unknown);
+
+        retry_cmd.close_output();
+        retry_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let (retry_events, retry_exec) =
+            collect_until_shell_finished(&mut retry_stream, &retry_id).await;
+        assert!(retry_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == retry_id
+                        && snapshot.status == ProcessStatus::Succeeded
+            )
+        }));
+        assert_eq!(retry_exec.status, ToolStatus::Succeeded);
+        assert_eq!(retry_exec.exit_code, Some(0));
+        assert_eq!(retry_cmd.kill_count(), 0);
+        assert!(retry_session.list_processes().await.unwrap().is_empty());
+        engine.close_session(retry_session.id()).await.unwrap();
+    });
+}
+
+#[test]
+fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_on_retry() {
+    block_on(async {
+        struct GatedFlushWriter {
+            inner: Box<dyn SessionWriter>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+            flushed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SessionWriter for GatedFlushWriter {
+            fn header(&self) -> &SessionHeader {
+                self.inner.header()
+            }
+
+            fn metadata(&self) -> &SessionMetadata {
+                self.inner.metadata()
+            }
+
+            fn records(&self) -> &[Record] {
+                self.inner.records()
+            }
+
+            async fn append(&mut self, record: Record) -> Result<()> {
+                self.inner.append(record).await
+            }
+
+            async fn replace(
+                &mut self,
+                records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<ReplacementResult> {
+                self.inner.replace(records, metadata).await
+            }
+
+            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
+                self.inner.update_metadata(metadata).await
+            }
+
+            async fn flush(&mut self) -> Result<()> {
+                let entered = self.entered.lock().unwrap().take();
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                let release = self.release.lock().unwrap().take();
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                let res = self.inner.flush().await;
+                self.flushed.store(true, Ordering::SeqCst);
+                res
+            }
+        }
+
+        struct GatedFlushStore {
+            inner: Arc<InMemorySessionStore>,
+            entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+            flushed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SessionStore for GatedFlushStore {
+            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+                Ok(Box::new(GatedFlushWriter {
+                    inner: self.inner.create(header).await?,
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                    flushed: Arc::clone(&self.flushed),
+                }))
+            }
+
+            async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
+                self.inner.open(session_id).await
+            }
+
+            async fn list(&self, filter: SessionFilter) -> Result<Vec<SessionSummary>> {
+                self.inner.list(filter).await
+            }
+
+            async fn delete(&self, session_id: SessionId) -> Result<bool> {
+                self.inner.delete(session_id).await
+            }
+        }
+
+        let (flush_entered_tx, flush_entered_rx) = oneshot::channel();
+        let (flush_release_tx, flush_release_rx) = oneshot::channel();
+        let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flush_env = Arc::new(FakeExecutionEnvironment::new());
+        let flush_engine = EngineBuilder::new(Arc::new(GatedFlushStore {
+            inner: Arc::new(InMemorySessionStore::default()),
+            entered: Arc::new(Mutex::new(Some(flush_entered_tx))),
+            release: Arc::new(Mutex::new(Some(flush_release_rx))),
+            flushed: Arc::clone(&flushed),
+        }))
+        .with_clock(Arc::new(StepClock::new(11_000)))
+        .with_execution_environment(Arc::clone(&flush_env) as _)
+        .build()
+        .unwrap();
+
+        let flush_session = flush_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut flush_stream = flush_session.subscribe(None).await.unwrap();
+        let flush_cmd = flush_env.push_ready(Err(EngineError::new(
+            ErrorCode::Internal,
+            "kill failed after dropped flush",
+        )));
+        let flush_proc_id = flush_session
+            .exec_shell(ShellCommandRequest {
+                command: "unkillable during dropped flush".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut flush_stream, &flush_proc_id, ProcessStatus::Running)
+                .await;
+
+        {
+            let mut close_fut_1 = std::pin::pin!(flush_engine.close_session(flush_session.id()));
+            let mut flush_entered_rx = flush_entered_rx;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(res) = Pin::new(&mut flush_entered_rx).poll(cx) {
+                        return std::task::Poll::Ready(Ok(res));
+                    }
+                    if let std::task::Poll::Ready(close_res) = close_fut_1.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(Err(close_res));
+                    }
+                    std::task::Poll::Pending
+                }),
+            )
+            .await
+            .expect("timed out waiting for flush entry")
+            .expect("close_session resolved before flush entered")
+            .unwrap();
+        }
+
+        assert_eq!(
+            flush_engine
+                .get_session(flush_session.id())
+                .await
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::NotFound
+        );
+        let mut close_fut_2 = std::pin::pin!(flush_engine.close_session(flush_session.id()));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(close_fut_2.as_mut().poll(&mut noop_cx).is_pending());
+        assert!(!flushed.load(Ordering::SeqCst));
+
+        let _ = flush_release_tx.send(());
+        let retry_err = tokio::time::timeout(Duration::from_secs(5), close_fut_2)
+            .await
+            .expect("timed out waiting for retried close after flush drop")
+            .unwrap_err();
+        assert_eq!(retry_err.code, ErrorCode::Internal);
+        assert!(flushed.load(Ordering::SeqCst));
+        assert_eq!(flush_cmd.kill_count(), 1);
+
+        let proc_env = Arc::new(FakeExecutionEnvironment::new());
+        let proc_engine = EngineBuilder::new(Arc::new(InMemorySessionStore::default()))
+            .with_clock(Arc::new(StepClock::new(12_000)))
+            .with_execution_environment(Arc::clone(&proc_env) as _)
+            .build()
+            .unwrap();
+        let proc_session = proc_engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig::default(),
+            })
+            .await
+            .unwrap();
+        let mut proc_stream = proc_session.subscribe(None).await.unwrap();
+        let (mut proc_cmd, kill_release_tx) = proc_env.push_ready_gated_kill(Err(
+            EngineError::new(ErrorCode::Internal, "kill failed after dropped close"),
+        ));
+        let proc_id = proc_session
+            .exec_shell(ShellCommandRequest {
+                command: "slow kill during dropped close".into(),
+                cwd: None,
+                include_in_context: false,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ =
+            collect_until_process_status(&mut proc_stream, &proc_id, ProcessStatus::Running).await;
+
+        {
+            let mut close_fut_1 = std::pin::pin!(proc_engine.close_session(proc_session.id()));
+            let mut kill_called = std::pin::pin!(proc_cmd.wait_kill_called());
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| {
+                    if kill_called.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    if let std::task::Poll::Ready(close_res) = close_fut_1.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(Err(close_res));
+                    }
+                    std::task::Poll::Pending
+                }),
+            )
+            .await
+            .expect("timed out waiting for process kill during close")
+            .expect("close_session resolved before process kill completed");
+        }
+
+        let mut close_fut_2 = std::pin::pin!(proc_engine.close_session(proc_session.id()));
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(close_fut_2.as_mut().poll(&mut noop_cx).is_pending());
+
+        let _ = kill_release_tx.send(());
+        let retry_proc_err = tokio::time::timeout(Duration::from_secs(5), close_fut_2)
+            .await
+            .expect("timed out waiting for retried close after process kill release")
+            .unwrap_err();
+        assert_eq!(retry_proc_err.code, ErrorCode::Internal);
+        assert_eq!(proc_cmd.kill_count(), 1);
     });
 }

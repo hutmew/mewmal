@@ -402,10 +402,15 @@ impl Engine for DefaultEngine {
 
     async fn resume_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
         let _op_guard = self.session_ops.lock(session_id).await;
-        {
+        let existing = {
             let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-            if let Some(existing) = sessions.get(&session_id) {
-                return Ok(Arc::clone(existing) as Arc<dyn SessionHandle>);
+            sessions.get(&session_id).cloned()
+        };
+        if let Some(existing) = existing {
+            if let Some(mut rx) = existing.close_completion() {
+                let _ = rx.wait_for(Option::is_some).await;
+            } else {
+                return Ok(existing as Arc<dyn SessionHandle>);
             }
         }
         self.reject_incomplete_session(session_id).await?;
@@ -439,10 +444,13 @@ impl Engine for DefaultEngine {
     }
 
     async fn get_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
-        let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-        sessions
-            .get(&session_id)
-            .map(|runtime| Arc::clone(runtime) as Arc<dyn SessionHandle>)
+        let runtime = {
+            let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+            sessions.get(&session_id).cloned()
+        };
+        runtime
+            .filter(|runtime| runtime.close_completion().is_none())
+            .map(|runtime| runtime as Arc<dyn SessionHandle>)
             .ok_or_else(|| {
                 EngineError::new(ErrorCode::NotFound, "session is not active")
                     .with_detail("session_id", session_id.to_string())
@@ -584,9 +592,10 @@ impl Engine for DefaultEngine {
                     .with_detail("session_id", session_id.to_string())
             })?;
             let instance_id = runtime.instance_id();
+            let sessions = Arc::clone(&self.sessions);
             runtime
-                .close_state_and_writer(|| {
-                    let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+                .close_state_and_writer(move || {
+                    let mut sessions = sessions.lock().unwrap_or_else(|err| err.into_inner());
                     if sessions
                         .get(&session_id)
                         .is_some_and(|active| active.instance_id() == instance_id)
