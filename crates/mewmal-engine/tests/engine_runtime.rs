@@ -11000,6 +11000,7 @@ fn exec_shell_streams_output_tracks_active_processes_and_persists_context_visibi
         assert!(!texts.iter().any(|text| text.contains("secret failure")));
 
         let mut timed_out_cmd = env.push_ready(Ok(()));
+        timed_out_cmd.send_bytes(OutputStreamKind::Stdout, b"partial\n");
         let timed_out_id = session
             .exec_shell(ShellCommandRequest {
                 command: "sleep 60".into(),
@@ -11009,7 +11010,6 @@ fn exec_shell_streams_output_tracks_active_processes_and_persists_context_visibi
             })
             .await
             .unwrap();
-        timed_out_cmd.send_bytes(OutputStreamKind::Stdout, b"partial\n");
         timed_out_cmd.wait_kill_called().await;
         timed_out_cmd.close_output();
         let (_, timed_out_exec) = collect_until_shell_finished(&mut stream, &timed_out_id).await;
