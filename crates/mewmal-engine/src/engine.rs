@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use mewmal_core::{
-    ApiFormat, ConnectionId, CreateSessionRequest, EngineError, ErrorCode, ProviderId, Record,
-    Result, SessionConfig, SessionHeader, SessionId,
+    ApiFormat, AuthFlowStart, BoxEventStream, ConnectionId, CreateSessionRequest, EngineError,
+    ErrorCode, ProviderId, Record, Result, SessionConfig, SessionHeader, SessionId,
     ports::{
         ApiAdapter, ApprovalPolicy, CompactionStrategy, CredentialStore, Engine,
         ExecutionEnvironment, InstructionEntry, InstructionProvider, InstructionScope,
@@ -15,6 +15,7 @@ use mewmal_core::{
     record::RECORD_FORMAT_VERSION,
 };
 
+use crate::auth::AuthManager;
 use crate::config::{
     Clock, ConnectionProfile, EngineConfig, ManualApprovalPolicy, NoopExecutionEnvironment,
     SystemClock,
@@ -128,6 +129,15 @@ impl EngineBuilder {
 
     pub fn build(self) -> Result<DefaultEngine> {
         self.config.validate()?;
+        let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock));
+        let auth = AuthManager::new(
+            self.oauth_providers,
+            self.credential_store,
+            self.connections.clone(),
+            Arc::clone(&clock),
+            self.config.event_buffer_capacity,
+            self.observers.clone(),
+        );
         let deps = Arc::new(EngineDeps {
             config: self.config,
             connections: self.connections,
@@ -143,15 +153,14 @@ impl EngineBuilder {
             instruction_provider: self.instruction_provider,
             compaction_strategy: self.compaction_strategy,
             observers: self.observers,
-            clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
+            clock,
             locks: Arc::new(ResourceLockTable::default()),
         });
 
         Ok(DefaultEngine {
             store: self.store,
             deps,
-            oauth_providers: self.oauth_providers,
-            credential_store: self.credential_store,
+            auth,
             sessions: Arc::new(Mutex::new(SessionTable::default())),
             incomplete_cleanups: Arc::new(Mutex::new(HashSet::new())),
             session_ops: SessionOpLocks::default(),
@@ -249,8 +258,7 @@ impl SessionTable {
 pub struct DefaultEngine {
     store: Arc<dyn SessionStore>,
     deps: Arc<EngineDeps>,
-    oauth_providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
-    credential_store: Option<Arc<dyn CredentialStore>>,
+    auth: AuthManager,
     sessions: Arc<Mutex<SessionTable>>,
     incomplete_cleanups: Arc<Mutex<HashSet<SessionId>>>,
     session_ops: SessionOpLocks,
@@ -283,11 +291,11 @@ impl DefaultEngine {
     }
 
     pub fn credential_store(&self) -> Option<&Arc<dyn CredentialStore>> {
-        self.credential_store.as_ref()
+        self.auth.credential_store()
     }
 
     pub fn oauth_provider(&self, provider_id: &ProviderId) -> Option<&Arc<dyn OAuthProvider>> {
-        self.oauth_providers.get(provider_id)
+        self.auth.oauth_provider(provider_id)
     }
 
     async fn reject_incomplete_session(&self, session_id: SessionId) -> Result<()> {
@@ -681,28 +689,23 @@ impl Engine for DefaultEngine {
         flush_result
     }
 
+    async fn subscribe(&self, after_seq: Option<u64>) -> Result<BoxEventStream> {
+        self.auth.subscribe(after_seq)
+    }
+
     async fn start_auth_flow(
         &self,
-        _provider_id: &ProviderId,
-        _method: Option<OAuthMethod>,
-    ) -> Result<()> {
-        Err(EngineError::new(
-            ErrorCode::UnsupportedCapability,
-            "start_auth_flow is not yet implemented",
-        ))
+        provider_id: &ProviderId,
+        method: Option<OAuthMethod>,
+    ) -> Result<AuthFlowStart> {
+        self.auth.start_auth_flow(provider_id, method).await
     }
 
-    async fn cancel_auth_flow(&self, _provider_id: &ProviderId) -> Result<()> {
-        Err(EngineError::new(
-            ErrorCode::UnsupportedCapability,
-            "cancel_auth_flow is not yet implemented",
-        ))
+    async fn cancel_auth_flow(&self, provider_id: &ProviderId) -> Result<()> {
+        self.auth.cancel_auth_flow(provider_id).await
     }
 
-    async fn logout(&self, _provider_id: &ProviderId) -> Result<()> {
-        Err(EngineError::new(
-            ErrorCode::UnsupportedCapability,
-            "logout is not yet implemented",
-        ))
+    async fn logout(&self, provider_id: &ProviderId) -> Result<()> {
+        self.auth.logout(provider_id).await
     }
 }

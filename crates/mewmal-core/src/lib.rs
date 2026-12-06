@@ -15,8 +15,8 @@ pub use command::{
 pub use content::{ContentPart, FileAttachment, ImageAvailability, ImageData, TextRange};
 pub use error::{EngineError, ErrorCode, Result};
 pub use event::{
-    AuthFlowEvent, BoxEventStream, EngineEvent, EventEnvelope, GenerationPhase, ProcessSnapshot,
-    ProcessStatus, SessionSnapshot, TurnFinishReason,
+    AuthFlowEvent, AuthFlowStart, BoxEventStream, EngineEvent, EventEnvelope, GenerationPhase,
+    ProcessSnapshot, ProcessStatus, SessionSnapshot, TurnFinishReason,
 };
 pub use id::{
     CallId, CompactionId, ConnectionId, ExecutionId, InteractionId, ModelId, OptionId, ProviderId,

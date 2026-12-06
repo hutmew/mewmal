@@ -4,6 +4,7 @@ use std::task::Poll;
 
 use tokio_util::sync::CancellationToken;
 
+mod auth;
 pub mod config;
 pub mod engine;
 mod events;

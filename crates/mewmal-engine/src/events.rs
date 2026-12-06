@@ -32,6 +32,8 @@ pub(crate) struct EventHub {
     buffer: VecDeque<EventEnvelope>,
     subscribers: Vec<mpsc::Sender<EventEnvelope>>,
     observer_tx: Option<mpsc::Sender<EventEnvelope>>,
+    pending_observers: Option<Vec<Arc<dyn SessionObserver>>>,
+    is_global: bool,
     closed: bool,
 }
 
@@ -66,9 +68,25 @@ impl EventHub {
             buffer: VecDeque::with_capacity(capacity.min(1_024)),
             subscribers: Vec::new(),
             observer_tx,
+            pending_observers: None,
+            is_global: false,
             closed: false,
         };
         (hub, observer_task)
+    }
+
+    pub(crate) fn new_global(capacity: usize, observers: Vec<Arc<dyn SessionObserver>>) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            next_seq: 1,
+            capacity,
+            buffer: VecDeque::with_capacity(capacity.min(1_024)),
+            subscribers: Vec::new(),
+            observer_tx: None,
+            pending_observers: (!observers.is_empty()).then_some(observers),
+            is_global: true,
+            closed: false,
+        }
     }
 
     pub(crate) fn emit(
@@ -77,6 +95,24 @@ impl EventHub {
         timestamp_ms: u64,
         event: EngineEvent,
     ) -> EventEnvelope {
+        if self.observer_tx.is_none()
+            && !self.closed
+            && let Some(observers) = self.pending_observers.take()
+        {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (tx, mut rx) = mpsc::channel::<EventEnvelope>(self.capacity);
+                handle.spawn(async move {
+                    while let Some(envelope) = rx.recv().await {
+                        for observer in &observers {
+                            observer.on_event(&envelope).await;
+                        }
+                    }
+                });
+                self.observer_tx = Some(tx);
+            } else {
+                self.pending_observers = Some(observers);
+            }
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let envelope = EventEnvelope {
@@ -101,23 +137,27 @@ impl EventHub {
         let current_seq = self.current_seq();
         if let Some(cursor) = after_seq {
             if cursor > current_seq {
-                return Err(EngineError::new(
-                    ErrorCode::InvalidState,
-                    "event cursor is ahead of current session sequence; fetch a fresh snapshot",
-                )
-                .with_detail("after_seq", cursor)
-                .with_detail("current_seq", current_seq));
+                let message = if self.is_global {
+                    "event cursor is ahead of current engine sequence; subscribe from the latest sequence"
+                } else {
+                    "event cursor is ahead of current session sequence; fetch a fresh snapshot"
+                };
+                return Err(EngineError::new(ErrorCode::InvalidState, message)
+                    .with_detail("after_seq", cursor)
+                    .with_detail("current_seq", current_seq));
             }
             if let Some(first) = self.buffer.front()
                 && cursor.saturating_add(1) < first.seq
             {
-                return Err(EngineError::new(
-                    ErrorCode::InvalidState,
-                    "event cursor predates retained replay buffer; fetch a fresh snapshot",
-                )
-                .with_detail("after_seq", cursor)
-                .with_detail("earliest_seq", first.seq)
-                .with_detail("current_seq", current_seq));
+                let message = if self.is_global {
+                    "event cursor predates retained engine replay buffer; subscribe without after_seq"
+                } else {
+                    "event cursor predates retained replay buffer; fetch a fresh snapshot"
+                };
+                return Err(EngineError::new(ErrorCode::InvalidState, message)
+                    .with_detail("after_seq", cursor)
+                    .with_detail("earliest_seq", first.seq)
+                    .with_detail("current_seq", current_seq));
             }
         }
 
@@ -149,6 +189,7 @@ impl EventHub {
         self.closed = true;
         self.subscribers.clear();
         self.observer_tx = None;
+        self.pending_observers = None;
     }
 }
 
