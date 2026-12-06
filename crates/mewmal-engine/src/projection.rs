@@ -179,6 +179,16 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
 
 fn format_shell_execution(shell: &ShellExecution) -> String {
     let mut formatted = format!("$ {} (cwd: {})", shell.command, shell.cwd.display());
+    if let Some(status_label) = match shell.status {
+        ToolStatus::Succeeded => None,
+        ToolStatus::Failed => Some("failed"),
+        ToolStatus::Denied => Some("denied"),
+        ToolStatus::Interrupted => Some("interrupted"),
+        ToolStatus::TimedOut => Some("timed_out"),
+        ToolStatus::RunningBackground => Some("running_background"),
+    } {
+        formatted.push_str(&format!("\nstatus: {status_label}"));
+    }
     if let Some(code) = shell.exit_code {
         formatted.push_str(&format!("\nexit_code: {code}"));
     }
@@ -977,6 +987,39 @@ mod tests {
         assert_eq!(
             estimate_context_tokens(&interleaved, "sys"),
             estimate_context_tokens(&non_interleaved, "sys")
+        );
+    }
+
+    #[test]
+    fn shell_projection_includes_status_for_non_succeeded_executions() {
+        let base = |status: ToolStatus, exit_code: Option<i32>| ShellExecution {
+            execution_id: ExecutionId::parse("shell-status").unwrap(),
+            command: "sleep 10".into(),
+            cwd: PathBuf::from("/workspace"),
+            include_in_context: true,
+            status,
+            exit_code,
+            output_preview: "partial\n".into(),
+            full_log_path: None,
+            duration_ms: 50,
+            created_at_ms: 1,
+        };
+
+        assert_eq!(
+            format_shell_execution(&base(ToolStatus::Succeeded, Some(0))),
+            "$ sleep 10 (cwd: /workspace)\nexit_code: 0\npartial\n"
+        );
+        assert_eq!(
+            format_shell_execution(&base(ToolStatus::TimedOut, None)),
+            "$ sleep 10 (cwd: /workspace)\nstatus: timed_out\npartial\n"
+        );
+        assert_eq!(
+            format_shell_execution(&base(ToolStatus::Interrupted, None)),
+            "$ sleep 10 (cwd: /workspace)\nstatus: interrupted\npartial\n"
+        );
+        assert_eq!(
+            format_shell_execution(&base(ToolStatus::Failed, Some(2))),
+            "$ sleep 10 (cwd: /workspace)\nstatus: failed\nexit_code: 2\npartial\n"
         );
     }
 }

@@ -257,9 +257,6 @@ impl Drop for CloseWaitGuard {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             core.closing_waiters = core.closing_waiters.saturating_sub(1);
-            if core.closing_waiters == 0 && !matches!(core.lifecycle, TurnLifecycle::Closed) {
-                core.launch_cancel = CancellationToken::new();
-            }
         }
     }
 }
@@ -287,7 +284,8 @@ struct SessionCore {
     history_epoch: u64,
     lifecycle: TurnLifecycle,
     closing_waiters: usize,
-    launch_cancel: CancellationToken,
+    next_spawn_id: u64,
+    pending_spawns: Vec<(u64, CancellationToken)>,
     close_completion: Option<watch::Receiver<Option<Result<()>>>>,
     background_compaction: Option<BackgroundCompaction>,
     processes: ProcessRegistry,
@@ -312,6 +310,24 @@ impl SessionCore {
                 TurnLifecycle::Mutating(SessionMutation::Compacting { cancel })
                     if !cancel.is_cancelled()
             )
+    }
+
+    fn register_pending_spawn(&mut self) -> (u64, CancellationToken) {
+        let spawn_id = self.next_spawn_id;
+        self.next_spawn_id = self.next_spawn_id.saturating_add(1);
+        let cancel = CancellationToken::new();
+        self.pending_spawns.push((spawn_id, cancel.clone()));
+        (spawn_id, cancel)
+    }
+
+    fn remove_pending_spawn(&mut self, spawn_id: u64) {
+        self.pending_spawns.retain(|(id, _)| *id != spawn_id);
+    }
+
+    fn cancel_pending_spawns(&self) {
+        for (_, cancel) in &self.pending_spawns {
+            cancel.cancel();
+        }
     }
 }
 
@@ -388,7 +404,8 @@ impl SessionRuntime {
                     history_epoch: 0,
                     lifecycle: TurnLifecycle::Idle,
                     closing_waiters: 0,
-                    launch_cancel: CancellationToken::new(),
+                    next_spawn_id: 0,
+                    pending_spawns: Vec::new(),
                     close_completion: None,
                     background_compaction: None,
                     processes: ProcessRegistry::default(),
@@ -451,8 +468,7 @@ impl SessionRuntime {
                 }
                 core.background_compaction = None;
                 core.closing_waiters = core.closing_waiters.saturating_add(1);
-                core.launch_cancel.cancel();
-                core.processes.signal_close_all();
+                core.cancel_pending_spawns();
                 Ok(CloseWaitGuard::new(Arc::clone(&self.inner)))
             }
         };
@@ -484,7 +500,7 @@ impl SessionRuntime {
                 core.generation = core.generation.saturating_add(1);
                 core.interactions.cancel_all();
                 core.background_compaction = None;
-                core.launch_cancel.cancel();
+                core.cancel_pending_spawns();
                 let process_tasks = core.processes.drain_for_close();
                 let task = match previous {
                     TurnLifecycle::Running(mut active) => {

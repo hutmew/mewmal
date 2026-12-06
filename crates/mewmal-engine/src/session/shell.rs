@@ -222,13 +222,12 @@ struct ActiveProcess {
     cancel: CancellationToken,
     stop_tx: mpsc::UnboundedSender<oneshot::Sender<Result<()>>>,
     close_tx: watch::Sender<bool>,
-    task: Option<JoinHandle<Result<()>>>,
+    task: JoinHandle<Result<()>>,
 }
 
 #[derive(Default)]
 pub(super) struct ProcessRegistry {
     entries: Vec<ActiveProcess>,
-    closing_tasks: Vec<JoinHandle<Result<()>>>,
 }
 
 impl ProcessRegistry {
@@ -293,32 +292,15 @@ impl ProcessRegistry {
         Some(rx)
     }
 
-    pub(super) fn signal_close_all(&mut self) {
-        for entry in &mut self.entries {
-            entry.close_tx.send_if_modified(|closing| {
-                if !*closing {
-                    *closing = true;
-                    true
-                } else {
-                    false
-                }
-            });
-            entry.cancel.cancel();
-            if let Some(task) = entry.task.take() {
-                self.closing_tasks.push(task);
-            }
-        }
-    }
-
     pub(super) fn drain_for_close(&mut self) -> Vec<JoinHandle<Result<()>>> {
-        self.signal_close_all();
-        let mut tasks = std::mem::take(&mut self.closing_tasks);
-        for entry in self.entries.drain(..) {
-            if let Some(task) = entry.task {
-                tasks.push(task);
-            }
-        }
-        tasks
+        self.entries
+            .drain(..)
+            .map(|entry| {
+                let _ = entry.close_tx.send(true);
+                entry.cancel.cancel();
+                entry.task
+            })
+            .collect()
     }
 }
 
@@ -365,20 +347,27 @@ pub(super) async fn await_closed_processes(tasks: Vec<JoinHandle<Result<()>>>) -
 }
 
 struct SpawnCancelGuard {
+    inner: Arc<SessionInner>,
+    spawn_id: u64,
     cancel: CancellationToken,
     armed: bool,
 }
 
 impl SpawnCancelGuard {
-    fn new(cancel: CancellationToken) -> Self {
+    fn new(inner: Arc<SessionInner>, spawn_id: u64, cancel: CancellationToken) -> Self {
         Self {
+            inner,
+            spawn_id,
             cancel,
             armed: true,
         }
     }
 
-    fn disarm(&mut self) {
-        self.armed = false;
+    fn disarm(&mut self, core: &mut SessionCore) {
+        if self.armed {
+            self.armed = false;
+            core.remove_pending_spawn(self.spawn_id);
+        }
     }
 }
 
@@ -386,6 +375,12 @@ impl Drop for SpawnCancelGuard {
     fn drop(&mut self) {
         if self.armed {
             self.cancel.cancel();
+            let mut core = self
+                .inner
+                .core
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            core.remove_pending_spawn(self.spawn_id);
         }
     }
 }
@@ -1036,8 +1031,8 @@ impl SessionRuntime {
 
         let _launch_guard = self.inner.shell_launch_gate.read().await;
 
-        let (cwd, started_epoch, cancel) = {
-            let core = self
+        let (cwd, started_epoch, cancel, mut spawn_guard) = {
+            let mut core = self
                 .inner
                 .core
                 .lock()
@@ -1055,10 +1050,11 @@ impl SessionRuntime {
                 ));
             }
             let cwd = resolve_shell_cwd(&core.header.cwd, request.cwd.as_deref());
-            (cwd, core.history_epoch, core.launch_cancel.child_token())
+            let (spawn_id, cancel) = core.register_pending_spawn();
+            let guard = SpawnCancelGuard::new(Arc::clone(&self.inner), spawn_id, cancel.clone());
+            (cwd, core.history_epoch, cancel, guard)
         };
 
-        let mut spawn_guard = SpawnCancelGuard::new(cancel.clone());
         let spec = build_shell_command_spec(&request.command, &cwd);
         let handle = self
             .inner
@@ -1082,6 +1078,7 @@ impl SessionRuntime {
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
+            spawn_guard.disarm(&mut core);
             if matches!(core.lifecycle, TurnLifecycle::Closed)
                 || core.closing_waiters > 0
                 || cancel.is_cancelled()
@@ -1090,7 +1087,6 @@ impl SessionRuntime {
             } else if core.config.read_only {
                 Some(PostSpawnReject::ReadOnly(handle))
             } else {
-                spawn_guard.disarm();
                 let started_at_ms = self.inner.deps.clock.now_ms();
                 let initial_snapshot = ProcessSnapshot {
                     execution_id: execution_id.clone(),
@@ -1127,7 +1123,7 @@ impl SessionRuntime {
                     cancel: cancel.clone(),
                     stop_tx,
                     close_tx,
-                    task: Some(task),
+                    task,
                 });
                 core.events.emit(
                     Some(self.inner.id),
@@ -1142,7 +1138,6 @@ impl SessionRuntime {
 
         if let Some(rejection) = rejected {
             cancel.cancel();
-            spawn_guard.disarm();
             let (mut handle, mut err, emit_warning) = match rejection {
                 PostSpawnReject::Closed(handle) => (
                     handle,

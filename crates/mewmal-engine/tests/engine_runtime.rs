@@ -10999,6 +10999,56 @@ fn exec_shell_streams_output_tracks_active_processes_and_persists_context_visibi
         assert_eq!(texts, vec![expected_shell_text, "what ran?".to_string()]);
         assert!(!texts.iter().any(|text| text.contains("secret failure")));
 
+        let mut timed_out_cmd = env.push_ready(Ok(()));
+        let timed_out_id = session
+            .exec_shell(ShellCommandRequest {
+                command: "sleep 60".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: Some(20),
+            })
+            .await
+            .unwrap();
+        timed_out_cmd.send_bytes(OutputStreamKind::Stdout, b"partial\n");
+        timed_out_cmd.wait_kill_called().await;
+        timed_out_cmd.close_output();
+        let (_, timed_out_exec) = collect_until_shell_finished(&mut stream, &timed_out_id).await;
+        assert_eq!(timed_out_exec.status, ToolStatus::TimedOut);
+
+        adapter.push_sync(|_req, _sink| {
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "saw timeout".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })
+        });
+        let turn2_id = session
+            .submit_turn(TurnInput::text("did it finish?"))
+            .await
+            .unwrap();
+        let (_, turn2_reason, _) = collect_until_turn_finished(&mut stream, turn2_id).await;
+        assert_eq!(turn2_reason, TurnFinishReason::Completed);
+        let req2 = adapter.recorded_requests().pop().unwrap();
+        let req2_texts: Vec<String> = req2
+            .messages
+            .iter()
+            .filter_map(|msg| match msg.parts.first() {
+                Some(InputPart::Content(ContentPart::Text { text })) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(req2_texts.iter().any(|text| {
+            text == &format!(
+                "$ sleep 60 (cwd: {})\nstatus: timed_out\npartial\n",
+                PathBuf::from("/workspace").display()
+            )
+        }));
+
         engine.close_session(session.id()).await.unwrap();
         assert_eq!(
             session
@@ -12544,10 +12594,11 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             .await
             .unwrap();
         let mut closing_stream = closing_session.subscribe(None).await.unwrap();
-        let mut phase1_fail_cmd = closing_env.push_ready(Err(EngineError::new(
+        let phase1_fail_cmd = closing_env.push_ready(Err(EngineError::new(
             ErrorCode::Internal,
-            "phase 1 close kill failed",
-        )));
+            "close kill failed after writer release",
+        )
+        .with_detail("source", "writer-released-close-kill")));
         let phase1_fail_id = closing_session
             .exec_shell(ShellCommandRequest {
                 command: "unkillable during close phase 1".into(),
@@ -12578,14 +12629,8 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
         let noop_waker = std::task::Waker::noop();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
         assert!(close_fut.as_mut().poll(&mut noop_cx).is_pending());
-        phase1_fail_cmd.wait_kill_called().await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !closing_session.list_processes().await.unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("timed out waiting for phase 1 close task to finish closing");
+        assert_eq!(phase1_fail_cmd.kill_count(), 0);
+        assert!(!phase1_fail_cmd.is_cancel_triggered());
         let rejected_during_close = closing_session
             .exec_shell(ShellCommandRequest {
                 command: "launch during closing".into(),
@@ -12604,6 +12649,10 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
             .expect("timed out waiting for close_session after writer release")
             .unwrap_err();
         assert_eq!(phase1_close_err.code, ErrorCode::Internal);
+        assert_eq!(
+            phase1_close_err.details.get("source"),
+            Some(&json!("writer-released-close-kill"))
+        );
         assert_eq!(phase1_fail_cmd.kill_count(), 1);
     });
 }
@@ -13183,6 +13232,40 @@ fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_o
             })
             .await
             .unwrap();
+        let mut phase1_stream = phase1_session.subscribe(None).await.unwrap();
+        let mut surviving_natural_cmd = phase1_env.push_ready(Ok(()));
+        let surviving_natural_id = phase1_session
+            .exec_shell(ShellCommandRequest {
+                command: "survives dropped phase 1 close and finishes".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut phase1_stream,
+            &surviving_natural_id,
+            ProcessStatus::Running,
+        )
+        .await;
+        let mut surviving_stop_cmd = phase1_env.push_ready(Ok(()));
+        let surviving_stop_id = phase1_session
+            .exec_shell(ShellCommandRequest {
+                command: "survives dropped phase 1 close and can be stopped".into(),
+                cwd: None,
+                include_in_context: true,
+                timeout_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_process_status(
+            &mut phase1_stream,
+            &surviving_stop_id,
+            ProcessStatus::Running,
+        )
+        .await;
+
         let cfg_handle = Arc::clone(&phase1_session);
         let cfg_task = tokio::spawn(async move {
             cfg_handle
@@ -13209,12 +13292,74 @@ fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_o
                 .await
                 .unwrap_err();
             assert_eq!(blocked.code, ErrorCode::InvalidState);
+            assert_eq!(surviving_natural_cmd.kill_count(), 0);
+            assert_eq!(surviving_stop_cmd.kill_count(), 0);
+            assert!(!surviving_natural_cmd.is_cancel_triggered());
+            assert!(!surviving_stop_cmd.is_cancel_triggered());
         }
 
         let _ = writer_release_tx.send(());
         wait_join("configure after dropped close", cfg_task)
             .await
             .unwrap();
+
+        let still_running = phase1_session.list_processes().await.unwrap();
+        assert_eq!(still_running.len(), 2);
+        assert!(
+            still_running
+                .iter()
+                .all(|proc| proc.status == ProcessStatus::Running)
+        );
+        assert_eq!(surviving_natural_cmd.kill_count(), 0);
+        assert_eq!(surviving_stop_cmd.kill_count(), 0);
+
+        surviving_natural_cmd.send_bytes(OutputStreamKind::Stdout, b"still alive\n");
+        surviving_natural_cmd.close_output();
+        surviving_natural_cmd.finish(Ok(ExecExitStatus {
+            code: Some(0),
+            interrupted: false,
+            timed_out: false,
+        }));
+        let (nat_events, nat_exec) =
+            collect_until_shell_finished(&mut phase1_stream, &surviving_natural_id).await;
+        assert!(nat_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == surviving_natural_id
+                        && snapshot.status == ProcessStatus::Succeeded
+            )
+        }));
+        assert_eq!(nat_exec.status, ToolStatus::Succeeded);
+        assert_eq!(nat_exec.output_preview, "still alive\n");
+
+        surviving_stop_cmd.close_output();
+        phase1_session
+            .stop_process(&surviving_stop_id)
+            .await
+            .unwrap();
+        assert_eq!(surviving_stop_cmd.kill_count(), 1);
+        let (stop_events, stop_exec) =
+            collect_until_shell_finished(&mut phase1_stream, &surviving_stop_id).await;
+        assert!(stop_events.iter().any(|e| {
+            matches!(
+                &e.event,
+                EngineEvent::ProcessUpdated { snapshot }
+                    if snapshot.execution_id == surviving_stop_id
+                        && snapshot.status == ProcessStatus::Stopped
+            )
+        }));
+        assert_eq!(stop_exec.status, ToolStatus::Interrupted);
+        let snap_after_dropped_close = phase1_session.snapshot().await.unwrap();
+        assert!(snap_after_dropped_close.active_processes.is_empty());
+        assert!(snap_after_dropped_close.records.iter().any(|r| matches!(
+            r,
+            Record::Shell(s) if s.execution_id == surviving_natural_id && s.status == ToolStatus::Succeeded
+        )));
+        assert!(snap_after_dropped_close.records.iter().any(|r| matches!(
+            r,
+            Record::Shell(s) if s.execution_id == surviving_stop_id && s.status == ToolStatus::Interrupted
+        )));
 
         let resumed_active = phase1_engine
             .resume_session(phase1_session.id())
