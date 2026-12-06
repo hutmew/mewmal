@@ -29,7 +29,22 @@ pub(crate) fn resolve_auth_connection_id(
         .map(|profile| &profile.id)
         .collect();
     match matching.len() {
-        0 => ConnectionId::parse(provider_id.as_str()),
+        0 => {
+            let fallback = ConnectionId::parse(provider_id.as_str())?;
+            if let Some(existing) = connections.get(&fallback) {
+                let mut err = EngineError::new(
+                    ErrorCode::InvalidConfiguration,
+                    "fallback connection_id collides with an existing connection profile",
+                )
+                .with_detail("provider_id", provider_id.as_str())
+                .with_detail("connection_id", fallback.as_str());
+                if let Some(existing_provider_id) = &existing.provider_id {
+                    err = err.with_detail("existing_provider_id", existing_provider_id.as_str());
+                }
+                return Err(err);
+            }
+            Ok(fallback)
+        }
         1 => Ok(matching.pop().unwrap().clone()),
         count => {
             matching.sort_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -106,24 +121,33 @@ enum FlowSlot {
         cancel: CancellationToken,
         done_rx: watch::Receiver<bool>,
     },
+    Persisting {
+        flow_id: u64,
+        done_rx: watch::Receiver<bool>,
+    },
 }
 
 impl FlowSlot {
     fn flow_id(&self) -> u64 {
         match self {
-            Self::Starting { flow_id, .. } | Self::Running { flow_id, .. } => *flow_id,
+            Self::Starting { flow_id, .. }
+            | Self::Running { flow_id, .. }
+            | Self::Persisting { flow_id, .. } => *flow_id,
         }
     }
 
-    fn cancel(&self) -> &CancellationToken {
+    fn cancel_if_cancellable(&self) {
         match self {
-            Self::Starting { cancel, .. } | Self::Running { cancel, .. } => cancel,
+            Self::Starting { cancel, .. } | Self::Running { cancel, .. } => cancel.cancel(),
+            Self::Persisting { .. } => {}
         }
     }
 
     fn done_rx(&self) -> watch::Receiver<bool> {
         match self {
-            Self::Starting { done_rx, .. } | Self::Running { done_rx, .. } => done_rx.clone(),
+            Self::Starting { done_rx, .. }
+            | Self::Running { done_rx, .. }
+            | Self::Persisting { done_rx, .. } => done_rx.clone(),
         }
     }
 }
@@ -163,6 +187,23 @@ impl AuthInner {
         {
             state.active_flows.remove(provider_id);
         }
+    }
+
+    fn try_enter_persisting(&self, provider_id: &ProviderId, flow_id: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let done_rx = match state.active_flows.get(provider_id) {
+            Some(FlowSlot::Running {
+                flow_id: active_id,
+                cancel,
+                done_rx,
+            }) if *active_id == flow_id && !cancel.is_cancelled() => done_rx.clone(),
+            _ => return false,
+        };
+        state.active_flows.insert(
+            provider_id.clone(),
+            FlowSlot::Persisting { flow_id, done_rx },
+        );
+        true
     }
 
     fn finish_flow_slot(&self, provider_id: &ProviderId, flow_id: u64, event: AuthFlowEvent) {
@@ -333,7 +374,7 @@ async fn run_auth_flow_task(params: AuthTaskParams) {
         }
     }
 
-    if cancel.is_cancelled() {
+    if !inner.try_enter_persisting(&provider_id, exit_guard.flow_id) {
         exit_guard.finish(AuthFlowEvent::Cancelled { provider_id });
         return;
     }
@@ -588,7 +629,7 @@ impl AuthManager {
                 )
                 .with_detail("provider_id", provider_id.as_str()));
             };
-            slot.cancel().cancel();
+            slot.cancel_if_cancellable();
             slot.done_rx()
         };
 
@@ -612,18 +653,18 @@ impl AuthManager {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             state.active_flows.get(provider_id).map(|slot| {
-                slot.cancel().cancel();
+                slot.cancel_if_cancellable();
                 slot.done_rx()
             })
         };
-        if let Some(mut done_rx) = active_done_rx {
-            let _ = done_rx.wait_for(|done| *done).await;
-        }
 
         let key = oauth_credential_key(provider_id);
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let _op_guard = op_guard;
+            if let Some(mut done_rx) = active_done_rx {
+                let _ = done_rx.wait_for(|done| *done).await;
+            }
             let result = store.delete(&key).await.map(|_| ());
             let _ = tx.send(result);
         });
@@ -652,7 +693,7 @@ impl Drop for AuthManager {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         for slot in state.active_flows.values() {
-            slot.cancel().cancel();
+            slot.cancel_if_cancellable();
         }
     }
 }
@@ -717,5 +758,26 @@ mod tests {
         let err = resolve_auth_connection_id(&pid, &multi).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidConfiguration);
         assert_eq!(err.details["match_count"], 2);
+    }
+
+    #[test]
+    fn resolve_auth_connection_id_rejects_fallback_owned_by_another_provider() {
+        let pid = ProviderId::parse("alpha").unwrap();
+        let other = ProviderId::parse("beta").unwrap();
+        let mut connections = HashMap::new();
+        let colliding = ConnectionId::parse("alpha").unwrap();
+        connections.insert(
+            colliding.clone(),
+            ConnectionProfile {
+                id: colliding,
+                provider_id: Some(other),
+                default_api_format: ApiFormat::Responses,
+                auto_api_format: false,
+            },
+        );
+        let err = resolve_auth_connection_id(&pid, &connections).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidConfiguration);
+        assert_eq!(err.details["connection_id"], "alpha");
+        assert_eq!(err.details["existing_provider_id"], "beta");
     }
 }

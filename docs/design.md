@@ -108,8 +108,10 @@ EngineError {
 ### 5.1 Snapshot + 連番 Event ストリーム
 
 - すべての状態通知は `EventEnvelope { seq, timestamp_ms, session_id, event }` としてアクティブなランタイム単位で単調増加する `seq` 付きで発行します。セッション外（エンジン全体）の通知（`EngineEvent::AuthFlow` 等）は `session_id: None` とし、`Engine::subscribe(after_seq)` から同一の有界リプレイ・ライブ購読モデルで配信します。
-- クライアントは `snapshot()` で現在状態を取得し、`subscribe(after_seq)` で指定番号以降のイベントを購読できます。これにより途中参加、再接続、複数クライアント同時接続、ワンショット完走ストリームを同一モデルで扱えます。
-- リプレイバッファおよびライブ購読キューは有界（`event_buffer_capacity`）とします。消費が追いつかずライブキューが満杯になった購読者はエンジンを止めずに切断し、クライアントは再接続時の `subscribe(after_seq)`（現在 `seq` を超えるカーソル、または次に要求するイベント `after_seq + 1` が既にバッファから破棄されているカーソルには `ErrorCode::InvalidState` を返却。例: 保持中の最古イベントが `seq = 3` なら `after_seq = 2` は有効で `seq = 3` から再生）から `snapshot()` による再同期へフォールバックします。セッション閉鎖やエンジン再起動後の新しいランタイムへ再接続する際は、旧ランタイムの `after_seq` を使い回さず `snapshot()` で基準 `seq` を取り直します。
+- セッションストリームではクライアントは `SessionHandle::snapshot()` で現在状態を取得し、`SessionHandle::subscribe(after_seq)` で指定番号以降のイベントを購読できます。これにより途中参加、再接続、複数クライアント同時接続、ワンショット完走ストリームを同一モデルで扱えます。
+- リプレイバッファおよびライブ購読キューは有界（`event_buffer_capacity`）とします。消費が追いつかずライブキューが満杯になった購読者はエンジンを止めずに切断し、再接続時の `subscribe(after_seq)` で現在 `seq` を超えるカーソル、または次に要求するイベント `after_seq + 1` が既にバッファから破棄されているカーソルを指定した場合は `ErrorCode::InvalidState` を返却します（例: 保持中の最古イベントが `seq = 3` なら `after_seq = 2` は有効で `seq = 3` から再生）。
+  - セッションストリームでは `InvalidState` 時に `SessionHandle::snapshot()` で現在状態と基準 `seq` を再同期します（セッション閉鎖やエンジン再起動後の新しいランタイムへ再接続する際も旧 `after_seq` を使い回さず `snapshot()` を取り直します）。
+  - エンジン全体ストリーム（`Engine::subscribe`）にはスナップショットが存在せず、`Engine::subscribe(None)` はリプレイバッファに残存しているイベントの再送と以降のライブ配信のみを行います。バッファから破棄されたイベントに起因する状態欠損は `Engine::subscribe(None)` では復元できないため、保持イベント再生と欠落状態の再同期（`CredentialStore` 等からの状態確認）は別責務として扱います。
 
 ### 5.2 統一された双方向インタラクション（`Interaction`）
 
@@ -125,7 +127,7 @@ EngineError {
 
 - `Engine`: エンジン全体イベントの購読（`subscribe`）、セッションの作成・再開・一覧・`fork`・取得・クローズ（`close_session` はアクティブプロセスの終了待機上限 5 秒のタイムアウトや `kill` / `flush` 失敗時に構造化エラーを返す）、OAuth フローの開始・キャンセルおよびログアウト。
   - `start_auth_flow` は `OAuthProvider::start_flow` 完了時に `AuthFlowStart { provider_id, auth_url, user_code }` を同期返却しつつ、同時にグローバルイベントストリームへ `AuthFlowEvent::Started` を発行し、バックグラウンド完了時に `Completed` / `Failed` / `Cancelled` のいずれか 1 件を必ず発行する。`method` 未指定時は `supported_methods()` の先頭を採用し、未対応メソッドは `UnsupportedCapability`、同一プロバイダーの重複開始は `Conflict` で拒否する。
-  - 取得した OAuth 資格情報は `CredentialStore` のキー `oauth:{provider_id}` へ `Credential::OAuth { credentials, identity }` として永続化する（将来の同一プロバイダー複数アカウント拡張時は `oauth:{provider_id}:{connection_id}` を後方互換で追加できる設計とする）。`wait_for_completion` が `identity: None` を返した場合は `fetch_identity` をベストエフォートで試行し、失敗時は `EngineEvent::Warning` を出して保存を続行する。`AuthFlowEvent::Completed.connection_id` は `provider_id` に一致する `ConnectionProfile` が 1 件ならその `id`、0 件なら `ConnectionId::parse(provider_id)`、複数一致で曖昧な場合は開始前に `InvalidConfiguration` とする。
+  - 取得した OAuth 資格情報は `CredentialStore` のキー `oauth:{provider_id}` へ `Credential::OAuth { credentials, identity }` として永続化する（将来の同一プロバイダー複数アカウント拡張時は `oauth:{provider_id}:{connection_id}` を後方互換で追加できる設計とする）。`wait_for_completion` が `identity: None` を返した場合は `fetch_identity` をベストエフォートで試行し、失敗時は `EngineEvent::Warning` を出して保存を続行する。`AuthFlowEvent::Completed.connection_id` は `provider_id` に一致する `ConnectionProfile` が 1 件ならその `id`、0 件なら `ConnectionId::parse(provider_id)`（ただし同一 `ConnectionId` の他プロファイルが既に存在する場合は衝突を避けるため開始前に `InvalidConfiguration`）、複数一致で曖昧な場合は開始前に `InvalidConfiguration` とする。
   - `cancel_auth_flow` は実行中フローを中断してハンドル解放および完了まで待機する（未実行時は `NotFound`）。`start_flow` 待機中の中断は `start_auth_flow` へ `Cancelled` を返してイベントを発行せず、`CredentialStore::set` 開始後の中断は永続化の完了を待ってから終了（`Completed` または `Failed`）する。`logout` は `CredentialStore` が構成されていれば未登録プロバイダーに対しても冪等に動作し、同一プロバイダーの実行中フローを中断・待機し新規開始と直列化した上で `CredentialStore::delete("oauth:{provider_id}")` を実行する。
 - `SessionHandle`: `snapshot`, `subscribe`, `submit_turn`, `steer`, `interrupt`, `reply_interaction`, `rewind`, `compact`, `configure`, `exec_shell`（`SessionConfig.read_only == true` では新規起動を `PermissionDenied` で拒否し、起動済みプロセスは停止しない）, `list_processes`, `stop_process`。
 

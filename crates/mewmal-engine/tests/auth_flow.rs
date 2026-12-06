@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -24,6 +24,15 @@ use tokio_util::sync::CancellationToken;
 fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_multi_thread()
         .enable_time()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn block_on_paused<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
         .build()
         .unwrap()
         .block_on(future)
@@ -57,6 +66,10 @@ async fn race_with_cancel<F: Future>(cancel: &CancellationToken, future: F) -> O
         }
     })
     .await
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
 async fn poll_until_signal<F: Future>(future: F, signal: oneshot::Receiver<()>) {
@@ -157,6 +170,7 @@ struct InMemoryCredentialStore {
     delete_gates: Mutex<VecDeque<OpGate>>,
     set_calls: AtomicUsize,
     delete_calls: AtomicUsize,
+    in_flight_set: AtomicBool,
     fail_next_set: Mutex<Option<EngineError>>,
     fail_next_delete: Mutex<Option<EngineError>>,
 }
@@ -210,22 +224,33 @@ impl CredentialStore for InMemoryCredentialStore {
 
     async fn set(&self, key: &str, credential: &Credential) -> Result<()> {
         self.set_calls.fetch_add(1, Ordering::SeqCst);
+        self.in_flight_set.store(true, Ordering::SeqCst);
         let gate = self.set_gates.lock().unwrap().pop_front();
         if let Some(gate) = gate {
             let _ = gate.entered.send(());
-            gate.release.await.unwrap()?;
+            let release = gate.release.await.unwrap();
+            if let Err(err) = release {
+                self.in_flight_set.store(false, Ordering::SeqCst);
+                return Err(err);
+            }
         }
         if let Some(err) = self.fail_next_set.lock().unwrap().take() {
+            self.in_flight_set.store(false, Ordering::SeqCst);
             return Err(err);
         }
         self.entries
             .lock()
             .unwrap()
             .insert(key.to_string(), credential.clone());
+        self.in_flight_set.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     async fn delete(&self, key: &str) -> Result<bool> {
+        assert!(
+            !self.in_flight_set.load(Ordering::SeqCst),
+            "delete started while set was still in flight"
+        );
         self.delete_calls.fetch_add(1, Ordering::SeqCst);
         let gate = self.delete_gates.lock().unwrap().pop_front();
         if let Some(gate) = gate {
@@ -636,6 +661,8 @@ fn start_auth_flow_validates_store_provider_method_and_connection_resolution() {
         let cred_store = Arc::new(InMemoryCredentialStore::default());
         let ambiguous_provider =
             FakeOAuthProvider::new("ambiguous-p", vec![OAuthMethod::BrowserPkce]);
+        let colliding_provider =
+            FakeOAuthProvider::new("colliding-p", vec![OAuthMethod::BrowserPkce]);
         let single_provider = FakeOAuthProvider::new(
             "single-p",
             vec![OAuthMethod::BrowserPkce, OAuthMethod::DeviceCode],
@@ -670,10 +697,12 @@ fn start_auth_flow_validates_store_provider_method_and_connection_resolution() {
             .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
             .with_oauth_provider(empty_methods)
             .with_oauth_provider(Arc::clone(&ambiguous_provider) as Arc<dyn OAuthProvider>)
+            .with_oauth_provider(Arc::clone(&colliding_provider) as Arc<dyn OAuthProvider>)
             .with_oauth_provider(Arc::clone(&single_provider) as Arc<dyn OAuthProvider>)
             .with_oauth_provider(fallback_provider)
             .with_connection(connection_profile("conn-amb-1", Some("ambiguous-p")))
             .with_connection(connection_profile("conn-amb-2", Some("ambiguous-p")))
+            .with_connection(connection_profile("colliding-p", Some("other-p")))
             .with_connection(connection_profile("conn-custom", Some("single-p")))
             .build()
             .unwrap();
@@ -714,6 +743,15 @@ fn start_auth_flow_validates_store_provider_method_and_connection_resolution() {
             ErrorCode::InvalidConfiguration
         );
         assert_eq!(ambiguous_provider.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            engine
+                .start_auth_flow(&ProviderId::parse("colliding-p").unwrap(), None)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidConfiguration
+        );
+        assert_eq!(colliding_provider.start_calls.load(Ordering::SeqCst), 0);
 
         let mut stream = engine.subscribe(None).await.unwrap();
         let single_id = ProviderId::parse("single-p").unwrap();
@@ -1327,7 +1365,7 @@ fn cancel_auth_flow_interrupts_starting_waiting_identity_drop_and_panic_cleanly(
 
 #[test]
 fn logout_serializes_with_in_flight_set_and_start_and_is_cancel_safe() {
-    block_on(async {
+    block_on_paused(async {
         let no_store_engine = EngineBuilder::new(Arc::new(StubSessionStore))
             .build()
             .unwrap();
@@ -1357,6 +1395,14 @@ fn logout_serializes_with_in_flight_set_and_start_and_is_cancel_safe() {
             ))),
         ))));
         provider.queue_start(StartBehavior::Immediate(Ok(sample_handle(
+            "https://auth.example.test/in-flight-set-dropped-logout",
+            None,
+            WaitBehavior::Immediate(Ok((
+                sample_credentials("tok-in-flight-2"),
+                Some(sample_identity("in-flight-2@example.test")),
+            ))),
+        ))));
+        provider.queue_start(StartBehavior::Immediate(Ok(sample_handle(
             "https://auth.example.test/after-dropped-logout",
             None,
             WaitBehavior::Immediate(Ok((
@@ -1368,7 +1414,7 @@ fn logout_serializes_with_in_flight_set_and_start_and_is_cancel_safe() {
         let engine = Arc::new(
             EngineBuilder::new(Arc::new(StubSessionStore))
                 .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
-                .with_oauth_provider(provider)
+                .with_oauth_provider(Arc::clone(&provider) as Arc<dyn OAuthProvider>)
                 .build()
                 .unwrap(),
         );
@@ -1386,46 +1432,74 @@ fn logout_serializes_with_in_flight_set_and_start_and_is_cancel_safe() {
             EngineEvent::AuthFlow(AuthFlowEvent::Started { .. })
         ));
 
-        let deletes_before = cred_store.delete_calls.load(Ordering::SeqCst);
-        let logout_task = {
-            let engine = Arc::clone(&engine);
-            let pid = pid.clone();
-            tokio::spawn(async move { engine.logout(&pid).await })
-        };
-        tokio::task::yield_now().await;
-        assert_eq!(
-            cred_store.delete_calls.load(Ordering::SeqCst),
-            deletes_before
-        );
+        let (mut del_entered_rx, del_release_tx) = cred_store.queue_delete_gate();
+        let mut logout_fut = pin!(engine.logout(&pid));
+        assert!(poll_once(logout_fut.as_mut()).await.is_pending());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        {
+            let mut blocked_start = pin!(engine.start_auth_flow(&pid, None));
+            assert!(poll_once(blocked_start.as_mut()).await.is_pending());
+        }
+        assert!(matches!(
+            del_entered_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
 
         set_release_tx.send(Ok(())).unwrap();
-        logout_task.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), del_entered_rx)
+            .await
+            .expect("delete did not start after set finished")
+            .unwrap();
+        assert!(cred_store.get_sync("oauth:synth-logout").is_some());
+        del_release_tx.send(Ok(())).unwrap();
+        logout_fut.await.unwrap();
         assert!(matches!(
             next_envelope(&mut stream).await.event,
             EngineEvent::AuthFlow(AuthFlowEvent::Completed { .. })
         ));
         assert_eq!(cred_store.get_sync("oauth:synth-logout"), None);
 
-        cred_store.put_sync(
-            "oauth:synth-logout",
-            Credential::OAuth {
-                credentials: sample_credentials("old-cred"),
-                identity: None,
-            },
+        let (set2_entered_rx, set2_release_tx) = cred_store.queue_set_gate();
+        engine.start_auth_flow(&pid, None).await.unwrap();
+        set2_entered_rx.await.unwrap();
+        assert!(matches!(
+            next_envelope(&mut stream).await.event,
+            EngineEvent::AuthFlow(AuthFlowEvent::Started { .. })
+        ));
+
+        let (mut del2_entered_rx, del2_release_tx) = cred_store.queue_delete_gate();
+        {
+            let mut dropped_logout = pin!(engine.logout(&pid));
+            assert!(poll_once(dropped_logout.as_mut()).await.is_pending());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(matches!(
+            del2_entered_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let mut start_after_drop = pin!(engine.start_auth_flow(&pid, None));
+        assert!(poll_once(start_after_drop.as_mut()).await.is_pending());
+
+        set2_release_tx.send(Ok(())).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), del2_entered_rx)
+            .await
+            .expect("dropped logout did not run delete after set completed")
+            .unwrap();
+        assert!(cred_store.get_sync("oauth:synth-logout").is_some());
+        let starts_before_release = provider.start_calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(poll_once(start_after_drop.as_mut()).await.is_pending());
+        assert_eq!(
+            provider.start_calls.load(Ordering::SeqCst),
+            starts_before_release
         );
-        let (del_entered_rx, del_release_tx) = cred_store.queue_delete_gate();
-        poll_until_signal(engine.logout(&pid), del_entered_rx).await;
 
-        let start_after_drop = {
-            let engine = Arc::clone(&engine);
-            let pid = pid.clone();
-            tokio::spawn(async move { engine.start_auth_flow(&pid, None).await })
-        };
-        tokio::task::yield_now().await;
-        assert!(!start_after_drop.is_finished());
-
-        del_release_tx.send(Ok(())).unwrap();
-        start_after_drop.await.unwrap().unwrap();
+        del2_release_tx.send(Ok(())).unwrap();
+        start_after_drop.await.unwrap();
+        assert!(matches!(
+            next_envelope(&mut stream).await.event,
+            EngineEvent::AuthFlow(AuthFlowEvent::Completed { .. })
+        ));
         assert!(matches!(
             next_envelope(&mut stream).await.event,
             EngineEvent::AuthFlow(AuthFlowEvent::Started { .. })
@@ -1576,5 +1650,115 @@ fn sequential_flows_preserve_strict_started_terminal_ordering() {
             e6.event,
             EngineEvent::AuthFlow(AuthFlowEvent::Completed { .. })
         ));
+    });
+}
+
+#[test]
+fn cancel_during_persisting_waits_for_in_flight_set_and_completes() {
+    block_on(async {
+        let cred_store = Arc::new(InMemoryCredentialStore::default());
+        let provider = FakeOAuthProvider::new("synth-persist", vec![OAuthMethod::BrowserPkce]);
+        provider.queue_start(StartBehavior::Immediate(Ok(sample_handle(
+            "https://auth.example.test/persist",
+            None,
+            WaitBehavior::Immediate(Ok((
+                sample_credentials("tok-persist"),
+                Some(sample_identity("persist@example.test")),
+            ))),
+        ))));
+
+        let engine = EngineBuilder::new(Arc::new(StubSessionStore))
+            .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
+            .with_oauth_provider(provider)
+            .build()
+            .unwrap();
+        let pid = ProviderId::parse("synth-persist").unwrap();
+        let mut stream = engine.subscribe(None).await.unwrap();
+
+        let (set_entered_rx, set_release_tx) = cred_store.queue_set_gate();
+        engine.start_auth_flow(&pid, None).await.unwrap();
+        set_entered_rx.await.unwrap();
+        assert!(matches!(
+            next_envelope(&mut stream).await.event,
+            EngineEvent::AuthFlow(AuthFlowEvent::Started { .. })
+        ));
+
+        let mut cancel_fut = pin!(engine.cancel_auth_flow(&pid));
+        assert!(poll_once(cancel_fut.as_mut()).await.is_pending());
+
+        set_release_tx.send(Ok(())).unwrap();
+        cancel_fut.await.unwrap();
+        assert!(matches!(
+            next_envelope(&mut stream).await.event,
+            EngineEvent::AuthFlow(AuthFlowEvent::Completed { .. })
+        ));
+        assert!(cred_store.get_sync("oauth:synth-persist").is_some());
+    });
+}
+
+#[test]
+fn global_observer_restarts_worker_across_tokio_runtimes() {
+    let cred_store = Arc::new(InMemoryCredentialStore::default());
+    let provider = FakeOAuthProvider::new("synth-rt", vec![OAuthMethod::BrowserPkce]);
+    provider.queue_start(StartBehavior::Immediate(Ok(sample_handle(
+        "https://auth.example.test/rt-1",
+        None,
+        WaitBehavior::Immediate(Ok((
+            sample_credentials("tok-rt-1"),
+            Some(sample_identity("rt1@example.test")),
+        ))),
+    ))));
+    provider.queue_start(StartBehavior::Immediate(Ok(sample_handle(
+        "https://auth.example.test/rt-2",
+        None,
+        WaitBehavior::Immediate(Ok((
+            sample_credentials("tok-rt-2"),
+            Some(sample_identity("rt2@example.test")),
+        ))),
+    ))));
+
+    let (observer, mut observed_rx) = RecordingObserver::new();
+    let engine = EngineBuilder::new(Arc::new(StubSessionStore))
+        .with_credential_store(cred_store)
+        .with_oauth_provider(provider)
+        .with_observer(Arc::new(observer))
+        .build()
+        .unwrap();
+    let pid = ProviderId::parse("synth-rt").unwrap();
+
+    block_on(async {
+        let mut stream = engine.subscribe(None).await.unwrap();
+        engine.start_auth_flow(&pid, None).await.unwrap();
+        let e1 = next_envelope(&mut stream).await;
+        let e2 = next_envelope(&mut stream).await;
+        let o1 = tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .expect("observer missed event 1 on first runtime")
+            .unwrap();
+        let o2 = tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .expect("observer missed event 2 on first runtime")
+            .unwrap();
+        assert_eq!(o1, e1);
+        assert_eq!(o2, e2);
+    });
+
+    block_on(async {
+        let mut stream = engine.subscribe(Some(2)).await.unwrap();
+        engine.start_auth_flow(&pid, None).await.unwrap();
+        let e3 = next_envelope(&mut stream).await;
+        let e4 = next_envelope(&mut stream).await;
+        assert_eq!(e3.seq, 3);
+        assert_eq!(e4.seq, 4);
+        let o3 = tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .expect("observer worker did not restart on second runtime for event 3")
+            .unwrap();
+        let o4 = tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .expect("observer worker did not restart on second runtime for event 4")
+            .unwrap();
+        assert_eq!(o3, e3);
+        assert_eq!(o4, e4);
     });
 }

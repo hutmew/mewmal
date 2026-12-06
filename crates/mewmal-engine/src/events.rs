@@ -32,7 +32,7 @@ pub(crate) struct EventHub {
     buffer: VecDeque<EventEnvelope>,
     subscribers: Vec<mpsc::Sender<EventEnvelope>>,
     observer_tx: Option<mpsc::Sender<EventEnvelope>>,
-    pending_observers: Option<Vec<Arc<dyn SessionObserver>>>,
+    global_observers: Vec<Arc<dyn SessionObserver>>,
     is_global: bool,
     closed: bool,
 }
@@ -68,7 +68,7 @@ impl EventHub {
             buffer: VecDeque::with_capacity(capacity.min(1_024)),
             subscribers: Vec::new(),
             observer_tx,
-            pending_observers: None,
+            global_observers: Vec::new(),
             is_global: false,
             closed: false,
         };
@@ -83,7 +83,7 @@ impl EventHub {
             buffer: VecDeque::with_capacity(capacity.min(1_024)),
             subscribers: Vec::new(),
             observer_tx: None,
-            pending_observers: (!observers.is_empty()).then_some(observers),
+            global_observers: observers,
             is_global: true,
             closed: false,
         }
@@ -95,23 +95,24 @@ impl EventHub {
         timestamp_ms: u64,
         event: EngineEvent,
     ) -> EventEnvelope {
-        if self.observer_tx.is_none()
-            && !self.closed
-            && let Some(observers) = self.pending_observers.take()
+        if !self.closed
+            && !self.global_observers.is_empty()
+            && self
+                .observer_tx
+                .as_ref()
+                .is_none_or(mpsc::Sender::is_closed)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let (tx, mut rx) = mpsc::channel::<EventEnvelope>(self.capacity);
-                handle.spawn(async move {
-                    while let Some(envelope) = rx.recv().await {
-                        for observer in &observers {
-                            observer.on_event(&envelope).await;
-                        }
+            let observers = self.global_observers.clone();
+            let (tx, mut rx) = mpsc::channel::<EventEnvelope>(self.capacity);
+            handle.spawn(async move {
+                while let Some(envelope) = rx.recv().await {
+                    for observer in &observers {
+                        observer.on_event(&envelope).await;
                     }
-                });
-                self.observer_tx = Some(tx);
-            } else {
-                self.pending_observers = Some(observers);
-            }
+                }
+            });
+            self.observer_tx = Some(tx);
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
@@ -189,7 +190,7 @@ impl EventHub {
         self.closed = true;
         self.subscribers.clear();
         self.observer_tx = None;
-        self.pending_observers = None;
+        self.global_observers.clear();
     }
 }
 
