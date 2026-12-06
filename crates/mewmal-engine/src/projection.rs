@@ -91,6 +91,7 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                     let expected_ids: HashSet<&CallId> =
                         expected_calls.iter().map(|call| &call.id).collect();
                     let mut matched: HashMap<&CallId, &ToolResult> = HashMap::new();
+                    let mut deferred_shells: Vec<&ShellExecution> = Vec::new();
 
                     while index < slice.len() {
                         let next = &slice[index];
@@ -112,6 +113,10 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                                         .entry(&process.result.call_id)
                                         .or_insert(&process.result);
                                 }
+                            }
+                            Record::Shell(shell) if matched.len() < expected_ids.len() => {
+                                index += 1;
+                                deferred_shells.push(shell);
                             }
                             _ => break,
                         }
@@ -137,6 +142,14 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                         role: Role::User,
                         parts: result_parts,
                     });
+                    for shell in deferred_shells {
+                        messages.push(InputMessage {
+                            role: Role::User,
+                            parts: vec![InputPart::Content(ContentPart::Text {
+                                text: format_shell_execution(shell),
+                            })],
+                        });
+                    }
                 }
             }
             Record::Shell(shell) => {
@@ -166,6 +179,16 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
 
 fn format_shell_execution(shell: &ShellExecution) -> String {
     let mut formatted = format!("$ {} (cwd: {})", shell.command, shell.cwd.display());
+    if let Some(status_label) = match shell.status {
+        ToolStatus::Succeeded => None,
+        ToolStatus::Failed => Some("failed"),
+        ToolStatus::Denied => Some("denied"),
+        ToolStatus::Interrupted => Some("interrupted"),
+        ToolStatus::TimedOut => Some("timed_out"),
+        ToolStatus::RunningBackground => Some("running_background"),
+    } {
+        formatted.push_str(&format!("\nstatus: {status_label}"));
+    }
     if let Some(code) = shell.exit_code {
         formatted.push_str(&format!("\nexit_code: {code}"));
     }
@@ -277,6 +300,10 @@ pub(crate) fn estimate_context_tokens(records: &[Record], system_prompt: &str) -
                                 bytes = bytes
                                     .saturating_add(estimate_tool_result_bytes(&process.result));
                             }
+                        }
+                        Record::Shell(_) if seen.len() < expected_ids.len() => {
+                            index += 1;
+                            bytes = bytes.saturating_add(estimate_record_bytes(next));
                         }
                         _ => break,
                     }
@@ -440,9 +467,11 @@ pub(crate) fn count_messages(records: &[Record]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use mewmal_core::{
-        ApiFormat, CompactionBoundary, CompactionId, CompactionRecord, ConnectionId, ModelId,
-        RequestOptions, ToolExecution, TurnId, UsageArchive, UserMessage,
+        ApiFormat, CompactionBoundary, CompactionId, CompactionRecord, ConnectionId, ExecutionId,
+        ModelId, RequestOptions, ToolExecution, TurnId, UsageArchive, UserMessage,
     };
     use serde_json::json;
 
@@ -821,5 +850,176 @@ mod tests {
         assert_eq!(total.input_tokens, 40);
         assert_eq!(total.output_tokens, 20);
         assert_eq!(total.cached_input_tokens, 3);
+    }
+
+    #[test]
+    fn interleaved_visible_shell_preserves_tool_matching_order_and_token_estimate() {
+        let turn_id = TurnId::new();
+        let c1 = ToolCall {
+            id: CallId::parse("c-interleaved-1").unwrap(),
+            name: "tool_a".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let c2 = ToolCall {
+            id: CallId::parse("c-interleaved-2").unwrap(),
+            name: "tool_b".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let shell_between = ShellExecution {
+            execution_id: ExecutionId::parse("shell-between").unwrap(),
+            command: "echo during".into(),
+            cwd: PathBuf::from("/workspace"),
+            include_in_context: true,
+            status: ToolStatus::Succeeded,
+            exit_code: Some(0),
+            output_preview: "during\n".into(),
+            full_log_path: None,
+            duration_ms: 10,
+            created_at_ms: 4,
+        };
+        let shell_after = ShellExecution {
+            execution_id: ExecutionId::parse("shell-after").unwrap(),
+            command: "echo after".into(),
+            cwd: PathBuf::from("/workspace"),
+            include_in_context: true,
+            status: ToolStatus::Succeeded,
+            exit_code: Some(0),
+            output_preview: "after\n".into(),
+            full_log_path: None,
+            duration_ms: 10,
+            created_at_ms: 6,
+        };
+
+        let assistant = Record::Assistant(AssistantResponse {
+            turn_id,
+            attempt: 1,
+            selection: sample_selection(),
+            api_format: ApiFormat::Responses,
+            parts: vec![
+                AssistantPart::ToolCall(c1.clone()),
+                AssistantPart::ToolCall(c2.clone()),
+            ],
+            status: ResponseStatus::Completed,
+            reason: None,
+            usage: None,
+            effective_service_tier: None,
+            created_at_ms: 2,
+        });
+        let tool1 = Record::Tool(ToolExecution {
+            turn_id,
+            call: c1.clone(),
+            result: ToolResult {
+                call_id: c1.id.clone(),
+                tool_name: c1.name.clone(),
+                status: ToolStatus::Succeeded,
+                content: vec![ContentPart::Text {
+                    text: "first result payload".into(),
+                }],
+                metadata: None,
+            },
+            created_at_ms: 3,
+        });
+        let tool2 = Record::Tool(ToolExecution {
+            turn_id,
+            call: c2.clone(),
+            result: ToolResult {
+                call_id: c2.id.clone(),
+                tool_name: c2.name.clone(),
+                status: ToolStatus::Succeeded,
+                content: vec![ContentPart::Text {
+                    text: "second result payload".into(),
+                }],
+                metadata: None,
+            },
+            created_at_ms: 5,
+        });
+
+        let interleaved = vec![
+            user_record("run tools", 1),
+            assistant.clone(),
+            tool1.clone(),
+            Record::Shell(shell_between.clone()),
+            tool2.clone(),
+            Record::Shell(shell_after.clone()),
+        ];
+
+        let projected = project_messages(&interleaved);
+        assert_eq!(projected.len(), 5);
+        assert_eq!(projected[2].role, Role::User);
+        assert_eq!(projected[2].parts.len(), 2);
+        assert!(matches!(
+            &projected[2].parts[0],
+            InputPart::ToolResult(r) if r.call_id == c1.id && r.status == ToolStatus::Succeeded
+        ));
+        assert!(matches!(
+            &projected[2].parts[1],
+            InputPart::ToolResult(r) if r.call_id == c2.id && r.status == ToolStatus::Succeeded
+        ));
+        assert_eq!(
+            projected[3],
+            InputMessage {
+                role: Role::User,
+                parts: vec![InputPart::Content(ContentPart::Text {
+                    text: format_shell_execution(&shell_between),
+                })],
+            }
+        );
+        assert_eq!(
+            projected[4],
+            InputMessage {
+                role: Role::User,
+                parts: vec![InputPart::Content(ContentPart::Text {
+                    text: format_shell_execution(&shell_after),
+                })],
+            }
+        );
+
+        let non_interleaved = vec![
+            user_record("run tools", 1),
+            assistant,
+            tool1,
+            tool2,
+            Record::Shell(shell_between),
+            Record::Shell(shell_after),
+        ];
+        assert_eq!(
+            estimate_context_tokens(&interleaved, "sys"),
+            estimate_context_tokens(&non_interleaved, "sys")
+        );
+    }
+
+    #[test]
+    fn shell_projection_includes_status_for_non_succeeded_executions() {
+        let base = |status: ToolStatus, exit_code: Option<i32>| ShellExecution {
+            execution_id: ExecutionId::parse("shell-status").unwrap(),
+            command: "sleep 10".into(),
+            cwd: PathBuf::from("/workspace"),
+            include_in_context: true,
+            status,
+            exit_code,
+            output_preview: "partial\n".into(),
+            full_log_path: None,
+            duration_ms: 50,
+            created_at_ms: 1,
+        };
+
+        assert_eq!(
+            format_shell_execution(&base(ToolStatus::Succeeded, Some(0))),
+            "$ sleep 10 (cwd: /workspace)\nexit_code: 0\npartial\n"
+        );
+        assert_eq!(
+            format_shell_execution(&base(ToolStatus::TimedOut, None)),
+            "$ sleep 10 (cwd: /workspace)\nstatus: timed_out\npartial\n"
+        );
+        assert_eq!(
+            format_shell_execution(&base(ToolStatus::Interrupted, None)),
+            "$ sleep 10 (cwd: /workspace)\nstatus: interrupted\npartial\n"
+        );
+        assert_eq!(
+            format_shell_execution(&base(ToolStatus::Failed, Some(2))),
+            "$ sleep 10 (cwd: /workspace)\nstatus: failed\nexit_code: 2\npartial\n"
+        );
     }
 }

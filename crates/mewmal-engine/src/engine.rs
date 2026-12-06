@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -152,7 +152,7 @@ impl EngineBuilder {
             deps,
             oauth_providers: self.oauth_providers,
             credential_store: self.credential_store,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(SessionTable::default())),
             incomplete_cleanups: Arc::new(Mutex::new(HashSet::new())),
             session_ops: SessionOpLocks::default(),
         })
@@ -181,12 +181,77 @@ impl SessionOpLocks {
     }
 }
 
+const MAX_UNDELIVERED_CLOSE_RESULTS: usize = 256;
+
+#[derive(Default)]
+struct SessionTable {
+    active: HashMap<SessionId, Arc<SessionRuntime>>,
+    undelivered_close_results: VecDeque<(SessionId, u64, Result<()>)>,
+}
+
+impl SessionTable {
+    fn insert_active(&mut self, session_id: SessionId, runtime: Arc<SessionRuntime>) {
+        self.clear_undelivered_close(session_id);
+        self.active.insert(session_id, runtime);
+    }
+
+    fn finish_close(&mut self, session_id: SessionId, instance_id: u64, result: Result<()>) {
+        if self
+            .active
+            .get(&session_id)
+            .is_some_and(|active| active.instance_id() == instance_id)
+        {
+            self.active.remove(&session_id);
+            self.undelivered_close_results
+                .retain(|(id, _, _)| *id != session_id);
+            self.undelivered_close_results
+                .push_back((session_id, instance_id, result));
+            while self.undelivered_close_results.len() > MAX_UNDELIVERED_CLOSE_RESULTS {
+                self.undelivered_close_results.pop_front();
+            }
+        }
+    }
+
+    fn clear_undelivered_close(&mut self, session_id: SessionId) {
+        self.undelivered_close_results
+            .retain(|(id, _, _)| *id != session_id);
+    }
+
+    fn clear_undelivered_close_for_instance(&mut self, session_id: SessionId, instance_id: u64) {
+        self.undelivered_close_results
+            .retain(|(id, inst, _)| !(*id == session_id && *inst == instance_id));
+    }
+
+    fn take_undelivered_close(
+        &mut self,
+        session_id: SessionId,
+        observer_ctx: Option<(SessionId, u64)>,
+    ) -> Option<Result<()>> {
+        let index = self
+            .undelivered_close_results
+            .iter()
+            .position(|(id, inst, _)| {
+                if *id != session_id {
+                    return false;
+                }
+                !matches!(
+                    observer_ctx,
+                    Some((ctx_session_id, ctx_instance_id))
+                        if ctx_session_id == session_id && *inst != ctx_instance_id
+                )
+            })?;
+        self.undelivered_close_results
+            .remove(index)
+            .map(|(_, _, result)| result)
+    }
+}
+
 pub struct DefaultEngine {
     store: Arc<dyn SessionStore>,
     deps: Arc<EngineDeps>,
     oauth_providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
     credential_store: Option<Arc<dyn CredentialStore>>,
-    sessions: Arc<Mutex<HashMap<SessionId, Arc<SessionRuntime>>>>,
+    sessions: Arc<Mutex<SessionTable>>,
     incomplete_cleanups: Arc<Mutex<HashSet<SessionId>>>,
     session_ops: SessionOpLocks,
 }
@@ -329,11 +394,11 @@ impl DefaultEngine {
             let handle = Arc::clone(&runtime) as Arc<dyn SessionHandle>;
             let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
             if tx.send(Ok(handle)).is_ok() {
-                active.insert(header.id, runtime);
+                active.insert_active(header.id, runtime);
                 return;
             }
             drop(active);
-            let (_, observer_task) = runtime.close_state_and_writer(|| {}).await;
+            let (_, observer_task) = runtime.close_state_and_writer(|_| {}).await;
             drop(runtime);
             cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
             drop(op_guard);
@@ -402,10 +467,15 @@ impl Engine for DefaultEngine {
 
     async fn resume_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
         let _op_guard = self.session_ops.lock(session_id).await;
-        {
+        let existing = {
             let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-            if let Some(existing) = sessions.get(&session_id) {
-                return Ok(Arc::clone(existing) as Arc<dyn SessionHandle>);
+            sessions.active.get(&session_id).cloned()
+        };
+        if let Some(existing) = existing {
+            if let Some(mut rx) = existing.close_completion() {
+                let _ = rx.wait_for(Option::is_some).await;
+            } else {
+                return Ok(existing as Arc<dyn SessionHandle>);
             }
         }
         self.reject_incomplete_session(session_id).await?;
@@ -434,15 +504,18 @@ impl Engine for DefaultEngine {
             Arc::clone(&self.deps),
         ));
         let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-        sessions.insert(session_id, Arc::clone(&runtime));
+        sessions.insert_active(session_id, Arc::clone(&runtime));
         Ok(runtime)
     }
 
     async fn get_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
-        let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-        sessions
-            .get(&session_id)
-            .map(|runtime| Arc::clone(runtime) as Arc<dyn SessionHandle>)
+        let runtime = {
+            let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+            sessions.active.get(&session_id).cloned()
+        };
+        runtime
+            .filter(|runtime| runtime.close_completion().is_none())
+            .map(|runtime| runtime as Arc<dyn SessionHandle>)
             .ok_or_else(|| {
                 EngineError::new(ErrorCode::NotFound, "session is not active")
                     .with_detail("session_id", session_id.to_string())
@@ -459,7 +532,7 @@ impl Engine for DefaultEngine {
             let _source_guard = self.session_ops.lock(source_session_id).await;
             let active = {
                 let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-                sessions.get(&source_session_id).cloned()
+                sessions.active.get(&source_session_id).cloned()
             };
             if let Some(runtime) = active {
                 runtime.fork_source_snapshot()
@@ -558,11 +631,11 @@ impl Engine for DefaultEngine {
 
     async fn close_session(&self, session_id: SessionId) -> Result<()> {
         let observer_ctx = crate::events::current_observer_context();
-        let (flush_result, observer_task) = {
+        let (instance_id, flush_result, observer_task) = {
             let _op_guard = self.session_ops.lock(session_id).await;
             let runtime = {
-                let sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-                match sessions.get(&session_id) {
+                let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+                match sessions.active.get(&session_id) {
                     Some(active) => {
                         let stale_observer = matches!(
                             observer_ctx,
@@ -576,7 +649,14 @@ impl Engine for DefaultEngine {
                             Some(Arc::clone(active))
                         }
                     }
-                    None => None,
+                    None => {
+                        if let Some(undelivered) =
+                            sessions.take_undelivered_close(session_id, observer_ctx)
+                        {
+                            return undelivered;
+                        }
+                        None
+                    }
                 }
             }
             .ok_or_else(|| {
@@ -584,19 +664,20 @@ impl Engine for DefaultEngine {
                     .with_detail("session_id", session_id.to_string())
             })?;
             let instance_id = runtime.instance_id();
-            runtime
-                .close_state_and_writer(|| {
-                    let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-                    if sessions
-                        .get(&session_id)
-                        .is_some_and(|active| active.instance_id() == instance_id)
-                    {
-                        sessions.remove(&session_id);
-                    }
+            let sessions = Arc::clone(&self.sessions);
+            let (result, observer_task) = runtime
+                .close_state_and_writer(move |close_result| {
+                    let mut sessions = sessions.lock().unwrap_or_else(|err| err.into_inner());
+                    sessions.finish_close(session_id, instance_id, close_result.clone());
                 })
-                .await
+                .await;
+            (instance_id, result, observer_task)
         };
         SessionRuntime::finish_close_observers(observer_task).await;
+        self.sessions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear_undelivered_close_for_instance(session_id, instance_id);
         flush_result
     }
 

@@ -123,8 +123,8 @@ EngineError {
 
 ### 5.3 セッション操作（`Engine` / `SessionHandle`）
 
-- `Engine`: セッションの作成・再開・一覧・`fork`・取得、登録済み OAuth フローの開始・キャンセル・ログアウト。
-- `SessionHandle`: `snapshot`, `subscribe`, `submit_turn`, `steer`, `interrupt`, `reply_interaction`, `rewind`, `compact`, `configure`, `exec_shell`, `list_processes`, `stop_process`。
+- `Engine`: セッションの作成・再開・一覧・`fork`・取得・クローズ（`close_session` はアクティブプロセスの終了待機上限 5 秒のタイムアウトや `kill` / `flush` 失敗時に構造化エラーを返す）、登録済み OAuth フローの開始・キャンセル・ログアウト。
+- `SessionHandle`: `snapshot`, `subscribe`, `submit_turn`, `steer`, `interrupt`, `reply_interaction`, `rewind`, `compact`, `configure`, `exec_shell`（`SessionConfig.read_only == true` では新規起動を `PermissionDenied` で拒否し、起動済みプロセスは停止しない）, `list_processes`, `stop_process`。
 
 ---
 
@@ -134,7 +134,7 @@ EngineError {
 
 | Port Trait | 責務 | 設計上のポイント |
 | --- | --- | --- |
-| `ExecutionEnvironment` | FS 操作（読取・書込・一覧・メタデータ）とコマンド実行・出力ストリーム・プロセス停止 | エンジン本体（認証・セッション永続化）とワークスペース実行を分離。既定はホスト実行とし、将来のサンドボックス・コンテナ・リモート実行へ差し替え可能にする |
+| `ExecutionEnvironment` | FS 操作（読取・書込・一覧・メタデータ）とコマンド実行・出力ストリーム・プロセス停止 | エンジン本体（認証・セッション永続化）とワークスペース実行を分離。既定はホスト実行とし、将来のサンドボックス・コンテナ・リモート実行へ差し替え可能にする。`CommandHandle::kill` はプロセスの終了を確認するまで待機して `Ok(())` を返す（終了を確認できない場合はエラーを返す）契約とし、`CommandHandle::wait` は `kill` 失敗を跨いで再呼び出ししても同一プロセスの終了を観測できるキャンセル安全な契約とする。`wait` がエラーを返した場合は（セッションクローズ中を除き）プロセス状態を `Unknown` として `Warning` を通知しつつ監視を継続し、`retryable: true` のエラーは指数バックオフ付きで再観測して終了を確定させる（非リトライエラー時は `wait` 再呼び出しを止め、設定済みタイムアウト・`stop_process`・`close_session` による終了を待つ） |
 | `Tool` / `ToolProvider` | スキーマ定義、動的 `instructions`、引数検証と承認プレビュー生成（`prepare`）、排他ロックキー返却、実行（`execute`） | Built-in（FS / Bash / Web / AskUser）、MCP、Subagent、クライアント側カスタムツールを同一配列で扱う |
 | `ApprovalPolicy` | ツール呼び出しに対する `Allow` / `Deny` / `AskInteraction` 判定 | Manual・AlwaysApprove・AlwaysDeny・ルールベース・Jev 自動判定を差し替え可能にする |
 | `ApiAdapter` | `PreparedRequest` から各 LLM API へのリクエスト変換、SSE 復元、usage 正規化、不透明 `ProviderState` の再送判定 | API 形式追加時にコアの会話ループ・永続化・UI アダプタを変更しない |
