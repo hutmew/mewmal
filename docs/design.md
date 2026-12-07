@@ -140,7 +140,7 @@ EngineError {
 | Port Trait | 責務 | 設計上のポイント |
 | --- | --- | --- |
 | `ExecutionEnvironment` | FS 操作（読取・書込・一覧・メタデータ）とコマンド実行・出力ストリーム・プロセス停止 | エンジン本体（認証・セッション永続化）とワークスペース実行を分離。既定はホスト実行とし、将来のサンドボックス・コンテナ・リモート実行へ差し替え可能にする。`CommandHandle::kill` はプロセスの終了を確認するまで待機して `Ok(())` を返す（終了を確認できない場合はエラーを返す）契約とし、`CommandHandle::wait` は `kill` 失敗を跨いで再呼び出ししても同一プロセスの終了を観測できるキャンセル安全な契約とする。`wait` がエラーを返した場合は（セッションクローズ中を除き）プロセス状態を `Unknown` として `Warning` を通知しつつ監視を継続し、`retryable: true` のエラーは指数バックオフ付きで再観測して終了を確定させる（非リトライエラー時は `wait` 再呼び出しを止め、設定済みタイムアウト・`stop_process`・`close_session` による終了を待つ） |
-| `Tool` / `ToolProvider` | スキーマ定義、動的 `instructions`、引数検証と承認プレビュー生成（`prepare`）、排他ロックキー返却、実行（`execute`） | Built-in（FS / Bash / Web / AskUser）、MCP、Subagent、クライアント側カスタムツールを同一配列で扱う |
+| `Tool` / `ToolProvider` | スキーマ定義、動的 `instructions`、引数検証と承認プレビュー生成（`prepare`）、排他ロックキー返却、実行（`execute`） | Built-in（FS / Bash / Web / AskUser）、MCP、Subagent、クライアント側カスタムツールを同一配列で扱う。`Tool::prepare` は渡された `ToolCall.id` と `ToolCall.name` を保持する契約とし、いずれかを改変した場合は実行せず元の識別子で失敗ツール結果（`ProtocolError`）を返す |
 | `ApprovalPolicy` | ツール呼び出しに対する `Allow` / `Deny` / `AskInteraction` 判定 | Manual・AlwaysApprove・AlwaysDeny・ルールベース・Jev 自動判定を差し替え可能にする |
 | `ApiAdapter` | `PreparedRequest` から各 LLM API へのリクエスト変換、SSE 復元、usage 正規化、不透明 `ProviderState` の再送判定 | API 形式追加時にコアの会話ループ・永続化・UI アダプタを変更しない。1 つの完了応答（`ResponseStatus::Completed`）に含まれる `ToolCall.id` は応答内で一意である契約とし、重複 ID はエンジンが `ProtocolError` の失敗試行として拒否する |
 | `OAuthProvider` | OAuth フロー開始・交換・ポーリング・更新・HTTP 認証適用・任意のモデル一覧/アカウント情報取得 | コアに特定ベンダー型を持たせない。認証レコードは共通トークン＋不透明 `metadata` とする。エンジン本体はクライアント起点の OAuth フロー開始・中断・ログアウトと資格情報保存／削除を担い、LLM 呼び出し時の自動 `refresh`（single-flight 直列化）と `auth_headers` 解決は `mewmal-auth` の共有認証ランタイム層へ分離する |

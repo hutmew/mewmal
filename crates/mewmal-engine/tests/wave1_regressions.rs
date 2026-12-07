@@ -928,12 +928,19 @@ fn bug02_failed_tool_batch_cancels_running_sibling_token_before_releasing_lock()
         let slow_started = Arc::new(Notify::new());
         let slow_token: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
         let slow_dropped = Arc::new(AtomicBool::new(false));
+        let slow_cancelled_on_drop = Arc::new(AtomicBool::new(false));
         let probe_saw_cancelled: Arc<Mutex<Option<(bool, bool)>>> = Arc::new(Mutex::new(None));
 
-        struct DropMarker(Arc<AtomicBool>);
+        struct DropMarker {
+            dropped: Arc<AtomicBool>,
+            cancelled_on_drop: Arc<AtomicBool>,
+            cancel: CancellationToken,
+        }
         impl Drop for DropMarker {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
+                self.cancelled_on_drop
+                    .store(self.cancel.is_cancelled(), Ordering::SeqCst);
+                self.dropped.store(true, Ordering::SeqCst);
             }
         }
 
@@ -941,12 +948,18 @@ fn bug02_failed_tool_batch_cancels_running_sibling_token_before_releasing_lock()
             let slow_started = Arc::clone(&slow_started);
             let slow_token = Arc::clone(&slow_token);
             let slow_dropped = Arc::clone(&slow_dropped);
+            let slow_cancelled_on_drop = Arc::clone(&slow_cancelled_on_drop);
             move |_prepared, cancel| {
                 let slow_started = Arc::clone(&slow_started);
                 let slow_token = Arc::clone(&slow_token);
                 let slow_dropped = Arc::clone(&slow_dropped);
+                let slow_cancelled_on_drop = Arc::clone(&slow_cancelled_on_drop);
                 Box::pin(async move {
-                    let _marker = DropMarker(slow_dropped);
+                    let _marker = DropMarker {
+                        dropped: slow_dropped,
+                        cancelled_on_drop: slow_cancelled_on_drop,
+                        cancel: cancel.clone(),
+                    };
                     *slow_token.lock().unwrap() = Some(cancel.clone());
                     slow_started.notify_one();
                     cancel.cancelled().await;
@@ -1014,8 +1027,8 @@ fn bug02_failed_tool_batch_cancels_running_sibling_token_before_releasing_lock()
         let (_, reason1, err1) = collect_until_turn_finished(&mut stream, t1).await;
         assert_eq!(reason1, TurnFinishReason::Failed);
         assert_eq!(err1.unwrap().code, ErrorCode::StorageFailure);
-        assert!(slow_token.lock().unwrap().as_ref().unwrap().is_cancelled());
         assert!(slow_dropped.load(Ordering::SeqCst));
+        assert!(slow_cancelled_on_drop.load(Ordering::SeqCst));
 
         fail_tool.store(false, Ordering::SeqCst);
         let t2 = session.submit_turn(TurnInput::text("t2")).await.unwrap();
@@ -1026,18 +1039,25 @@ fn bug02_failed_tool_batch_cancels_running_sibling_token_before_releasing_lock()
         let panic_started = Arc::new(Notify::new());
         let panic_slow_token: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
         let panic_slow_dropped = Arc::new(AtomicBool::new(false));
+        let panic_slow_cancelled_on_drop = Arc::new(AtomicBool::new(false));
         let panic_probe_saw: Arc<Mutex<Option<(bool, bool)>>> = Arc::new(Mutex::new(None));
 
         let slow_for_panic = SimpleTool::new("slow_write", false, false, &["lock-b"], {
             let panic_started = Arc::clone(&panic_started);
             let panic_slow_token = Arc::clone(&panic_slow_token);
             let panic_slow_dropped = Arc::clone(&panic_slow_dropped);
+            let panic_slow_cancelled_on_drop = Arc::clone(&panic_slow_cancelled_on_drop);
             move |_prepared, cancel| {
                 let panic_started = Arc::clone(&panic_started);
                 let panic_slow_token = Arc::clone(&panic_slow_token);
                 let panic_slow_dropped = Arc::clone(&panic_slow_dropped);
+                let panic_slow_cancelled_on_drop = Arc::clone(&panic_slow_cancelled_on_drop);
                 Box::pin(async move {
-                    let _marker = DropMarker(panic_slow_dropped);
+                    let _marker = DropMarker {
+                        dropped: panic_slow_dropped,
+                        cancelled_on_drop: panic_slow_cancelled_on_drop,
+                        cancel: cancel.clone(),
+                    };
                     *panic_slow_token.lock().unwrap() = Some(cancel.clone());
                     panic_started.notify_one();
                     cancel.cancelled().await;
@@ -1116,15 +1136,8 @@ fn bug02_failed_tool_batch_cancels_running_sibling_token_before_releasing_lock()
         let (_, preason1, perr1) = collect_until_turn_finished(&mut panic_stream, pt1).await;
         assert_eq!(preason1, TurnFinishReason::Failed);
         assert_eq!(perr1.unwrap().code, ErrorCode::Internal);
-        assert!(
-            panic_slow_token
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .is_cancelled()
-        );
         assert!(panic_slow_dropped.load(Ordering::SeqCst));
+        assert!(panic_slow_cancelled_on_drop.load(Ordering::SeqCst));
         let pt2 = panic_session
             .submit_turn(TurnInput::text("after panic"))
             .await
@@ -1312,6 +1325,7 @@ fn bug12_orphan_denied_approval_projects_as_denied_in_next_turn_and_after_resume
         )])));
         adapter.push_outcome(Ok(text_outcome("after-same-session")));
         adapter.push_outcome(Ok(text_outcome("after-resume")));
+        adapter.push_outcome(Ok(text_outcome("after-fork")));
 
         let guarded = SimpleTool::new("guarded", false, true, &[], |_p, _c| {
             Box::pin(async {
@@ -1355,8 +1369,24 @@ fn bug12_orphan_denied_approval_projects_as_denied_in_next_turn_and_after_resume
         let (_, r3, _) = collect_until_turn_finished(&mut rstream, t3).await;
         assert_eq!(r3, TurnFinishReason::Completed);
 
+        let forked = engine
+            .fork_session(sid, None, SessionConfig::default())
+            .await
+            .unwrap();
+        let fork_snap = forked.snapshot().await.unwrap();
+        assert!(
+            !fork_snap
+                .records
+                .iter()
+                .any(|r| matches!(r, Record::Approval(_)))
+        );
+        let mut fstream = forked.subscribe(None).await.unwrap();
+        let t4 = forked.submit_turn(TurnInput::text("t4")).await.unwrap();
+        let (_, r4, _) = collect_until_turn_finished(&mut fstream, t4).await;
+        assert_eq!(r4, TurnFinishReason::Completed);
+
         let reqs = adapter.recorded_requests();
-        for req in [&reqs[1], &reqs[2]] {
+        for req in [&reqs[1], &reqs[2], &reqs[3]] {
             let denied: Vec<_> = req
                 .messages
                 .iter()

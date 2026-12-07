@@ -20,6 +20,15 @@ fn active_slice(records: &[Record]) -> (Option<&str>, &[Record]) {
     }
 }
 
+pub(crate) fn denied_approval_reason(audit: &ApprovalAudit) -> &str {
+    audit
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("tool execution denied")
+}
+
 pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
     let mut messages = Vec::new();
     let (summary, slice) = active_slice(records);
@@ -135,11 +144,7 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                         if let Some(actual) = matched.get(&call.id) {
                             result_parts.push(InputPart::ToolResult((*actual).clone()));
                         } else if let Some(audit) = denied_approvals.get(&call.id) {
-                            let reason = audit
-                                .reason
-                                .as_deref()
-                                .filter(|text| !text.trim().is_empty())
-                                .unwrap_or("tool execution denied");
+                            let reason = denied_approval_reason(audit);
                             result_parts.push(InputPart::ToolResult(ToolResult {
                                 call_id: call.id.clone(),
                                 tool_name: call.name.clone(),
@@ -287,7 +292,7 @@ pub(crate) fn estimate_context_tokens(records: &[Record], system_prompt: &str) -
                 if assistant.status == ResponseStatus::Incomplete {
                     continue;
                 }
-                let expected_ids: HashSet<&CallId> = assistant
+                let expected_calls: Vec<&CallId> = assistant
                     .parts
                     .iter()
                     .filter_map(|part| match part {
@@ -295,12 +300,21 @@ pub(crate) fn estimate_context_tokens(records: &[Record], system_prompt: &str) -
                         _ => None,
                     })
                     .collect();
-                if expected_ids.is_empty() {
+                if expected_calls.is_empty() {
                     continue;
                 }
+                let expected_ids: HashSet<&CallId> = expected_calls.iter().copied().collect();
                 let mut seen: HashSet<&CallId> = HashSet::new();
+                let mut denied_approvals: HashMap<&CallId, &ApprovalAudit> = HashMap::new();
                 while index < slice.len() {
                     let next = &slice[index];
+                    if let Record::Approval(audit) = next {
+                        if !audit.approved && expected_ids.contains(&audit.call_id) {
+                            denied_approvals.entry(&audit.call_id).or_insert(audit);
+                        }
+                        index += 1;
+                        continue;
+                    }
                     if !next.is_model_visible() {
                         index += 1;
                         continue;
@@ -329,6 +343,13 @@ pub(crate) fn estimate_context_tokens(records: &[Record], system_prompt: &str) -
                             bytes = bytes.saturating_add(estimate_record_bytes(next));
                         }
                         _ => break,
+                    }
+                }
+                for call_id in expected_calls {
+                    if !seen.contains(call_id)
+                        && let Some(audit) = denied_approvals.get(call_id)
+                    {
+                        bytes = bytes.saturating_add(denied_approval_reason(audit).len() as u64);
                     }
                 }
             }
@@ -1161,5 +1182,30 @@ mod tests {
             }
             other => panic!("expected interrupted tool result, got {other:?}"),
         }
+
+        let long_reason = "x".repeat(400);
+        let mut records_with_long_denial = records.clone();
+        if let Record::Approval(audit) = &mut records_with_long_denial[2] {
+            audit.reason = Some(long_reason.clone());
+        }
+        let est_short = estimate_context_tokens(&records, "sys");
+        let est_long = estimate_context_tokens(&records_with_long_denial, "sys");
+        assert!(est_long >= est_short + 90);
+
+        let mut records_with_matched_tool = records_with_long_denial;
+        records_with_matched_tool.push(Record::Tool(ToolExecution {
+            turn_id,
+            call: c_denied_reason.clone(),
+            result: ToolResult {
+                call_id: c_denied_reason.id,
+                tool_name: c_denied_reason.name,
+                status: ToolStatus::Denied,
+                content: vec![ContentPart::Text { text: "ok".into() }],
+                metadata: None,
+            },
+            created_at_ms: 6,
+        }));
+        let est_matched = estimate_context_tokens(&records_with_matched_tool, "sys");
+        assert!(est_matched < est_long);
     }
 }

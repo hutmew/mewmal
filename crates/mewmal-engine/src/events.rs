@@ -329,24 +329,81 @@ mod tests {
     #[test]
     fn panicking_observer_does_not_drop_sibling_or_subsequent_events() {
         use std::sync::Mutex;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use async_trait::async_trait;
 
-        struct PanicOnceObserver {
-            panicked: AtomicBool,
+        struct AlwaysPanicObserver {
+            calls: AtomicUsize,
         }
 
         #[async_trait]
-        impl SessionObserver for PanicOnceObserver {
+        impl SessionObserver for AlwaysPanicObserver {
             fn name(&self) -> &str {
-                "panic-once"
+                "always-panic"
             }
 
             async fn on_event(&self, envelope: &EventEnvelope) {
-                if !self.panicked.swap(true, Ordering::SeqCst) {
-                    panic!("observer boom at seq {}", envelope.seq);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                panic!("observer boom at seq {}", envelope.seq);
+            }
+        }
+
+        struct PendingThenPollAndDropPanicFuture {
+            yielded: bool,
+            panic_on_poll: bool,
+        }
+
+        impl std::future::Future for PendingThenPollAndDropPanicFuture {
+            type Output = ();
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if !self.yielded {
+                    self.yielded = true;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
+                if self.panic_on_poll {
+                    panic!("poll panic after pending");
+                }
+                Poll::Ready(())
+            }
+        }
+
+        impl Drop for PendingThenPollAndDropPanicFuture {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    panic!("drop panic");
+                }
+            }
+        }
+
+        struct PendingPanicObserver {
+            panic_on_poll: bool,
+        }
+
+        impl SessionObserver for PendingPanicObserver {
+            fn name(&self) -> &str {
+                if self.panic_on_poll {
+                    "pending-poll-panic"
+                } else {
+                    "pending-drop-panic"
+                }
+            }
+
+            fn on_event<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _envelope: &'life1 EventEnvelope,
+            ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(PendingThenPollAndDropPanicFuture {
+                    yielded: false,
+                    panic_on_poll: self.panic_on_poll,
+                })
             }
         }
 
@@ -371,8 +428,14 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let session_id = SessionId::new();
-            let panicker = Arc::new(PanicOnceObserver {
-                panicked: AtomicBool::new(false),
+            let always_panic = Arc::new(AlwaysPanicObserver {
+                calls: AtomicUsize::new(0),
+            });
+            let poll_panicker = Arc::new(PendingPanicObserver {
+                panic_on_poll: true,
+            });
+            let drop_panicker = Arc::new(PendingPanicObserver {
+                panic_on_poll: false,
             });
             let collector = Arc::new(CollectingObserver {
                 seen: Mutex::new(Vec::new()),
@@ -382,7 +445,9 @@ mod tests {
                 1,
                 16,
                 vec![
-                    Arc::clone(&panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&always_panic) as Arc<dyn SessionObserver>,
+                    Arc::clone(&poll_panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&drop_panicker) as Arc<dyn SessionObserver>,
                     Arc::clone(&collector) as Arc<dyn SessionObserver>,
                 ],
             );
@@ -397,10 +462,17 @@ mod tests {
             }
             hub.close_channels();
             task.unwrap().await.unwrap();
+            assert_eq!(always_panic.calls.load(Ordering::SeqCst), 3);
             assert_eq!(*collector.seen.lock().unwrap(), vec![1, 2, 3]);
 
-            let global_panicker = Arc::new(PanicOnceObserver {
-                panicked: AtomicBool::new(false),
+            let global_always_panic = Arc::new(AlwaysPanicObserver {
+                calls: AtomicUsize::new(0),
+            });
+            let global_poll_panicker = Arc::new(PendingPanicObserver {
+                panic_on_poll: true,
+            });
+            let global_drop_panicker = Arc::new(PendingPanicObserver {
+                panic_on_poll: false,
             });
             let global_collector = Arc::new(CollectingObserver {
                 seen: Mutex::new(Vec::new()),
@@ -408,7 +480,9 @@ mod tests {
             let mut global_hub = EventHub::new_global(
                 16,
                 vec![
-                    Arc::clone(&global_panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&global_always_panic) as Arc<dyn SessionObserver>,
+                    Arc::clone(&global_poll_panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&global_drop_panicker) as Arc<dyn SessionObserver>,
                     Arc::clone(&global_collector) as Arc<dyn SessionObserver>,
                 ],
             );
@@ -426,6 +500,7 @@ mod tests {
                 assert!(tokio::time::Instant::now() < deadline);
                 tokio::task::yield_now().await;
             }
+            assert_eq!(global_always_panic.calls.load(Ordering::SeqCst), 3);
             assert_eq!(*global_collector.seen.lock().unwrap(), vec![1, 2, 3]);
         });
     }

@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use mewmal_core::{
-    AssistantPart, CallId, CompactionBoundary, ConnectionId, EngineError, ErrorCode, ModelCost,
-    ModelId, ModelSelection, Record, ResponseStatus, Result, RewindRecord, RewindTarget,
-    SelectionChange, SelectionPatch, SessionConfig, SessionConfigChange, TurnId, Usage,
+    ApprovalAudit, AssistantPart, CallId, CompactionBoundary, ConnectionId, ContentPart,
+    EngineError, ErrorCode, ModelCost, ModelId, ModelSelection, Record, ResponseStatus, Result,
+    RewindRecord, RewindTarget, SelectionChange, SelectionPatch, SessionConfig,
+    SessionConfigChange, ToolCall, ToolExecution, ToolResult, ToolStatus, TurnId, Usage,
     UsageArchive, ports::CompactionResult, record::InstructionDiscovery,
 };
 
@@ -484,6 +485,96 @@ pub(crate) fn build_initial_session_records(
     records
 }
 
+fn materialize_orphan_denied_tool_records(source_records: &[Record]) -> HashMap<usize, Record> {
+    let mut materialized = HashMap::new();
+    let mut index = 0;
+    while index < source_records.len() {
+        let record = &source_records[index];
+        index += 1;
+        let Record::Assistant(assistant) = record else {
+            continue;
+        };
+        if assistant.status != ResponseStatus::Completed {
+            continue;
+        }
+        let expected_calls: HashMap<&CallId, &ToolCall> = assistant
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                AssistantPart::ToolCall(call) => Some((&call.id, call)),
+                _ => None,
+            })
+            .collect();
+        if expected_calls.is_empty() {
+            continue;
+        }
+
+        let mut matched: HashSet<&CallId> = HashSet::new();
+        let mut denied_slots: HashMap<&CallId, (usize, &ApprovalAudit)> = HashMap::new();
+        while index < source_records.len() {
+            let next_idx = index;
+            let next = &source_records[index];
+            if let Record::Approval(audit) = next {
+                if !audit.approved && expected_calls.contains_key(&audit.call_id) {
+                    denied_slots
+                        .entry(&audit.call_id)
+                        .or_insert((next_idx, audit));
+                }
+                index += 1;
+                continue;
+            }
+            if !next.is_model_visible() {
+                index += 1;
+                continue;
+            }
+            match next {
+                Record::Tool(tool) => {
+                    index += 1;
+                    if expected_calls.contains_key(&tool.result.call_id) {
+                        matched.insert(&tool.result.call_id);
+                    }
+                }
+                Record::Process(process) => {
+                    index += 1;
+                    if expected_calls.contains_key(&process.result.call_id) {
+                        matched.insert(&process.result.call_id);
+                    }
+                }
+                Record::Shell(_) if matched.len() < expected_calls.len() => {
+                    index += 1;
+                }
+                _ => break,
+            }
+        }
+
+        for (call_id, (slot_idx, audit)) in denied_slots {
+            if matched.contains(call_id) {
+                continue;
+            }
+            let call = expected_calls[call_id];
+            let reason = projection::denied_approval_reason(audit);
+            materialized.insert(
+                slot_idx,
+                Record::Tool(ToolExecution {
+                    turn_id: assistant.turn_id,
+                    call: call.clone(),
+                    result: ToolResult {
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        status: ToolStatus::Denied,
+                        content: vec![ContentPart::Text {
+                            text: reason.to_string(),
+                        }],
+                        metadata: None,
+                    },
+                    created_at_ms: audit.created_at_ms,
+                }),
+            );
+        }
+    }
+    materialized
+}
+
 pub(crate) fn build_forked_records(
     source_records: &[Record],
     child_config: &SessionConfig,
@@ -499,10 +590,15 @@ pub(crate) fn build_forked_records(
         now,
     );
     let base_offset = initial_store_len + records.len();
+    let mut materialized_denials = materialize_orphan_denied_tool_records(source_records);
 
     let keep: Vec<bool> = source_records
         .iter()
-        .map(|record| record.is_model_visible() && !matches!(record, Record::Rewind(_)))
+        .enumerate()
+        .map(|(idx, record)| {
+            materialized_denials.contains_key(&idx)
+                || (record.is_model_visible() && !matches!(record, Record::Rewind(_)))
+        })
         .collect();
 
     let mut index_map = Vec::with_capacity(source_records.len() + 1);
@@ -515,8 +611,12 @@ pub(crate) fn build_forked_records(
     }
     index_map.push(mapped);
 
-    for (record, &kept) in source_records.iter().zip(&keep) {
+    for (idx, (record, &kept)) in source_records.iter().zip(&keep).enumerate() {
         if !kept {
+            continue;
+        }
+        if let Some(synthesized) = materialized_denials.remove(&idx) {
+            records.push(synthesized);
             continue;
         }
         match record {

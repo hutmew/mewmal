@@ -183,6 +183,34 @@ async fn abort_and_drain_batch(
     while join_set.join_next().await.is_some() {}
 }
 
+async fn abort_and_drain_batch_on_failure(
+    batch_cancel: &CancellationToken,
+    join_set: &mut JoinSet<SingleCallOutcome>,
+    ctx: &ToolBatchContext,
+    turn_cancel: &CancellationToken,
+) -> bool {
+    batch_cancel.cancel();
+    let mut not_cancelled = drain_ready_completed_outcomes(join_set, ctx, turn_cancel).await;
+    join_set.abort_all();
+    while let Some(res) = join_set.join_next().await {
+        if not_cancelled
+            && !turn_cancel.is_cancelled()
+            && let Ok(SingleCallOutcome::Completed(item)) = res
+        {
+            match ctx
+                .bridge
+                .persist_tool_outcome(item.audit, item.execution)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => not_cancelled = false,
+                Err(_) => {}
+            }
+        }
+    }
+    not_cancelled && !turn_cancel.is_cancelled()
+}
+
 async fn drain_ready_completed_outcomes(
     join_set: &mut JoinSet<SingleCallOutcome>,
     ctx: &ToolBatchContext,
@@ -214,11 +242,11 @@ pub(crate) async fn execute_tool_batch(
     let turn_cancel = ctx.cancel.clone();
     let batch_cancel = turn_cancel.child_token();
     ctx.cancel = batch_cancel.clone();
-    let _batch_guard = BatchCancelGuard(batch_cancel.clone());
     let ctx = Arc::new(ctx);
     let (approval_tx, mut approval_rx) =
         mpsc::channel::<ApprovalPersistRequest>(calls.len().max(1));
     let mut join_set = JoinSet::new();
+    let _batch_guard = BatchCancelGuard(batch_cancel.clone());
 
     for call in calls {
         let shared = Arc::clone(&ctx);
@@ -265,11 +293,14 @@ pub(crate) async fn execute_tool_batch(
                 }
                 Err(err) => {
                     drop(req.reply);
-                    batch_cancel.cancel();
-                    let not_cancelled =
-                        drain_ready_completed_outcomes(&mut join_set, &ctx, &turn_cancel).await;
-                    abort_and_drain_batch(&batch_cancel, &mut join_set).await;
-                    if !not_cancelled || turn_cancel.is_cancelled() {
+                    if !abort_and_drain_batch_on_failure(
+                        &batch_cancel,
+                        &mut join_set,
+                        &ctx,
+                        &turn_cancel,
+                    )
+                    .await
+                    {
                         return BatchOutcome::Cancelled;
                     }
                     return BatchOutcome::Failed(err);
@@ -287,11 +318,14 @@ pub(crate) async fn execute_tool_batch(
                         return BatchOutcome::Cancelled;
                     }
                     Err(err) => {
-                        batch_cancel.cancel();
-                        let not_cancelled =
-                            drain_ready_completed_outcomes(&mut join_set, &ctx, &turn_cancel).await;
-                        abort_and_drain_batch(&batch_cancel, &mut join_set).await;
-                        if !not_cancelled || turn_cancel.is_cancelled() {
+                        if !abort_and_drain_batch_on_failure(
+                            &batch_cancel,
+                            &mut join_set,
+                            &ctx,
+                            &turn_cancel,
+                        )
+                        .await
+                        {
                             return BatchOutcome::Cancelled;
                         }
                         return BatchOutcome::Failed(err);
@@ -303,11 +337,14 @@ pub(crate) async fn execute_tool_batch(
                 return BatchOutcome::Cancelled;
             }
             BatchEvent::TaskFinished(Err(join_err)) => {
-                batch_cancel.cancel();
-                let not_cancelled =
-                    drain_ready_completed_outcomes(&mut join_set, &ctx, &turn_cancel).await;
-                abort_and_drain_batch(&batch_cancel, &mut join_set).await;
-                if !not_cancelled || turn_cancel.is_cancelled() {
+                if !abort_and_drain_batch_on_failure(
+                    &batch_cancel,
+                    &mut join_set,
+                    &ctx,
+                    &turn_cancel,
+                )
+                .await
+                {
                     return BatchOutcome::Cancelled;
                 }
                 return BatchOutcome::Failed(EngineError::new(
