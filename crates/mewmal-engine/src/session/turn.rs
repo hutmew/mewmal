@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mewmal_core::{
-    ApiFormat, ApprovalAudit, AssistantResponse, EngineError, EngineEvent, ErrorCode,
-    ImageInputSupport, InteractionKind, InteractionResponse, ModelSelection, Record,
+    ApiFormat, ApprovalAudit, AssistantPart, AssistantResponse, CallId, EngineError, EngineEvent,
+    ErrorCode, ImageInputSupport, InteractionKind, InteractionResponse, ModelSelection, Record,
     ResponseStatus, Result, ToolExecution, TurnFinishReason, TurnId, TurnInput, UserMessage,
     ports::{
         ApiAdapter, GenerationSink, GenerationStreamEvent, ModelQuery, PreparedRequest,
@@ -127,9 +127,12 @@ impl ToolRuntimeBridge for FencedToolBridge {
         };
 
         let inner = Arc::clone(&self.inner);
+        let generation = self.generation;
         await_interaction_response(rx, cancel, move || {
             let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-            core.interactions.remove(id);
+            if !core.is_turn_active(generation) {
+                core.interactions.remove(id);
+            }
         })
         .await
     }
@@ -165,16 +168,16 @@ impl SessionInner {
             generation,
         };
 
-        if !self.emit_fenced(generation, EngineEvent::TurnStarted { turn_id }) {
-            return;
-        }
-
         let mut pending_inputs = vec![input];
         let mut pending_from_steer = false;
+        let mut steps_taken = 0usize;
 
-        for _step in 0..self.deps.config.max_turn_steps {
+        loop {
             if cancel.is_cancelled() || !self.is_generation_active(generation) {
                 return;
+            }
+            if !pending_from_steer {
+                steps_taken += 1;
             }
 
             let Some(step) = self.snapshot_step(generation) else {
@@ -523,6 +526,27 @@ impl SessionInner {
                     BatchOutcome::Completed => {}
                 }
 
+                if steps_taken >= self.deps.config.max_turn_steps {
+                    let err = EngineError::new(
+                        ErrorCode::InvalidState,
+                        "turn exceeded configured max_turn_steps",
+                    )
+                    .with_detail("max_turn_steps", self.deps.config.max_turn_steps);
+                    match self.drain_steer_or_finish(
+                        turn_id,
+                        generation,
+                        TurnFinishReason::Failed,
+                        Some(err),
+                    ) {
+                        PostStepAction::DrainSteer(steers) => {
+                            pending_inputs = steers;
+                            pending_from_steer = true;
+                            continue;
+                        }
+                        PostStepAction::Finished | PostStepAction::Superseded => return,
+                    }
+                }
+
                 let steers = self.take_queued_steers(turn_id, generation);
                 if !steers.is_empty() {
                     pending_inputs = steers;
@@ -531,7 +555,8 @@ impl SessionInner {
                 continue;
             }
 
-            match self.drain_steer_or_finish_completed(turn_id, generation) {
+            match self.drain_steer_or_finish(turn_id, generation, TurnFinishReason::Completed, None)
+            {
                 PostStepAction::DrainSteer(steers) => {
                     pending_inputs = steers;
                     pending_from_steer = true;
@@ -540,13 +565,6 @@ impl SessionInner {
                 PostStepAction::Finished | PostStepAction::Superseded => return,
             }
         }
-
-        let err = EngineError::new(
-            ErrorCode::InvalidState,
-            "turn exceeded configured max_turn_steps",
-        )
-        .with_detail("max_turn_steps", self.deps.config.max_turn_steps);
-        self.finish_turn_if_active(turn_id, generation, TurnFinishReason::Failed, Some(err));
     }
 
     async fn generate_with_retries(
@@ -598,18 +616,33 @@ impl SessionInner {
                     return GenerationAttempt::Terminal;
                 }
                 Some(Ok(outcome)) => {
-                    let unexpected_tool_calls = !params.allow_tools
-                        && outcome.status == ResponseStatus::Completed
-                        && outcome
-                            .parts
-                            .iter()
-                            .any(|part| matches!(part, mewmal_core::AssistantPart::ToolCall(_)));
-                    if unexpected_tool_calls {
-                        let err = EngineError::new(
-                            ErrorCode::ProtocolError,
-                            "model emitted tool calls despite tool_call capability being disabled",
-                        )
-                        .with_detail("model_id", params.selection.model_id.as_str());
+                    let protocol_violation = if outcome.status == ResponseStatus::Completed {
+                        let unexpected_tool_calls = !params.allow_tools
+                            && outcome
+                                .parts
+                                .iter()
+                                .any(|part| matches!(part, AssistantPart::ToolCall(_)));
+                        if unexpected_tool_calls {
+                            Some(
+                                EngineError::new(
+                                    ErrorCode::ProtocolError,
+                                    "model emitted tool calls despite tool_call capability being disabled",
+                                )
+                                .with_detail("model_id", params.selection.model_id.as_str()),
+                            )
+                        } else {
+                            first_duplicate_call_id(&outcome.parts).map(|duplicate_id| {
+                                EngineError::new(
+                                    ErrorCode::ProtocolError,
+                                    "model response contained duplicate tool call id",
+                                )
+                                .with_detail("call_id", duplicate_id.as_str())
+                            })
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(err) = protocol_violation {
                         let failed = AssistantResponse {
                             turn_id,
                             attempt,
@@ -790,4 +823,16 @@ impl SessionInner {
             }
         }
     }
+}
+
+fn first_duplicate_call_id(parts: &[AssistantPart]) -> Option<&CallId> {
+    let mut seen = HashSet::new();
+    for part in parts {
+        if let AssistantPart::ToolCall(call) = part
+            && !seen.insert(&call.id)
+        {
+            return Some(&call.id);
+        }
+    }
+    None
 }

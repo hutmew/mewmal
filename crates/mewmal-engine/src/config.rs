@@ -154,6 +154,14 @@ impl EngineConfig {
             )
             .with_detail("field", "event_buffer_capacity"));
         }
+        if self.event_buffer_capacity > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(EngineError::new(
+                ErrorCode::InvalidConfiguration,
+                "event_buffer_capacity exceeds supported maximum",
+            )
+            .with_detail("field", "event_buffer_capacity")
+            .with_detail("max", tokio::sync::Semaphore::MAX_PERMITS));
+        }
         if self.max_summary_tokens == 0 {
             return Err(EngineError::new(
                 ErrorCode::InvalidConfiguration,
@@ -338,5 +346,27 @@ mod tests {
             inverted_backoff.validate().unwrap_err().code,
             ErrorCode::InvalidConfiguration
         );
+    }
+
+    #[test]
+    fn engine_config_enforces_event_buffer_capacity_upper_bound() {
+        let max_supported = EngineConfig {
+            event_buffer_capacity: tokio::sync::Semaphore::MAX_PERMITS,
+            ..Default::default()
+        };
+        assert!(max_supported.validate().is_ok());
+
+        for oversized in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+            let cfg = EngineConfig {
+                event_buffer_capacity: oversized,
+                ..Default::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidConfiguration);
+            assert_eq!(
+                err.details.get("field"),
+                Some(&serde_json::json!("event_buffer_capacity"))
+            );
+        }
     }
 }

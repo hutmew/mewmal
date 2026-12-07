@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use mewmal_core::{
-    AssistantPart, AssistantResponse, CallId, ContentPart, ImageAvailability, ModelSelection,
-    Record, ResponseStatus, SelectionPatch, ShellExecution, ToolCall, ToolResult, ToolStatus,
-    Usage,
+    ApprovalAudit, AssistantPart, AssistantResponse, CallId, ContentPart, ImageAvailability,
+    ModelSelection, Record, ResponseStatus, SelectionPatch, ShellExecution, ToolCall, ToolResult,
+    ToolStatus, Usage,
     ports::{InputMessage, InputPart, InstructionEntry, Role},
 };
 
@@ -91,10 +91,18 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                     let expected_ids: HashSet<&CallId> =
                         expected_calls.iter().map(|call| &call.id).collect();
                     let mut matched: HashMap<&CallId, &ToolResult> = HashMap::new();
+                    let mut denied_approvals: HashMap<&CallId, &ApprovalAudit> = HashMap::new();
                     let mut deferred_shells: Vec<&ShellExecution> = Vec::new();
 
                     while index < slice.len() {
                         let next = &slice[index];
+                        if let Record::Approval(audit) = next {
+                            if !audit.approved && expected_ids.contains(&audit.call_id) {
+                                denied_approvals.entry(&audit.call_id).or_insert(audit);
+                            }
+                            index += 1;
+                            continue;
+                        }
                         if !next.is_model_visible() {
                             index += 1;
                             continue;
@@ -126,6 +134,21 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                     for call in expected_calls {
                         if let Some(actual) = matched.get(&call.id) {
                             result_parts.push(InputPart::ToolResult((*actual).clone()));
+                        } else if let Some(audit) = denied_approvals.get(&call.id) {
+                            let reason = audit
+                                .reason
+                                .as_deref()
+                                .filter(|text| !text.trim().is_empty())
+                                .unwrap_or("tool execution denied");
+                            result_parts.push(InputPart::ToolResult(ToolResult {
+                                call_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                status: ToolStatus::Denied,
+                                content: vec![ContentPart::Text {
+                                    text: reason.to_string(),
+                                }],
+                                metadata: None,
+                            }));
                         } else {
                             result_parts.push(InputPart::ToolResult(ToolResult {
                                 call_id: call.id.clone(),
@@ -1021,5 +1044,122 @@ mod tests {
             format_shell_execution(&base(ToolStatus::Failed, Some(2))),
             "$ sleep 10 (cwd: /workspace)\nstatus: failed\nexit_code: 2\npartial\n"
         );
+    }
+
+    #[test]
+    fn orphan_denied_approval_projects_as_denied_without_leaking_evidence() {
+        let turn_id = TurnId::new();
+        let c_denied_reason = ToolCall {
+            id: CallId::parse("c-denied-reason").unwrap(),
+            name: "mutate".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let c_denied_blank = ToolCall {
+            id: CallId::parse("c-denied-blank").unwrap(),
+            name: "mutate".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let c_approved_orphan = ToolCall {
+            id: CallId::parse("c-approved-orphan").unwrap(),
+            name: "mutate".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
+        let mut evidence = serde_json::Map::new();
+        evidence.insert("secret_rule".into(), json!("internal-only"));
+
+        let records = vec![
+            user_record("run tools", 1),
+            Record::Assistant(AssistantResponse {
+                turn_id,
+                attempt: 1,
+                selection: sample_selection(),
+                api_format: ApiFormat::Responses,
+                parts: vec![
+                    AssistantPart::ToolCall(c_denied_reason.clone()),
+                    AssistantPart::ToolCall(c_denied_blank.clone()),
+                    AssistantPart::ToolCall(c_approved_orphan.clone()),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: 2,
+            }),
+            Record::Approval(ApprovalAudit {
+                turn_id,
+                call_id: c_denied_reason.id.clone(),
+                tool_name: c_denied_reason.name.clone(),
+                policy_name: "policy-a".into(),
+                approved: false,
+                reason: Some("blocked by policy".into()),
+                evidence,
+                created_at_ms: 3,
+            }),
+            Record::Approval(ApprovalAudit {
+                turn_id,
+                call_id: c_denied_blank.id.clone(),
+                tool_name: c_denied_blank.name.clone(),
+                policy_name: "policy-a".into(),
+                approved: false,
+                reason: Some("   ".into()),
+                evidence: serde_json::Map::new(),
+                created_at_ms: 4,
+            }),
+            Record::Approval(ApprovalAudit {
+                turn_id,
+                call_id: c_approved_orphan.id.clone(),
+                tool_name: c_approved_orphan.name.clone(),
+                policy_name: "policy-a".into(),
+                approved: true,
+                reason: None,
+                evidence: serde_json::Map::new(),
+                created_at_ms: 5,
+            }),
+        ];
+
+        let projected = project_messages(&records);
+        assert_eq!(projected.len(), 3);
+        assert_eq!(projected[2].role, Role::User);
+        assert_eq!(projected[2].parts.len(), 3);
+
+        match &projected[2].parts[0] {
+            InputPart::ToolResult(r) => {
+                assert_eq!(r.call_id, c_denied_reason.id);
+                assert_eq!(r.status, ToolStatus::Denied);
+                assert_eq!(
+                    r.content,
+                    vec![ContentPart::Text {
+                        text: "blocked by policy".into()
+                    }]
+                );
+                assert_eq!(r.metadata, None);
+            }
+            other => panic!("expected denied tool result, got {other:?}"),
+        }
+        match &projected[2].parts[1] {
+            InputPart::ToolResult(r) => {
+                assert_eq!(r.call_id, c_denied_blank.id);
+                assert_eq!(r.status, ToolStatus::Denied);
+                assert_eq!(
+                    r.content,
+                    vec![ContentPart::Text {
+                        text: "tool execution denied".into()
+                    }]
+                );
+                assert_eq!(r.metadata, None);
+            }
+            other => panic!("expected default denied tool result, got {other:?}"),
+        }
+        match &projected[2].parts[2] {
+            InputPart::ToolResult(r) => {
+                assert_eq!(r.call_id, c_approved_orphan.id);
+                assert_eq!(r.status, ToolStatus::Interrupted);
+                assert_eq!(r.metadata, None);
+            }
+            other => panic!("expected interrupted tool result, got {other:?}"),
+        }
     }
 }

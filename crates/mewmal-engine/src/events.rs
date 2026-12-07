@@ -26,6 +26,28 @@ pub(crate) fn current_observer_context() -> Option<(SessionId, u64)> {
     OBSERVER_CONTEXT.try_with(|ctx| *ctx).ok()
 }
 
+async fn notify_observer_isolated(observer: &Arc<dyn SessionObserver>, envelope: &EventEnvelope) {
+    let Ok(mut fut) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.on_event(envelope)))
+    else {
+        return;
+    };
+    let _ = std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(())) | Err(_) => Poll::Ready(()),
+        }
+    })
+    .await;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(fut)));
+}
+
+async fn dispatch_to_observers(observers: &[Arc<dyn SessionObserver>], envelope: &EventEnvelope) {
+    for observer in observers {
+        notify_observer_isolated(observer, envelope).await;
+    }
+}
+
 pub(crate) struct EventHub {
     next_seq: u64,
     capacity: usize,
@@ -53,9 +75,7 @@ impl EventHub {
                 (session_id, instance_id),
                 async move {
                     while let Some(envelope) = rx.recv().await {
-                        for observer in &observers {
-                            observer.on_event(&envelope).await;
-                        }
+                        dispatch_to_observers(&observers, &envelope).await;
                     }
                 },
             ));
@@ -107,9 +127,7 @@ impl EventHub {
             let (tx, mut rx) = mpsc::channel::<EventEnvelope>(self.capacity);
             handle.spawn(async move {
                 while let Some(envelope) = rx.recv().await {
-                    for observer in &observers {
-                        observer.on_event(&envelope).await;
-                    }
+                    dispatch_to_observers(&observers, &envelope).await;
                 }
             });
             self.observer_tx = Some(tx);
@@ -306,5 +324,109 @@ mod tests {
         let active = hub.subscribe(None).unwrap();
         assert_eq!(hub.subscribers.len(), 1);
         drop(active);
+    }
+
+    #[test]
+    fn panicking_observer_does_not_drop_sibling_or_subsequent_events() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+
+        struct PanicOnceObserver {
+            panicked: AtomicBool,
+        }
+
+        #[async_trait]
+        impl SessionObserver for PanicOnceObserver {
+            fn name(&self) -> &str {
+                "panic-once"
+            }
+
+            async fn on_event(&self, envelope: &EventEnvelope) {
+                if !self.panicked.swap(true, Ordering::SeqCst) {
+                    panic!("observer boom at seq {}", envelope.seq);
+                }
+            }
+        }
+
+        struct CollectingObserver {
+            seen: Mutex<Vec<u64>>,
+        }
+
+        #[async_trait]
+        impl SessionObserver for CollectingObserver {
+            fn name(&self) -> &str {
+                "collector"
+            }
+
+            async fn on_event(&self, envelope: &EventEnvelope) {
+                self.seen.lock().unwrap().push(envelope.seq);
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let session_id = SessionId::new();
+            let panicker = Arc::new(PanicOnceObserver {
+                panicked: AtomicBool::new(false),
+            });
+            let collector = Arc::new(CollectingObserver {
+                seen: Mutex::new(Vec::new()),
+            });
+            let (mut hub, task) = EventHub::new(
+                session_id,
+                1,
+                16,
+                vec![
+                    Arc::clone(&panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&collector) as Arc<dyn SessionObserver>,
+                ],
+            );
+            for seq in 1..=3 {
+                hub.emit(
+                    Some(session_id),
+                    seq,
+                    EngineEvent::TurnStarted {
+                        turn_id: TurnId::new(),
+                    },
+                );
+            }
+            hub.close_channels();
+            task.unwrap().await.unwrap();
+            assert_eq!(*collector.seen.lock().unwrap(), vec![1, 2, 3]);
+
+            let global_panicker = Arc::new(PanicOnceObserver {
+                panicked: AtomicBool::new(false),
+            });
+            let global_collector = Arc::new(CollectingObserver {
+                seen: Mutex::new(Vec::new()),
+            });
+            let mut global_hub = EventHub::new_global(
+                16,
+                vec![
+                    Arc::clone(&global_panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&global_collector) as Arc<dyn SessionObserver>,
+                ],
+            );
+            for seq in 1..=3 {
+                global_hub.emit(
+                    None,
+                    seq,
+                    EngineEvent::TurnStarted {
+                        turn_id: TurnId::new(),
+                    },
+                );
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while global_collector.seen.lock().unwrap().len() < 3 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(*global_collector.seen.lock().unwrap(), vec![1, 2, 3]);
+        });
     }
 }

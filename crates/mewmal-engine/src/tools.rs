@@ -166,12 +166,30 @@ enum BatchEvent {
     AllTasksDone,
 }
 
+struct BatchCancelGuard(CancellationToken);
+
+impl Drop for BatchCancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn abort_and_drain_batch(
+    batch_cancel: &CancellationToken,
+    join_set: &mut JoinSet<SingleCallOutcome>,
+) {
+    batch_cancel.cancel();
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
+}
+
 async fn drain_ready_completed_outcomes(
     join_set: &mut JoinSet<SingleCallOutcome>,
     ctx: &ToolBatchContext,
+    turn_cancel: &CancellationToken,
 ) -> bool {
     while let Some(res) = join_set.try_join_next() {
-        if ctx.cancel.is_cancelled() {
+        if turn_cancel.is_cancelled() {
             return false;
         }
         if let Ok(SingleCallOutcome::Completed(item)) = res {
@@ -191,8 +209,12 @@ async fn drain_ready_completed_outcomes(
 
 pub(crate) async fn execute_tool_batch(
     calls: Vec<ToolCall>,
-    ctx: ToolBatchContext,
+    mut ctx: ToolBatchContext,
 ) -> BatchOutcome {
+    let turn_cancel = ctx.cancel.clone();
+    let batch_cancel = turn_cancel.child_token();
+    ctx.cancel = batch_cancel.clone();
+    let _batch_guard = BatchCancelGuard(batch_cancel.clone());
     let ctx = Arc::new(ctx);
     let (approval_tx, mut approval_rx) =
         mpsc::channel::<ApprovalPersistRequest>(calls.len().max(1));
@@ -207,9 +229,9 @@ pub(crate) async fn execute_tool_batch(
 
     loop {
         let next_event = {
-            let mut cancelled = pin!(ctx.cancel.cancelled());
+            let mut cancelled = pin!(turn_cancel.cancelled());
             std::future::poll_fn(|cx| {
-                if ctx.cancel.is_cancelled() || cancelled.as_mut().poll(cx).is_ready() {
+                if turn_cancel.is_cancelled() || cancelled.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(BatchEvent::Cancelled);
                 }
                 match join_set.poll_join_next(cx) {
@@ -229,7 +251,7 @@ pub(crate) async fn execute_tool_batch(
 
         match next_event {
             BatchEvent::Cancelled => {
-                join_set.abort_all();
+                abort_and_drain_batch(&batch_cancel, &mut join_set).await;
                 return BatchOutcome::Cancelled;
             }
             BatchEvent::AllTasksDone => break,
@@ -238,14 +260,16 @@ pub(crate) async fn execute_tool_batch(
                     let _ = req.reply.send(());
                 }
                 Ok(false) => {
-                    join_set.abort_all();
+                    abort_and_drain_batch(&batch_cancel, &mut join_set).await;
                     return BatchOutcome::Cancelled;
                 }
                 Err(err) => {
                     drop(req.reply);
-                    let not_cancelled = drain_ready_completed_outcomes(&mut join_set, &ctx).await;
-                    join_set.abort_all();
-                    if !not_cancelled || ctx.cancel.is_cancelled() {
+                    batch_cancel.cancel();
+                    let not_cancelled =
+                        drain_ready_completed_outcomes(&mut join_set, &ctx, &turn_cancel).await;
+                    abort_and_drain_batch(&batch_cancel, &mut join_set).await;
+                    if !not_cancelled || turn_cancel.is_cancelled() {
                         return BatchOutcome::Cancelled;
                     }
                     return BatchOutcome::Failed(err);
@@ -259,14 +283,15 @@ pub(crate) async fn execute_tool_batch(
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        join_set.abort_all();
+                        abort_and_drain_batch(&batch_cancel, &mut join_set).await;
                         return BatchOutcome::Cancelled;
                     }
                     Err(err) => {
+                        batch_cancel.cancel();
                         let not_cancelled =
-                            drain_ready_completed_outcomes(&mut join_set, &ctx).await;
-                        join_set.abort_all();
-                        if !not_cancelled || ctx.cancel.is_cancelled() {
+                            drain_ready_completed_outcomes(&mut join_set, &ctx, &turn_cancel).await;
+                        abort_and_drain_batch(&batch_cancel, &mut join_set).await;
+                        if !not_cancelled || turn_cancel.is_cancelled() {
                             return BatchOutcome::Cancelled;
                         }
                         return BatchOutcome::Failed(err);
@@ -274,12 +299,15 @@ pub(crate) async fn execute_tool_batch(
                 }
             }
             BatchEvent::TaskFinished(Ok(SingleCallOutcome::Cancelled)) => {
-                join_set.abort_all();
+                abort_and_drain_batch(&batch_cancel, &mut join_set).await;
                 return BatchOutcome::Cancelled;
             }
             BatchEvent::TaskFinished(Err(join_err)) => {
-                join_set.abort_all();
-                if ctx.cancel.is_cancelled() {
+                batch_cancel.cancel();
+                let not_cancelled =
+                    drain_ready_completed_outcomes(&mut join_set, &ctx, &turn_cancel).await;
+                abort_and_drain_batch(&batch_cancel, &mut join_set).await;
+                if !not_cancelled || turn_cancel.is_cancelled() {
                     return BatchOutcome::Cancelled;
                 }
                 return BatchOutcome::Failed(EngineError::new(
@@ -290,7 +318,7 @@ pub(crate) async fn execute_tool_batch(
         }
     }
 
-    if ctx.cancel.is_cancelled() {
+    if turn_cancel.is_cancelled() {
         return BatchOutcome::Cancelled;
     }
 
@@ -339,6 +367,18 @@ async fn execute_single_call(
             return completed_error(&ctx, call, None, status, err);
         }
     };
+
+    if prepared.call.id != call.id || prepared.call.name != call.name {
+        let err = EngineError::new(
+            ErrorCode::ProtocolError,
+            "tool prepare returned mismatched call id or name",
+        )
+        .with_detail("expected_call_id", call.id.as_str())
+        .with_detail("actual_call_id", prepared.call.id.as_str())
+        .with_detail("expected_tool_name", call.name.clone())
+        .with_detail("actual_tool_name", prepared.call.name.clone());
+        return completed_error(&ctx, call, None, ToolStatus::Failed, err);
+    }
 
     if ctx.tool_ctx.read_only && !prepared.read_only {
         let err = EngineError::new(

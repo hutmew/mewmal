@@ -106,6 +106,13 @@ impl InteractionBroker {
             )
             .with_detail("interaction_id", interaction_id.to_string()));
         }
+        if entry.tx.is_closed() {
+            return Err(EngineError::new(
+                ErrorCode::InvalidState,
+                "interaction is no longer active",
+            )
+            .with_detail("interaction_id", interaction_id.to_string()));
+        }
         response.validate_for(&entry.request)?;
         let removed = self
             .pending
@@ -258,6 +265,31 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.code, ErrorCode::Cancelled);
             assert!(broker.lock().unwrap().pending_requests().is_empty());
+
+            let (closed_id, closed_rx) = broker.lock().unwrap().register(
+                approval_kind(),
+                1,
+                session_id,
+                &mut events,
+                &clock,
+            );
+            let seq_before = events.current_seq();
+            drop(closed_rx);
+            let closed_err = broker
+                .lock()
+                .unwrap()
+                .reply(
+                    closed_id,
+                    InteractionResponse::ToolApproval(ToolApprovalDecision::Approve),
+                    1,
+                    session_id,
+                    &mut events,
+                    &clock,
+                )
+                .unwrap_err();
+            assert_eq!(closed_err.code, ErrorCode::InvalidState);
+            assert_eq!(events.current_seq(), seq_before);
+            assert_eq!(broker.lock().unwrap().pending_requests().len(), 1);
         });
     }
 }

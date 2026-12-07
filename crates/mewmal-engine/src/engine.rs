@@ -488,7 +488,7 @@ impl Engine for DefaultEngine {
         }
         self.reject_incomplete_session(session_id).await?;
 
-        let writer = self.store.open(session_id).await?;
+        let mut writer = self.store.open(session_id).await?;
         let selection = match projection::last_selection(writer.records()) {
             Some(persisted) => persisted,
             None => self.deps.config.default_selection.clone(),
@@ -504,6 +504,16 @@ impl Engine for DefaultEngine {
         } else {
             Vec::new()
         };
+        let reconciled = crate::session::reconcile_metadata(
+            writer.header(),
+            writer.metadata(),
+            writer.records(),
+        );
+        let metadata_warning = if reconciled != *writer.metadata() {
+            writer.update_metadata(reconciled).await.err()
+        } else {
+            None
+        };
 
         let runtime = Arc::new(SessionRuntime::from_writer(
             writer,
@@ -511,8 +521,13 @@ impl Engine for DefaultEngine {
             instructions,
             Arc::clone(&self.deps),
         ));
-        let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-        sessions.insert_active(session_id, Arc::clone(&runtime));
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+            sessions.insert_active(session_id, Arc::clone(&runtime));
+        }
+        if let Some(warning) = metadata_warning {
+            runtime.emit_warning(warning);
+        }
         Ok(runtime)
     }
 
