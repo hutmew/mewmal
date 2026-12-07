@@ -877,6 +877,7 @@ impl ExecutionEnvironment for ScriptedEnv {
 struct HookedWriter {
     inner: Box<dyn SessionWriter>,
     fail_append: Arc<dyn Fn(&Record) -> bool + Send + Sync>,
+    panic_append: Arc<dyn Fn(&Record) -> bool + Send + Sync>,
     fail_metadata: Arc<AtomicBool>,
     gate_match: Arc<dyn Fn(&Record) -> bool + Send + Sync>,
     gate_after_inner: bool,
@@ -908,6 +909,9 @@ impl SessionWriter for HookedWriter {
                 }
                 let _ = rx.await;
             }
+        }
+        if (self.panic_append)(&record) {
+            panic!("injected append panic");
         }
         if (self.fail_append)(&record) {
             return Err(EngineError::new(
@@ -954,6 +958,7 @@ impl SessionWriter for HookedWriter {
 struct HookedStore {
     inner: Arc<InMemoryStore>,
     fail_append: Arc<dyn Fn(&Record) -> bool + Send + Sync>,
+    panic_append: Arc<dyn Fn(&Record) -> bool + Send + Sync>,
     fail_metadata: Arc<AtomicBool>,
     gate_match: Arc<dyn Fn(&Record) -> bool + Send + Sync>,
     gate_after_inner: bool,
@@ -966,6 +971,7 @@ impl HookedStore {
         Self {
             inner,
             fail_append: Arc::new(|_| false),
+            panic_append: Arc::new(|_| false),
             fail_metadata: Arc::new(AtomicBool::new(false)),
             gate_match: Arc::new(|_| false),
             gate_after_inner: false,
@@ -976,6 +982,11 @@ impl HookedStore {
 
     fn with_fail_append(mut self, pred: impl Fn(&Record) -> bool + Send + Sync + 'static) -> Self {
         self.fail_append = Arc::new(pred);
+        self
+    }
+
+    fn with_panic_append(mut self, pred: impl Fn(&Record) -> bool + Send + Sync + 'static) -> Self {
+        self.panic_append = Arc::new(pred);
         self
     }
 
@@ -1002,6 +1013,7 @@ impl HookedStore {
         Box::new(HookedWriter {
             inner,
             fail_append: Arc::clone(&self.fail_append),
+            panic_append: Arc::clone(&self.panic_append),
             fail_metadata: Arc::clone(&self.fail_metadata),
             gate_match: Arc::clone(&self.gate_match),
             gate_after_inner: self.gate_after_inner,
@@ -1635,6 +1647,158 @@ fn bug02_late_completed_sibling_is_persisted_when_batch_fails() {
                 .iter()
                 .any(|r| matches!(r, Record::Tool(t) if t.call.id.as_str() == "c-fail"))
         );
+    });
+}
+
+#[test]
+fn bug02_batch_driver_panic_drains_siblings_before_emitting_turn_finished() {
+    struct DropMarker {
+        dropped: Arc<AtomicBool>,
+        cancelled_on_drop: Arc<AtomicBool>,
+        cancel: CancellationToken,
+        drop_entered: Option<oneshot::Sender<()>>,
+        drop_release: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Drop for DropMarker {
+        fn drop(&mut self) {
+            self.cancelled_on_drop
+                .store(self.cancel.is_cancelled(), Ordering::SeqCst);
+            if let Some(tx) = self.drop_entered.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.drop_release.take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let panic_enabled = Arc::new(AtomicBool::new(true));
+        let panic_flag = Arc::clone(&panic_enabled);
+        let backing = Arc::new(InMemoryStore::default());
+        let store = Arc::new(
+            HookedStore::new(Arc::clone(&backing)).with_panic_append(move |r| {
+                panic_flag.load(Ordering::SeqCst)
+                    && matches!(r, Record::Tool(t) if t.call.id.as_str() == "c-panic")
+            }),
+        );
+        let adapter = Arc::new(ScriptedAdapter::new());
+        adapter.push_outcome(Ok(calls_outcome(vec![
+            tool_call("c-panic", "panic_tool", json!({})),
+            tool_call("c-slow", "slow_write", json!({})),
+        ])));
+        adapter.push_outcome(Ok(calls_outcome(vec![tool_call(
+            "c-probe",
+            "probe_write",
+            json!({}),
+        )])));
+        adapter.push_outcome(Ok(text_outcome("recovered")));
+
+        let slow_started = Arc::new(Notify::new());
+        let slow_dropped = Arc::new(AtomicBool::new(false));
+        let slow_cancelled_on_drop = Arc::new(AtomicBool::new(false));
+        let (drop_entered_tx, drop_entered_rx) = oneshot::channel::<()>();
+        let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel::<()>();
+        let drop_entered_slot = Arc::new(Mutex::new(Some(drop_entered_tx)));
+        let drop_release_slot = Arc::new(Mutex::new(Some(drop_release_rx)));
+
+        let slow = SimpleTool::new("slow_write", false, false, &["lock-driver-panic"], {
+            let slow_started = Arc::clone(&slow_started);
+            let slow_dropped = Arc::clone(&slow_dropped);
+            let slow_cancelled_on_drop = Arc::clone(&slow_cancelled_on_drop);
+            let drop_entered_slot = Arc::clone(&drop_entered_slot);
+            let drop_release_slot = Arc::clone(&drop_release_slot);
+            move |_prepared, cancel| {
+                let slow_started = Arc::clone(&slow_started);
+                let slow_dropped = Arc::clone(&slow_dropped);
+                let slow_cancelled_on_drop = Arc::clone(&slow_cancelled_on_drop);
+                let drop_entered = drop_entered_slot.lock().unwrap().take();
+                let drop_release = drop_release_slot.lock().unwrap().take();
+                Box::pin(async move {
+                    let _marker = DropMarker {
+                        dropped: slow_dropped,
+                        cancelled_on_drop: slow_cancelled_on_drop,
+                        cancel: cancel.clone(),
+                        drop_entered,
+                        drop_release,
+                    };
+                    slow_started.notify_one();
+                    cancel.cancelled().await;
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Interrupted,
+                        content: vec![ContentPart::Text {
+                            text: "stopped".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            }
+        });
+        let panic_tool = SimpleTool::new("panic_tool", true, false, &[], {
+            let slow_started = Arc::clone(&slow_started);
+            move |_prepared, _cancel| {
+                let slow_started = Arc::clone(&slow_started);
+                Box::pin(async move {
+                    slow_started.notified().await;
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text { text: "ok".into() }],
+                        metadata: None,
+                    })
+                })
+            }
+        });
+        let probe = SimpleTool::new("probe_write", false, false, &["lock-driver-panic"], {
+            move |_prepared, _cancel| {
+                Box::pin(async move {
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "probed".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            }
+        });
+
+        let engine = EngineBuilder::new(store as Arc<dyn SessionStore>)
+            .with_connection(sample_connection("conn-a", None))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(StaticToolProvider::new(vec![
+                Arc::new(slow),
+                Arc::new(panic_tool),
+                Arc::new(probe),
+            ])))
+            .build()
+            .unwrap();
+        let session = engine.create_session(create_req()).await.unwrap();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let turn_id = session.submit_turn(TurnInput::text("t1")).await.unwrap();
+        wait_signal("slow_write drop entered", drop_entered_rx).await;
+        tokio::task::yield_now().await;
+        assert!(slow_cancelled_on_drop.load(Ordering::SeqCst));
+        assert_eq!(session.snapshot().await.unwrap().active_turn, Some(turn_id));
+
+        drop_release_tx.send(()).unwrap();
+        let (_, reason1, err1) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason1, TurnFinishReason::Failed);
+        assert_eq!(err1.unwrap().code, ErrorCode::Internal);
+        assert!(slow_dropped.load(Ordering::SeqCst));
+
+        panic_enabled.store(false, Ordering::SeqCst);
+        let turn2 = session.submit_turn(TurnInput::text("t2")).await.unwrap();
+        let (_, reason2, err2) = collect_until_turn_finished(&mut stream, turn2).await;
+        assert_eq!(reason2, TurnFinishReason::Completed);
+        assert!(err2.is_none());
     });
 }
 

@@ -265,7 +265,7 @@ pub(crate) fn project_compaction_records(
     let slice = &prefix[start..];
     let mut materialized_denials = materialize_orphan_denied_tool_records(slice);
     for (idx, record) in slice.iter().enumerate() {
-        if let Some(synthesized) = materialized_denials.remove(&idx) {
+        if let Some((_, synthesized)) = materialized_denials.remove(&idx) {
             projected.push(synthesized);
             continue;
         }
@@ -506,7 +506,9 @@ pub(crate) fn build_initial_session_records(
     records
 }
 
-fn materialize_orphan_denied_tool_records(source_records: &[Record]) -> HashMap<usize, Record> {
+fn materialize_orphan_denied_tool_records(
+    source_records: &[Record],
+) -> HashMap<usize, (usize, Record)> {
     let mut materialized = HashMap::new();
     let mut index = 0;
     while index < source_records.len() {
@@ -515,6 +517,7 @@ fn materialize_orphan_denied_tool_records(source_records: &[Record]) -> HashMap<
         let Record::Assistant(assistant) = record else {
             continue;
         };
+        let assistant_idx = index - 1;
         if assistant.status != ResponseStatus::Completed {
             continue;
         }
@@ -576,20 +579,23 @@ fn materialize_orphan_denied_tool_records(source_records: &[Record]) -> HashMap<
             let reason = projection::denied_approval_reason(audit);
             materialized.insert(
                 slot_idx,
-                Record::Tool(ToolExecution {
-                    turn_id: assistant.turn_id,
-                    call: call.clone(),
-                    result: ToolResult {
-                        call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        status: ToolStatus::Denied,
-                        content: vec![ContentPart::Text {
-                            text: reason.to_string(),
-                        }],
-                        metadata: None,
-                    },
-                    created_at_ms: audit.created_at_ms,
-                }),
+                (
+                    assistant_idx,
+                    Record::Tool(ToolExecution {
+                        turn_id: assistant.turn_id,
+                        call: call.clone(),
+                        result: ToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            status: ToolStatus::Denied,
+                            content: vec![ContentPart::Text {
+                                text: reason.to_string(),
+                            }],
+                            metadata: None,
+                        },
+                        created_at_ms: audit.created_at_ms,
+                    }),
+                ),
             );
         }
     }
@@ -611,7 +617,24 @@ pub(crate) fn build_forked_records(
         now,
     );
     let base_offset = initial_store_len + records.len();
+    let compaction_boundaries: Vec<usize> = source_records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Compaction(compaction) if !compaction.summary.trim().is_empty() => Some(
+                compaction
+                    .boundary
+                    .covered_record_count
+                    .min(source_records.len()),
+            ),
+            _ => None,
+        })
+        .collect();
     let mut materialized_denials = materialize_orphan_denied_tool_records(source_records);
+    materialized_denials.retain(|&slot_idx, (assistant_idx, _)| {
+        !compaction_boundaries
+            .iter()
+            .any(|&covered| *assistant_idx < covered && covered <= slot_idx)
+    });
 
     let keep: Vec<bool> = source_records
         .iter()
@@ -636,7 +659,7 @@ pub(crate) fn build_forked_records(
         if !kept {
             continue;
         }
-        if let Some(synthesized) = materialized_denials.remove(&idx) {
+        if let Some((_, synthesized)) = materialized_denials.remove(&idx) {
             records.push(synthesized);
             continue;
         }
@@ -662,7 +685,8 @@ mod tests {
     use mewmal_core::{
         ApiFormat, ApprovalAudit, AssistantResponse, CompactionId, CompactionRecord, ContentPart,
         ExecutionId, ModelRate, RequestOptions, SessionHeader, SessionId, ShellExecution, ToolCall,
-        ToolExecution, ToolResult, ToolStatus, UserMessage, record::RECORD_FORMAT_VERSION,
+        ToolExecution, ToolResult, ToolStatus, UserMessage, ports::InputPart,
+        record::RECORD_FORMAT_VERSION,
     };
     use serde_json::Map;
 
@@ -1458,6 +1482,204 @@ mod tests {
             vec![ContentPart::Text {
                 text: "orphan denial".into()
             }]
+        );
+    }
+
+    #[test]
+    fn fork_and_projection_drop_orphan_denied_approval_split_by_legacy_compaction() {
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let t3 = TurnId::new();
+        let call_orphan = CallId::parse("call-orphan").unwrap();
+        let records = vec![
+            header(1),
+            user(t1, "run", 2),
+            Record::Assistant(AssistantResponse {
+                turn_id: t1,
+                attempt: 1,
+                selection: sample_selection("model-a"),
+                api_format: ApiFormat::Responses,
+                parts: vec![AssistantPart::ToolCall(ToolCall {
+                    id: call_orphan.clone(),
+                    name: "guarded".into(),
+                    arguments: serde_json::json!({}),
+                    provider_state: None,
+                })],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: 3,
+            }),
+            Record::Approval(ApprovalAudit {
+                turn_id: t1,
+                call_id: call_orphan.clone(),
+                tool_name: "guarded".into(),
+                policy_name: "policy".into(),
+                approved: false,
+                reason: Some("blocked by legacy policy".into()),
+                evidence: Map::new(),
+                created_at_ms: 4,
+            }),
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "legacy summary".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count: 3,
+                    fingerprint: None,
+                },
+                wait_duration_ms: 0,
+                completed_in_background: false,
+                created_at_ms: 5,
+            }),
+            user(t2, "next", 6),
+        ];
+
+        let parent_messages = projection::project_messages(&records);
+        assert!(!parent_messages.iter().any(|message| {
+            message
+                .parts
+                .iter()
+                .any(|part| matches!(part, InputPart::ToolResult(_)))
+        }));
+        let parent_compaction = project_compaction_records(&records, records.len());
+        assert!(
+            !parent_compaction
+                .iter()
+                .any(|record| matches!(record, Record::Tool(_) | Record::Approval(_)))
+        );
+
+        let appended =
+            build_forked_records(&records, &SessionConfig::default(), false, vec![], 1, 10);
+        let mut child = vec![header(10)];
+        child.extend(appended);
+
+        let child_compaction = project_compaction_records(&child, child.len());
+        assert_eq!(child_compaction.len(), 2);
+        assert!(matches!(
+            &child_compaction[0],
+            Record::Compaction(c) if c.summary == "legacy summary"
+        ));
+        assert!(matches!(
+            &child_compaction[1],
+            Record::User(u) if u.turn_id == t2
+                && u.parts == vec![ContentPart::Text { text: "next".into() }]
+        ));
+        assert!(
+            !child_compaction
+                .iter()
+                .any(|record| matches!(record, Record::Tool(_) | Record::Approval(_)))
+        );
+        assert!(
+            !child
+                .iter()
+                .any(|record| matches!(record, Record::Tool(_) | Record::Approval(_)))
+        );
+        let child_messages = projection::project_messages(&child);
+        assert_eq!(child_messages, parent_messages);
+        assert!(!child_messages.iter().any(|message| {
+            message
+                .parts
+                .iter()
+                .any(|part| matches!(part, InputPart::ToolResult(_)))
+        }));
+
+        let call_after = CallId::parse("call-after").unwrap();
+        let mut records_with_post_denial = records;
+        records_with_post_denial.push(Record::Assistant(AssistantResponse {
+            turn_id: t2,
+            attempt: 1,
+            selection: sample_selection("model-a"),
+            api_format: ApiFormat::Responses,
+            parts: vec![AssistantPart::ToolCall(ToolCall {
+                id: call_after.clone(),
+                name: "guarded".into(),
+                arguments: serde_json::json!({}),
+                provider_state: None,
+            })],
+            status: ResponseStatus::Completed,
+            reason: None,
+            usage: None,
+            effective_service_tier: None,
+            created_at_ms: 7,
+        }));
+        records_with_post_denial.push(Record::Approval(ApprovalAudit {
+            turn_id: t2,
+            call_id: call_after.clone(),
+            tool_name: "guarded".into(),
+            policy_name: "policy".into(),
+            approved: false,
+            reason: Some("post-boundary denial".into()),
+            evidence: Map::new(),
+            created_at_ms: 8,
+        }));
+        records_with_post_denial.push(user(t3, "final", 9));
+
+        let post_parent_compaction =
+            project_compaction_records(&records_with_post_denial, records_with_post_denial.len());
+        assert!(
+            !post_parent_compaction
+                .iter()
+                .any(|record| matches!(record, Record::Approval(_)))
+        );
+        let post_parent_tools: Vec<&ToolExecution> = post_parent_compaction
+            .iter()
+            .filter_map(|record| match record {
+                Record::Tool(tool) => Some(tool),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(post_parent_tools.len(), 1);
+        assert_eq!(post_parent_tools[0].result.call_id, call_after);
+        assert_eq!(post_parent_tools[0].result.status, ToolStatus::Denied);
+        assert_eq!(
+            post_parent_tools[0].result.content,
+            vec![ContentPart::Text {
+                text: "post-boundary denial".into()
+            }]
+        );
+
+        let post_appended = build_forked_records(
+            &records_with_post_denial,
+            &SessionConfig::default(),
+            false,
+            vec![],
+            1,
+            20,
+        );
+        let mut post_child = vec![header(20)];
+        post_child.extend(post_appended);
+
+        assert!(
+            !post_child
+                .iter()
+                .any(|record| matches!(record, Record::Approval(_)))
+        );
+        let post_child_compaction = project_compaction_records(&post_child, post_child.len());
+        assert!(
+            !post_child_compaction
+                .iter()
+                .any(|record| matches!(record, Record::Approval(_)))
+        );
+        let post_child_tools: Vec<&ToolExecution> = post_child_compaction
+            .iter()
+            .filter_map(|record| match record {
+                Record::Tool(tool) => Some(tool),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(post_child_tools.len(), 1);
+        assert_eq!(post_child_tools[0].result.call_id, call_after);
+        assert_eq!(post_child_tools[0].result.status, ToolStatus::Denied);
+        assert_eq!(
+            post_child_tools[0].result.content,
+            vec![ContentPart::Text {
+                text: "post-boundary denial".into()
+            }]
+        );
+        assert_eq!(
+            projection::project_messages(&post_child),
+            projection::project_messages(&records_with_post_denial)
         );
     }
 }
