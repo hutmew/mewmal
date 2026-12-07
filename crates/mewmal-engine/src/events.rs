@@ -172,6 +172,7 @@ impl EventHub {
         let last_emitted_seq = replay.back().map(|envelope| envelope.seq).unwrap_or(cutoff);
         let (tx, rx) = mpsc::channel(self.capacity);
         if !self.closed {
+            self.subscribers.retain(|existing| !existing.is_closed());
             self.subscribers.push(tx);
         }
 
@@ -293,5 +294,17 @@ mod tests {
         );
         assert!(hub.subscribe(Some(2)).is_ok());
         assert!(hub.subscribe(Some(4)).is_ok());
+    }
+
+    #[test]
+    fn subscribe_prunes_closed_subscribers_without_emitting() {
+        let mut hub = EventHub::new_global(8, Vec::new());
+        for _ in 0..16 {
+            let stream = hub.subscribe(None).unwrap();
+            drop(stream);
+        }
+        let active = hub.subscribe(None).unwrap();
+        assert_eq!(hub.subscribers.len(), 1);
+        drop(active);
     }
 }

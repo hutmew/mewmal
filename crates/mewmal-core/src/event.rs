@@ -81,9 +81,6 @@ pub struct AuthFlowStart {
 pub enum AuthFlowEvent {
     Started {
         provider_id: ProviderId,
-        auth_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        user_code: Option<String>,
     },
     Completed {
         provider_id: ProviderId,
@@ -279,8 +276,6 @@ mod tests {
                 session_id: None,
                 event: EngineEvent::AuthFlow(AuthFlowEvent::Started {
                     provider_id: ProviderId::parse("synthetic-oauth").unwrap(),
-                    auth_url: "https://auth.example.test/authorize".into(),
-                    user_code: Some("ABCD-1234".into()),
                 }),
             },
             EventEnvelope {

@@ -846,10 +846,11 @@ fn start_auth_flow_streams_events_persists_opaque_metadata_and_supports_bounded_
             e1.event,
             EngineEvent::AuthFlow(AuthFlowEvent::Started {
                 provider_id: pid.clone(),
-                auth_url: "https://auth.example.test/device".into(),
-                user_code: Some("ABCD-1234".into()),
             })
         );
+        let e1_json = serde_json::to_string(&e1).unwrap();
+        assert!(!e1_json.contains("https://auth.example.test/device"));
+        assert!(!e1_json.contains("ABCD-1234"));
 
         let creds = sample_credentials("tok-1");
         let identity = sample_identity("u1@example.test");
@@ -1760,5 +1761,78 @@ fn global_observer_restarts_worker_across_tokio_runtimes() {
             .unwrap();
         assert_eq!(o3, e3);
         assert_eq!(o4, e4);
+    });
+}
+
+#[test]
+fn provider_id_with_delimiters_uses_escaped_credential_key_without_collision() {
+    block_on(async {
+        let cred_store = Arc::new(InMemoryCredentialStore::default());
+        let unrelated_key = "oauth:tenant:a%25b";
+        let unrelated_cred = Credential::OAuth {
+            credentials: sample_credentials("tok-unrelated"),
+            identity: None,
+        };
+        cred_store.put_sync(unrelated_key, unrelated_cred.clone());
+
+        let provider = FakeOAuthProvider::new("tenant:a%b", vec![OAuthMethod::DeviceCode]);
+        provider.queue_start(StartBehavior::Immediate(Ok(sample_handle(
+            "https://auth.example.test/delim",
+            Some("SECRET-999"),
+            WaitBehavior::Immediate(Ok((
+                sample_credentials("tok-delim"),
+                Some(sample_identity("delim@example.test")),
+            ))),
+        ))));
+
+        let (observer, mut observed_rx) = RecordingObserver::new();
+        let engine = EngineBuilder::new(Arc::new(StubSessionStore))
+            .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
+            .with_oauth_provider(provider)
+            .with_observer(Arc::new(observer))
+            .build()
+            .unwrap();
+
+        let pid = ProviderId::parse("tenant:a%b").unwrap();
+        let mut stream = engine.subscribe(None).await.unwrap();
+        let started = engine.start_auth_flow(&pid, None).await.unwrap();
+        assert_eq!(started.user_code.as_deref(), Some("SECRET-999"));
+
+        let e1 = next_envelope(&mut stream).await;
+        let e2 = next_envelope(&mut stream).await;
+        assert_eq!(
+            e1.event,
+            EngineEvent::AuthFlow(AuthFlowEvent::Started {
+                provider_id: pid.clone(),
+            })
+        );
+        assert!(matches!(
+            e2.event,
+            EngineEvent::AuthFlow(AuthFlowEvent::Completed { .. })
+        ));
+
+        let o1 = tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+            .await
+            .expect("observer missed started event")
+            .unwrap();
+        let o1_json = serde_json::to_string(&o1).unwrap();
+        assert!(!o1_json.contains("SECRET-999"));
+        assert!(!o1_json.contains("https://auth.example.test/delim"));
+
+        assert_eq!(
+            cred_store.get_sync("oauth:tenant%3Aa%25b"),
+            Some(Credential::OAuth {
+                credentials: sample_credentials("tok-delim"),
+                identity: Some(sample_identity("delim@example.test")),
+            })
+        );
+        assert_eq!(
+            cred_store.get_sync(unrelated_key),
+            Some(unrelated_cred.clone())
+        );
+
+        engine.logout(&pid).await.unwrap();
+        assert_eq!(cred_store.get_sync("oauth:tenant%3Aa%25b"), None);
+        assert_eq!(cred_store.get_sync(unrelated_key), Some(unrelated_cred));
     });
 }

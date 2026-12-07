@@ -15,8 +15,23 @@ use crate::config::{Clock, ConnectionProfile};
 use crate::events::EventHub;
 use crate::race_cancel;
 
+pub(crate) fn encode_credential_key_segment(raw: &str) -> String {
+    let mut encoded = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            ':' => encoded.push_str("%3A"),
+            other => encoded.push(other),
+        }
+    }
+    encoded
+}
+
 pub(crate) fn oauth_credential_key(provider_id: &ProviderId) -> String {
-    format!("oauth:{provider_id}")
+    format!(
+        "oauth:{}",
+        encode_credential_key_segment(provider_id.as_str())
+    )
 }
 
 pub(crate) fn resolve_auth_connection_id(
@@ -548,8 +563,8 @@ impl AuthManager {
 
         let started = AuthFlowStart {
             provider_id: provider_id.clone(),
-            auth_url: auth_url.clone(),
-            user_code: user_code.clone(),
+            auth_url,
+            user_code,
         };
         let exit_guard = {
             let mut state = self
@@ -588,8 +603,6 @@ impl AuthManager {
                 started_at_ms,
                 EngineEvent::AuthFlow(AuthFlowEvent::Started {
                     provider_id: provider_id.clone(),
-                    auth_url,
-                    user_code,
                 }),
             );
             FlowExitGuard {
@@ -700,14 +713,130 @@ impl Drop for AuthManager {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use mewmal_core::ApiFormat;
 
     use super::*;
 
+    fn decode_credential_key_segment(encoded: &str) -> Result<String> {
+        let mut decoded = String::with_capacity(encoded.len());
+        let bytes = encoded.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b':' => {
+                    return Err(EngineError::new(
+                        ErrorCode::InvalidInput,
+                        "credential key segment contains unescaped delimiter",
+                    ));
+                }
+                b'%' => {
+                    if index + 2 >= bytes.len() {
+                        return Err(EngineError::new(
+                            ErrorCode::InvalidInput,
+                            "credential key segment contains truncated escape sequence",
+                        ));
+                    }
+                    match &encoded[index..index + 3] {
+                        "%25" => decoded.push('%'),
+                        "%3A" => decoded.push(':'),
+                        _ => {
+                            return Err(EngineError::new(
+                                ErrorCode::InvalidInput,
+                                "credential key segment contains unsupported escape sequence",
+                            ));
+                        }
+                    }
+                    index += 3;
+                }
+                _ => {
+                    let ch = encoded[index..].chars().next().unwrap();
+                    decoded.push(ch);
+                    index += ch.len_utf8();
+                }
+            }
+        }
+        Ok(decoded)
+    }
+
+    fn parse_oauth_credential_key(key: &str) -> Result<(ProviderId, Option<ConnectionId>)> {
+        let rest = key.strip_prefix("oauth:").ok_or_else(|| {
+            EngineError::new(
+                ErrorCode::InvalidInput,
+                "credential key missing oauth prefix",
+            )
+        })?;
+        let mut parts = rest.split(':');
+        let provider_raw = parts.next().ok_or_else(|| {
+            EngineError::new(ErrorCode::InvalidInput, "credential key missing provider")
+        })?;
+        let provider_id = ProviderId::parse(decode_credential_key_segment(provider_raw)?)?;
+        let connection_id = match (parts.next(), parts.next()) {
+            (None, _) => None,
+            (Some(conn_raw), None) => Some(ConnectionId::parse(decode_credential_key_segment(
+                conn_raw,
+            )?)?),
+            (Some(_), Some(_)) => {
+                return Err(EngineError::new(
+                    ErrorCode::InvalidInput,
+                    "credential key has too many segments",
+                ));
+            }
+        };
+        Ok((provider_id, connection_id))
+    }
+
     #[test]
-    fn oauth_credential_key_uses_provider_namespace() {
-        let pid = ProviderId::parse("synthetic-oauth").unwrap();
-        assert_eq!(oauth_credential_key(&pid), "oauth:synthetic-oauth");
+    fn oauth_credential_key_uses_injective_reversible_segment_encoding() {
+        let cases = [
+            ("synthetic-oauth", "oauth:synthetic-oauth"),
+            ("openai_codex", "oauth:openai_codex"),
+            ("a:b%c", "oauth:a%3Ab%25c"),
+            ("a%b%c", "oauth:a%25b%25c"),
+            ("a:b:c", "oauth:a%3Ab%3Ac"),
+            ("a%3Ab", "oauth:a%253Ab"),
+            ("a%25b", "oauth:a%2525b"),
+            ("日:本%語", "oauth:日%3A本%25語"),
+        ];
+        let mut encoded_keys = HashSet::new();
+        for (raw, expected) in cases {
+            let pid = ProviderId::parse(raw).unwrap();
+            let key = oauth_credential_key(&pid);
+            assert_eq!(key, expected, "{raw}");
+            assert!(encoded_keys.insert(key.clone()), "collision for {raw}");
+            let (decoded_pid, decoded_conn) = parse_oauth_credential_key(&key).unwrap();
+            assert_eq!(decoded_pid, pid);
+            assert_eq!(decoded_conn, None);
+        }
+
+        let single_colon = oauth_credential_key(&ProviderId::parse("a:b").unwrap());
+        let future_multi = format!(
+            "oauth:{}:{}",
+            encode_credential_key_segment("a"),
+            encode_credential_key_segment("b")
+        );
+        assert_ne!(single_colon, future_multi);
+        assert_eq!(
+            parse_oauth_credential_key(&single_colon).unwrap(),
+            (ProviderId::parse("a:b").unwrap(), None)
+        );
+        assert_eq!(
+            parse_oauth_credential_key(&future_multi).unwrap(),
+            (
+                ProviderId::parse("a").unwrap(),
+                Some(ConnectionId::parse("b").unwrap())
+            )
+        );
+
+        assert_eq!(
+            decode_credential_key_segment("bad%2").unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            decode_credential_key_segment("bad%2F").unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
     }
 
     #[test]
