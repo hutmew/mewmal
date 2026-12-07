@@ -1880,13 +1880,29 @@ fn bug02_batch_driver_panic_drains_siblings_before_emitting_turn_finished() {
             }
         }
         tokio::task::yield_now().await;
+        while let Some(env) = std::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
+            Poll::Ready(item) => Poll::Ready(item),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await
+        {
+            assert!(
+                !matches!(
+                    env.event,
+                    EngineEvent::TurnFinished { turn_id: tid, .. } if tid == turn_id
+                ),
+                "TurnFinished emitted before slow_write finished dropping"
+            );
+        }
         assert!(slow_cancelled_on_drop.load(Ordering::SeqCst));
         assert_eq!(session.snapshot().await.unwrap().active_turn, Some(turn_id));
 
         drop_release_tx.send(()).unwrap();
         let (_, reason1, err1) = collect_until_turn_finished(&mut stream, turn_id).await;
         assert_eq!(reason1, TurnFinishReason::Failed);
-        assert_eq!(err1.unwrap().code, ErrorCode::Internal);
+        let err1 = err1.expect("driver panic must return an internal error");
+        assert_eq!(err1.code, ErrorCode::Internal);
+        assert_eq!(err1.message, "tool batch driver failed unexpectedly");
         assert!(slow_dropped.load(Ordering::SeqCst));
 
         let stored = backing.stored_records(sid);
