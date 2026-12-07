@@ -600,6 +600,7 @@ fn engine_builder_build_succeeds_outside_tokio_runtime_and_delivers_observer_eve
         .with_clock(Arc::new(StepClock::new(1_000)))
         .with_credential_store(cred_store)
         .with_oauth_provider(provider)
+        .with_connection(connection_profile("conn-synth-a", Some("synth-a")))
         .with_observer(Arc::new(observer))
         .build()
         .unwrap();
@@ -640,6 +641,52 @@ fn engine_builder_build_succeeds_outside_tokio_runtime_and_delivers_observer_eve
 #[test]
 fn start_auth_flow_validates_store_provider_method_and_connection_resolution() {
     block_on(async {
+        let missing_profile_err = EngineBuilder::new(Arc::new(StubSessionStore))
+            .with_oauth_provider(FakeOAuthProvider::new(
+                "missing-profile",
+                vec![OAuthMethod::BrowserPkce],
+            ))
+            .build()
+            .err()
+            .unwrap();
+        assert_eq!(missing_profile_err.code, ErrorCode::InvalidConfiguration);
+        assert_eq!(
+            missing_profile_err.details["provider_id"],
+            "missing-profile"
+        );
+        assert_eq!(missing_profile_err.details["match_count"], 0);
+
+        let typo_profile_err = EngineBuilder::new(Arc::new(StubSessionStore))
+            .with_oauth_provider(FakeOAuthProvider::new(
+                "provider-alpha",
+                vec![OAuthMethod::BrowserPkce],
+            ))
+            .with_connection(connection_profile("provider-alpha", Some("provider-alpa")))
+            .build()
+            .err()
+            .unwrap();
+        assert_eq!(typo_profile_err.code, ErrorCode::InvalidConfiguration);
+        assert_eq!(typo_profile_err.details["provider_id"], "provider-alpha");
+        assert_eq!(typo_profile_err.details["match_count"], 0);
+
+        let ambiguous_profile_err = EngineBuilder::new(Arc::new(StubSessionStore))
+            .with_oauth_provider(FakeOAuthProvider::new(
+                "ambiguous-p",
+                vec![OAuthMethod::BrowserPkce],
+            ))
+            .with_connection(connection_profile("conn-amb-2", Some("ambiguous-p")))
+            .with_connection(connection_profile("conn-amb-1", Some("ambiguous-p")))
+            .build()
+            .err()
+            .unwrap();
+        assert_eq!(ambiguous_profile_err.code, ErrorCode::InvalidConfiguration);
+        assert_eq!(ambiguous_profile_err.details["provider_id"], "ambiguous-p");
+        assert_eq!(ambiguous_profile_err.details["match_count"], 2);
+        assert_eq!(
+            ambiguous_profile_err.details["connection_ids"],
+            json!(["conn-amb-1", "conn-amb-2"])
+        );
+
         let pid = ProviderId::parse("synth-oauth").unwrap();
         let empty_methods = FakeOAuthProvider::new("empty-methods", Vec::new());
         let no_store_engine = EngineBuilder::new(Arc::new(StubSessionStore))
@@ -647,6 +694,7 @@ fn start_auth_flow_validates_store_provider_method_and_connection_resolution() {
                 "synth-oauth",
                 vec![OAuthMethod::BrowserPkce],
             ))
+            .with_connection(connection_profile("conn-synth-oauth", Some("synth-oauth")))
             .build()
             .unwrap();
         assert_eq!(
@@ -659,10 +707,6 @@ fn start_auth_flow_validates_store_provider_method_and_connection_resolution() {
         );
 
         let cred_store = Arc::new(InMemoryCredentialStore::default());
-        let ambiguous_provider =
-            FakeOAuthProvider::new("ambiguous-p", vec![OAuthMethod::BrowserPkce]);
-        let colliding_provider =
-            FakeOAuthProvider::new("colliding-p", vec![OAuthMethod::BrowserPkce]);
         let single_provider = FakeOAuthProvider::new(
             "single-p",
             vec![OAuthMethod::BrowserPkce, OAuthMethod::DeviceCode],
@@ -683,27 +727,14 @@ fn start_auth_flow_validates_store_provider_method_and_connection_resolution() {
                 Some(sample_identity("s2@example.test")),
             ))),
         ))));
-        let fallback_provider = FakeOAuthProvider::new("fallback-p", vec![OAuthMethod::DeviceCode]);
-        fallback_provider.queue_start(StartBehavior::Immediate(Ok(sample_handle(
-            "https://auth.example.test/fallback",
-            Some("FALL-111"),
-            WaitBehavior::Immediate(Ok((
-                sample_credentials("tok-fallback"),
-                Some(sample_identity("f@example.test")),
-            ))),
-        ))));
 
         let engine = EngineBuilder::new(Arc::new(StubSessionStore))
             .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
             .with_oauth_provider(empty_methods)
-            .with_oauth_provider(Arc::clone(&ambiguous_provider) as Arc<dyn OAuthProvider>)
-            .with_oauth_provider(Arc::clone(&colliding_provider) as Arc<dyn OAuthProvider>)
             .with_oauth_provider(Arc::clone(&single_provider) as Arc<dyn OAuthProvider>)
-            .with_oauth_provider(fallback_provider)
-            .with_connection(connection_profile("conn-amb-1", Some("ambiguous-p")))
-            .with_connection(connection_profile("conn-amb-2", Some("ambiguous-p")))
-            .with_connection(connection_profile("colliding-p", Some("other-p")))
+            .with_connection(connection_profile("conn-empty", Some("empty-methods")))
             .with_connection(connection_profile("conn-custom", Some("single-p")))
+            .with_connection(connection_profile("conn-api-only", Some("api-only-p")))
             .build()
             .unwrap();
 
@@ -734,24 +765,6 @@ fn start_auth_flow_validates_store_provider_method_and_connection_resolution() {
                 .code,
             ErrorCode::UnsupportedCapability
         );
-        assert_eq!(
-            engine
-                .start_auth_flow(&ProviderId::parse("ambiguous-p").unwrap(), None)
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::InvalidConfiguration
-        );
-        assert_eq!(ambiguous_provider.start_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            engine
-                .start_auth_flow(&ProviderId::parse("colliding-p").unwrap(), None)
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::InvalidConfiguration
-        );
-        assert_eq!(colliding_provider.start_calls.load(Ordering::SeqCst), 0);
 
         let mut stream = engine.subscribe(None).await.unwrap();
         let single_id = ProviderId::parse("single-p").unwrap();
@@ -777,18 +790,6 @@ fn start_auth_flow_validates_store_provider_method_and_connection_resolution() {
         assert_eq!(
             single_provider.observed_methods(),
             vec![OAuthMethod::BrowserPkce, OAuthMethod::DeviceCode]
-        );
-
-        let fallback_id = ProviderId::parse("fallback-p").unwrap();
-        engine.start_auth_flow(&fallback_id, None).await.unwrap();
-        let _ = next_envelope(&mut stream).await;
-        let completed_fallback = next_envelope(&mut stream).await;
-        assert_eq!(
-            completed_fallback.event,
-            EngineEvent::AuthFlow(AuthFlowEvent::Completed {
-                provider_id: fallback_id.clone(),
-                connection_id: ConnectionId::parse("fallback-p").unwrap(),
-            })
         );
     });
 }
@@ -826,6 +827,7 @@ fn start_auth_flow_streams_events_persists_opaque_metadata_and_supports_bounded_
             .with_clock(Arc::new(StepClock::new(500)))
             .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
             .with_oauth_provider(provider)
+            .with_connection(connection_profile("synth-oauth", Some("synth-oauth")))
             .build()
             .unwrap();
 
@@ -947,6 +949,7 @@ fn identity_enrichment_fetches_when_missing_and_warns_without_failing_on_error()
         let engine = EngineBuilder::new(Arc::new(StubSessionStore))
             .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
             .with_oauth_provider(Arc::clone(&provider) as Arc<dyn OAuthProvider>)
+            .with_connection(connection_profile("conn-synth-id", Some("synth-id")))
             .build()
             .unwrap();
 
@@ -1035,6 +1038,7 @@ fn protocol_validation_rejects_blank_auth_url_user_code_and_access_token() {
         let engine = EngineBuilder::new(Arc::new(StubSessionStore))
             .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
             .with_oauth_provider(provider)
+            .with_connection(connection_profile("conn-synth-proto", Some("synth-proto")))
             .build()
             .unwrap();
 
@@ -1117,6 +1121,8 @@ fn concurrent_flows_conflict_per_provider_run_in_parallel_across_providers_and_h
                 .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
                 .with_oauth_provider(Arc::clone(&provider_a) as Arc<dyn OAuthProvider>)
                 .with_oauth_provider(provider_b)
+                .with_connection(connection_profile("conn-prov-a", Some("prov-a")))
+                .with_connection(connection_profile("conn-prov-b", Some("prov-b")))
                 .build()
                 .unwrap(),
         );
@@ -1277,6 +1283,10 @@ fn cancel_auth_flow_interrupts_starting_waiting_identity_drop_and_panic_cleanly(
             EngineBuilder::new(Arc::new(StubSessionStore))
                 .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
                 .with_oauth_provider(provider)
+                .with_connection(connection_profile(
+                    "conn-synth-cancel",
+                    Some("synth-cancel"),
+                ))
                 .build()
                 .unwrap(),
         );
@@ -1416,6 +1426,10 @@ fn logout_serializes_with_in_flight_set_and_start_and_is_cancel_safe() {
             EngineBuilder::new(Arc::new(StubSessionStore))
                 .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
                 .with_oauth_provider(Arc::clone(&provider) as Arc<dyn OAuthProvider>)
+                .with_connection(connection_profile(
+                    "conn-synth-logout",
+                    Some("synth-logout"),
+                ))
                 .build()
                 .unwrap(),
         );
@@ -1546,6 +1560,7 @@ fn dropping_engine_cancels_active_flows_and_closes_global_subscribers() {
         let engine = EngineBuilder::new(Arc::new(StubSessionStore))
             .with_credential_store(cred_store)
             .with_oauth_provider(provider)
+            .with_connection(connection_profile("conn-synth-drop", Some("synth-drop")))
             .build()
             .unwrap();
         let pid = ProviderId::parse("synth-drop").unwrap();
@@ -1603,6 +1618,7 @@ fn sequential_flows_preserve_strict_started_terminal_ordering() {
         let engine = EngineBuilder::new(Arc::new(StubSessionStore))
             .with_credential_store(cred_store)
             .with_oauth_provider(provider)
+            .with_connection(connection_profile("conn-synth-seq", Some("synth-seq")))
             .build()
             .unwrap();
         let pid = ProviderId::parse("synth-seq").unwrap();
@@ -1671,6 +1687,10 @@ fn cancel_during_persisting_waits_for_in_flight_set_and_completes() {
         let engine = EngineBuilder::new(Arc::new(StubSessionStore))
             .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
             .with_oauth_provider(provider)
+            .with_connection(connection_profile(
+                "conn-synth-persist",
+                Some("synth-persist"),
+            ))
             .build()
             .unwrap();
         let pid = ProviderId::parse("synth-persist").unwrap();
@@ -1722,6 +1742,7 @@ fn global_observer_restarts_worker_across_tokio_runtimes() {
     let engine = EngineBuilder::new(Arc::new(StubSessionStore))
         .with_credential_store(cred_store)
         .with_oauth_provider(provider)
+        .with_connection(connection_profile("conn-synth-rt", Some("synth-rt")))
         .with_observer(Arc::new(observer))
         .build()
         .unwrap();
@@ -1789,6 +1810,7 @@ fn provider_id_with_delimiters_uses_escaped_credential_key_without_collision() {
         let engine = EngineBuilder::new(Arc::new(StubSessionStore))
             .with_credential_store(Arc::clone(&cred_store) as Arc<dyn CredentialStore>)
             .with_oauth_provider(provider)
+            .with_connection(connection_profile("conn-delim", Some("tenant:a%b")))
             .with_observer(Arc::new(observer))
             .build()
             .unwrap();

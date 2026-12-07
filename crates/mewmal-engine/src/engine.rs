@@ -133,11 +133,11 @@ impl EngineBuilder {
         let auth = AuthManager::new(
             self.oauth_providers,
             self.credential_store,
-            self.connections.clone(),
+            &self.connections,
             Arc::clone(&clock),
             self.config.event_buffer_capacity,
             self.observers.clone(),
-        );
+        )?;
         let deps = Arc::new(EngineDeps {
             config: self.config,
             connections: self.connections,

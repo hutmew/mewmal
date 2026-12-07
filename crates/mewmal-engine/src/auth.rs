@@ -44,22 +44,12 @@ pub(crate) fn resolve_auth_connection_id(
         .map(|profile| &profile.id)
         .collect();
     match matching.len() {
-        0 => {
-            let fallback = ConnectionId::parse(provider_id.as_str())?;
-            if let Some(existing) = connections.get(&fallback) {
-                let mut err = EngineError::new(
-                    ErrorCode::InvalidConfiguration,
-                    "fallback connection_id collides with an existing connection profile",
-                )
-                .with_detail("provider_id", provider_id.as_str())
-                .with_detail("connection_id", fallback.as_str());
-                if let Some(existing_provider_id) = &existing.provider_id {
-                    err = err.with_detail("existing_provider_id", existing_provider_id.as_str());
-                }
-                return Err(err);
-            }
-            Ok(fallback)
-        }
+        0 => Err(EngineError::new(
+            ErrorCode::InvalidConfiguration,
+            "oauth provider has no matching connection profile",
+        )
+        .with_detail("provider_id", provider_id.as_str())
+        .with_detail("match_count", 0)),
         1 => Ok(matching.pop().unwrap().clone()),
         count => {
             matching.sort_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -173,10 +163,14 @@ struct AuthState {
     active_flows: HashMap<ProviderId, FlowSlot>,
 }
 
+struct RegisteredOAuthProvider {
+    provider: Arc<dyn OAuthProvider>,
+    connection_id: ConnectionId,
+}
+
 struct AuthInner {
-    providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
+    providers: HashMap<ProviderId, RegisteredOAuthProvider>,
     credential_store: Option<Arc<dyn CredentialStore>>,
-    connections: HashMap<ConnectionId, ConnectionProfile>,
     clock: Arc<dyn Clock>,
     op_locks: ProviderOpLocks,
     state: Mutex<AuthState>,
@@ -418,24 +412,39 @@ pub(crate) struct AuthManager {
 
 impl AuthManager {
     pub(crate) fn new(
-        providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
+        mut providers: HashMap<ProviderId, Arc<dyn OAuthProvider>>,
         credential_store: Option<Arc<dyn CredentialStore>>,
-        connections: HashMap<ConnectionId, ConnectionProfile>,
+        connections: &HashMap<ConnectionId, ConnectionProfile>,
         clock: Arc<dyn Clock>,
         event_buffer_capacity: usize,
         observers: Vec<Arc<dyn SessionObserver>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let mut provider_ids: Vec<ProviderId> = providers.keys().cloned().collect();
+        provider_ids.sort();
+        let mut registered = HashMap::with_capacity(providers.len());
+        for provider_id in provider_ids {
+            let connection_id = resolve_auth_connection_id(&provider_id, connections)?;
+            let provider = providers
+                .remove(&provider_id)
+                .expect("provider_id collected from providers map");
+            registered.insert(
+                provider_id,
+                RegisteredOAuthProvider {
+                    provider,
+                    connection_id,
+                },
+            );
+        }
+        Ok(Self {
             inner: Arc::new(AuthInner {
-                providers,
+                providers: registered,
                 credential_store,
-                connections,
                 clock,
                 op_locks: ProviderOpLocks::default(),
                 state: Mutex::new(AuthState::default()),
                 events: Mutex::new(EventHub::new_global(event_buffer_capacity, observers)),
             }),
-        }
+        })
     }
 
     pub(crate) fn credential_store(&self) -> Option<&Arc<dyn CredentialStore>> {
@@ -446,7 +455,10 @@ impl AuthManager {
         &self,
         provider_id: &ProviderId,
     ) -> Option<&Arc<dyn OAuthProvider>> {
-        self.inner.providers.get(provider_id)
+        self.inner
+            .providers
+            .get(provider_id)
+            .map(|entry| &entry.provider)
     }
 
     pub(crate) fn subscribe(&self, after_seq: Option<u64>) -> Result<BoxEventStream> {
@@ -469,14 +481,15 @@ impl AuthManager {
                 "credential store is not configured",
             ));
         };
-        let Some(provider) = self.inner.providers.get(provider_id).map(Arc::clone) else {
+        let Some(registered) = self.inner.providers.get(provider_id) else {
             return Err(
                 EngineError::new(ErrorCode::NotFound, "oauth provider is not registered")
                     .with_detail("provider_id", provider_id.as_str()),
             );
         };
+        let provider = Arc::clone(&registered.provider);
+        let connection_id = registered.connection_id.clone();
         let selected_method = select_oauth_method(provider.as_ref(), method)?;
-        let connection_id = resolve_auth_connection_id(provider_id, &self.inner.connections)?;
 
         let (flow_id, cancel, mut start_guard) = {
             let _op_guard = self.inner.op_locks.lock(provider_id).await;
@@ -840,15 +853,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_auth_connection_id_handles_zero_one_and_ambiguous_profiles() {
+    fn resolve_auth_connection_id_requires_exact_single_matching_profile() {
         let pid = ProviderId::parse("synthetic-oauth").unwrap();
         let other = ProviderId::parse("other-provider").unwrap();
 
         let empty = HashMap::new();
-        assert_eq!(
-            resolve_auth_connection_id(&pid, &empty).unwrap().as_str(),
-            "synthetic-oauth"
-        );
+        let missing = resolve_auth_connection_id(&pid, &empty).unwrap_err();
+        assert_eq!(missing.code, ErrorCode::InvalidConfiguration);
+        assert_eq!(missing.details["provider_id"], "synthetic-oauth");
+        assert_eq!(missing.details["match_count"], 0);
 
         let mut single = HashMap::new();
         let conn_a = ConnectionId::parse("conn-a").unwrap();
@@ -887,26 +900,9 @@ mod tests {
         let err = resolve_auth_connection_id(&pid, &multi).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidConfiguration);
         assert_eq!(err.details["match_count"], 2);
-    }
-
-    #[test]
-    fn resolve_auth_connection_id_rejects_fallback_owned_by_another_provider() {
-        let pid = ProviderId::parse("alpha").unwrap();
-        let other = ProviderId::parse("beta").unwrap();
-        let mut connections = HashMap::new();
-        let colliding = ConnectionId::parse("alpha").unwrap();
-        connections.insert(
-            colliding.clone(),
-            ConnectionProfile {
-                id: colliding,
-                provider_id: Some(other),
-                default_api_format: ApiFormat::Responses,
-                auto_api_format: false,
-            },
+        assert_eq!(
+            err.details["connection_ids"],
+            serde_json::json!(["conn-a", "conn-b"])
         );
-        let err = resolve_auth_connection_id(&pid, &connections).unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidConfiguration);
-        assert_eq!(err.details["connection_id"], "alpha");
-        assert_eq!(err.details["existing_provider_id"], "beta");
     }
 }
