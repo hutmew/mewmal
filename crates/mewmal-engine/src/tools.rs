@@ -228,14 +228,12 @@ async fn abort_and_drain_batch_on_failure(
             && !turn_cancel.is_cancelled()
             && let Ok(SingleCallOutcome::Completed(item)) = res
         {
-            match ctx
-                .bridge
-                .persist_tool_outcome(item.audit, item.execution)
+            match catch_unwind_future(ctx.bridge.persist_tool_outcome(item.audit, item.execution))
                 .await
             {
-                Ok(true) => {}
-                Ok(false) => not_cancelled = false,
-                Err(_) => {}
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => not_cancelled = false,
+                Ok(Err(_)) | Err(()) => {}
             }
         }
     }
@@ -381,8 +379,10 @@ pub(crate) async fn execute_tool_batch(
         }
         Ok(other) => other,
         Err(()) => {
-            abort_and_drain_batch(&batch_cancel, &mut join_set).await;
-            if turn_cancel.is_cancelled() {
+            let not_cancelled =
+                abort_and_drain_batch_on_failure(&batch_cancel, &mut join_set, &ctx, &turn_cancel)
+                    .await;
+            if !not_cancelled {
                 BatchOutcome::Cancelled
             } else {
                 BatchOutcome::Failed(EngineError::new(

@@ -1675,23 +1675,42 @@ fn bug02_batch_driver_panic_drains_siblings_before_emitting_turn_finished() {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(3)
+        .worker_threads(4)
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
         let panic_enabled = Arc::new(AtomicBool::new(true));
         let panic_flag = Arc::clone(&panic_enabled);
+        let (drain_panic_entered_tx, drain_panic_entered_rx) = oneshot::channel::<()>();
+        let drain_panic_entered_slot = Mutex::new(Some(drain_panic_entered_tx));
         let backing = Arc::new(InMemoryStore::default());
-        let store = Arc::new(
-            HookedStore::new(Arc::clone(&backing)).with_panic_append(move |r| {
-                panic_flag.load(Ordering::SeqCst)
-                    && matches!(r, Record::Tool(t) if t.call.id.as_str() == "c-panic")
-            }),
-        );
+        let (store, panic_gate_entered, panic_gate_release) =
+            HookedStore::new(Arc::clone(&backing))
+                .with_panic_append(move |r| {
+                    if !panic_flag.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    match r {
+                        Record::Tool(t) if t.call.id.as_str() == "c-panic" => true,
+                        Record::Tool(t) if t.call.id.as_str() == "c-drain-panic" => {
+                            if let Some(tx) = drain_panic_entered_slot.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                })
+                .with_gate(
+                    false,
+                    |r| matches!(r, Record::Tool(t) if t.call.id.as_str() == "c-panic"),
+                );
         let adapter = Arc::new(ScriptedAdapter::new());
         adapter.push_outcome(Ok(calls_outcome(vec![
             tool_call("c-panic", "panic_tool", json!({})),
+            tool_call("c-late", "late_tool", json!({})),
+            tool_call("c-drain-panic", "drain_panic_tool", json!({})),
             tool_call("c-slow", "slow_write", json!({})),
         ])));
         adapter.push_outcome(Ok(calls_outcome(vec![tool_call(
@@ -1708,6 +1727,12 @@ fn bug02_batch_driver_panic_drains_siblings_before_emitting_turn_finished() {
         let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel::<()>();
         let drop_entered_slot = Arc::new(Mutex::new(Some(drop_entered_tx)));
         let drop_release_slot = Arc::new(Mutex::new(Some(drop_release_rx)));
+        let (late_release_tx, late_release_rx) = oneshot::channel::<()>();
+        let (late_done_tx, late_done_rx) = oneshot::channel::<()>();
+        let late_release_slot = Mutex::new(Some(late_release_rx));
+        let (drain_panic_release_tx, drain_panic_release_rx) = oneshot::channel::<()>();
+        let (drain_panic_done_tx, drain_panic_done_rx) = oneshot::channel::<()>();
+        let drain_panic_release_slot = Mutex::new(Some(drain_panic_release_rx));
 
         let slow = SimpleTool::new("slow_write", false, false, &["lock-driver-panic"], {
             let slow_started = Arc::clone(&slow_started);
@@ -1768,22 +1793,92 @@ fn bug02_batch_driver_panic_drains_siblings_before_emitting_turn_finished() {
                 })
             }
         });
+        let late_provider = DropSignalToolProvider::new(
+            "late_tool",
+            true,
+            false,
+            late_done_tx,
+            vec![Arc::new(slow), Arc::new(panic_tool), Arc::new(probe)],
+            move |_prepared, _cancel| {
+                let rx = late_release_slot.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "late-ok".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            },
+        );
+        let drain_panic_provider = DropSignalToolProvider::new(
+            "drain_panic_tool",
+            true,
+            false,
+            drain_panic_done_tx,
+            vec![],
+            move |_prepared, _cancel| {
+                let rx = drain_panic_release_slot.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "drain-panic-ok".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            },
+        );
 
-        let engine = EngineBuilder::new(store as Arc<dyn SessionStore>)
+        let engine = EngineBuilder::new(Arc::new(store) as Arc<dyn SessionStore>)
             .with_connection(sample_connection("conn-a", None))
             .with_api_adapter(Arc::clone(&adapter) as _)
-            .with_tool_provider(Arc::new(StaticToolProvider::new(vec![
-                Arc::new(slow),
-                Arc::new(panic_tool),
-                Arc::new(probe),
-            ])))
+            .with_tool_provider(Arc::new(late_provider))
+            .with_tool_provider(Arc::new(drain_panic_provider))
             .build()
             .unwrap();
         let session = engine.create_session(create_req()).await.unwrap();
+        let sid = session.id();
         let mut stream = session.subscribe(None).await.unwrap();
 
         let turn_id = session.submit_turn(TurnInput::text("t1")).await.unwrap();
+        wait_signal("c-panic append gate entered", panic_gate_entered).await;
+
+        let _ = drain_panic_release_tx.send(());
+        wait_signal("c-drain-panic task finished", drain_panic_done_rx).await;
+        let _ = late_release_tx.send(());
+        wait_signal("c-late task finished", late_done_rx).await;
+        tokio::task::yield_now().await;
+
+        let _ = panic_gate_release.send(());
         wait_signal("slow_write drop entered", drop_entered_rx).await;
+        wait_signal("c-drain-panic append entered", drain_panic_entered_rx).await;
+        loop {
+            let env = next_event(&mut stream)
+                .await
+                .expect("stream closed before c-late ToolFinished");
+            assert!(
+                !matches!(
+                    env.event,
+                    EngineEvent::TurnFinished { turn_id: tid, .. } if tid == turn_id
+                ),
+                "TurnFinished emitted before slow_write finished dropping"
+            );
+            if matches!(
+                &env.event,
+                EngineEvent::ToolFinished { execution } if execution.call.id.as_str() == "c-late"
+            ) {
+                break;
+            }
+        }
         tokio::task::yield_now().await;
         assert!(slow_cancelled_on_drop.load(Ordering::SeqCst));
         assert_eq!(session.snapshot().await.unwrap().active_turn, Some(turn_id));
@@ -1793,6 +1888,19 @@ fn bug02_batch_driver_panic_drains_siblings_before_emitting_turn_finished() {
         assert_eq!(reason1, TurnFinishReason::Failed);
         assert_eq!(err1.unwrap().code, ErrorCode::Internal);
         assert!(slow_dropped.load(Ordering::SeqCst));
+
+        let stored = backing.stored_records(sid);
+        assert!(stored.iter().any(|r| matches!(
+            r,
+            Record::Tool(t) if t.call.id.as_str() == "c-late" && t.result.status == ToolStatus::Succeeded
+        )));
+        assert!(!stored.iter().any(|r| matches!(
+            r,
+            Record::Tool(t) if matches!(
+                t.call.id.as_str(),
+                "c-panic" | "c-drain-panic" | "c-slow"
+            )
+        )));
 
         panic_enabled.store(false, Ordering::SeqCst);
         let turn2 = session.submit_turn(TurnInput::text("t2")).await.unwrap();
