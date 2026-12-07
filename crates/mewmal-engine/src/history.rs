@@ -262,7 +262,13 @@ pub(crate) fn project_compaction_records(
         None => 0,
     };
 
-    for record in &prefix[start..] {
+    let slice = &prefix[start..];
+    let mut materialized_denials = materialize_orphan_denied_tool_records(slice);
+    for (idx, record) in slice.iter().enumerate() {
+        if let Some(synthesized) = materialized_denials.remove(&idx) {
+            projected.push(synthesized);
+            continue;
+        }
         if record.is_model_visible() && !matches!(record, Record::Compaction(_) | Record::Rewind(_))
         {
             projected.push(record.clone());
@@ -296,9 +302,17 @@ fn boundary_splits_tool_exchange(records: &[Record], boundary: usize) -> bool {
         }
 
         let mut seen: HashSet<&CallId> = HashSet::new();
+        let mut denied_audit_indices: HashMap<&CallId, usize> = HashMap::new();
         let mut last_result_idx = None;
         while index < records.len() {
             let next = &records[index];
+            if let Record::Approval(audit) = next {
+                if !audit.approved && expected_ids.contains(&audit.call_id) {
+                    denied_audit_indices.entry(&audit.call_id).or_insert(index);
+                }
+                index += 1;
+                continue;
+            }
             if !next.is_model_visible() {
                 index += 1;
                 continue;
@@ -322,6 +336,13 @@ fn boundary_splits_tool_exchange(records: &[Record], boundary: usize) -> bool {
                     index += 1;
                 }
                 _ => break,
+            }
+        }
+
+        for (call_id, audit_idx) in denied_audit_indices {
+            if !seen.contains(call_id) {
+                last_result_idx =
+                    Some(last_result_idx.map_or(audit_idx, |prev| prev.max(audit_idx)));
             }
         }
 
@@ -1222,6 +1243,221 @@ mod tests {
                 },
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn compaction_boundary_and_projection_preserve_orphan_denied_approvals() {
+        let t1 = TurnId::new();
+        let call_orphan = CallId::parse("call-orphan").unwrap();
+        let single_records = vec![
+            header(1),
+            user(t1, "run guarded tool", 2),
+            Record::Assistant(AssistantResponse {
+                turn_id: t1,
+                attempt: 1,
+                selection: sample_selection("model-a"),
+                api_format: ApiFormat::Responses,
+                parts: vec![AssistantPart::ToolCall(ToolCall {
+                    id: call_orphan.clone(),
+                    name: "guarded".into(),
+                    arguments: serde_json::json!({}),
+                    provider_state: None,
+                })],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: 3,
+            }),
+            Record::Approval(ApprovalAudit {
+                turn_id: t1,
+                call_id: call_orphan.clone(),
+                tool_name: "guarded".into(),
+                policy_name: "policy".into(),
+                approved: false,
+                reason: Some("blocked by policy".into()),
+                evidence: Map::new(),
+                created_at_ms: 4,
+            }),
+            user(t1, "follow up", 5),
+        ];
+
+        assert!(
+            validate_planned_boundary(
+                &single_records,
+                &CompactionBoundary {
+                    covered_record_count: 2,
+                    fingerprint: None,
+                },
+            )
+            .is_ok()
+        );
+        let split_err = validate_planned_boundary(
+            &single_records,
+            &CompactionBoundary {
+                covered_record_count: 3,
+                fingerprint: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(split_err.code, ErrorCode::InvalidState);
+        assert!(
+            validate_planned_boundary(
+                &single_records,
+                &CompactionBoundary {
+                    covered_record_count: 4,
+                    fingerprint: None,
+                },
+            )
+            .is_ok()
+        );
+
+        let single_projected = project_compaction_records(&single_records, 4);
+        assert!(
+            !single_projected
+                .iter()
+                .any(|record| matches!(record, Record::Approval(_)))
+        );
+        let single_tools: Vec<&ToolExecution> = single_projected
+            .iter()
+            .filter_map(|record| match record {
+                Record::Tool(tool) => Some(tool),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(single_tools.len(), 1);
+        assert_eq!(single_tools[0].result.call_id, call_orphan);
+        assert_eq!(single_tools[0].result.status, ToolStatus::Denied);
+        assert_eq!(
+            single_tools[0].result.content,
+            vec![ContentPart::Text {
+                text: "blocked by policy".into()
+            }]
+        );
+
+        let call_real = CallId::parse("call-real").unwrap();
+        let mixed_records = vec![
+            header(10),
+            user(t1, "run two tools", 11),
+            Record::Assistant(AssistantResponse {
+                turn_id: t1,
+                attempt: 1,
+                selection: sample_selection("model-a"),
+                api_format: ApiFormat::Responses,
+                parts: vec![
+                    AssistantPart::ToolCall(ToolCall {
+                        id: call_real.clone(),
+                        name: "guarded".into(),
+                        arguments: serde_json::json!({}),
+                        provider_state: None,
+                    }),
+                    AssistantPart::ToolCall(ToolCall {
+                        id: call_orphan.clone(),
+                        name: "guarded".into(),
+                        arguments: serde_json::json!({}),
+                        provider_state: None,
+                    }),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: 12,
+            }),
+            Record::Approval(ApprovalAudit {
+                turn_id: t1,
+                call_id: call_real.clone(),
+                tool_name: "guarded".into(),
+                policy_name: "policy".into(),
+                approved: false,
+                reason: Some("audit reason for real".into()),
+                evidence: Map::new(),
+                created_at_ms: 13,
+            }),
+            Record::Tool(ToolExecution {
+                turn_id: t1,
+                call: ToolCall {
+                    id: call_real.clone(),
+                    name: "guarded".into(),
+                    arguments: serde_json::json!({}),
+                    provider_state: None,
+                },
+                result: ToolResult {
+                    call_id: call_real.clone(),
+                    tool_name: "guarded".into(),
+                    status: ToolStatus::Denied,
+                    content: vec![ContentPart::Text {
+                        text: "real tool denial".into(),
+                    }],
+                    metadata: None,
+                },
+                created_at_ms: 14,
+            }),
+            Record::Approval(ApprovalAudit {
+                turn_id: t1,
+                call_id: call_orphan.clone(),
+                tool_name: "guarded".into(),
+                policy_name: "policy".into(),
+                approved: false,
+                reason: Some("orphan denial".into()),
+                evidence: Map::new(),
+                created_at_ms: 15,
+            }),
+            user(t1, "after mixed", 16),
+        ];
+
+        for split in [3, 4, 5] {
+            let err = validate_planned_boundary(
+                &mixed_records,
+                &CompactionBoundary {
+                    covered_record_count: split,
+                    fingerprint: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidState);
+        }
+        assert!(
+            validate_planned_boundary(
+                &mixed_records,
+                &CompactionBoundary {
+                    covered_record_count: 6,
+                    fingerprint: None,
+                },
+            )
+            .is_ok()
+        );
+
+        let mixed_projected = project_compaction_records(&mixed_records, 6);
+        assert!(
+            !mixed_projected
+                .iter()
+                .any(|record| matches!(record, Record::Approval(_)))
+        );
+        let mixed_tools: Vec<&ToolExecution> = mixed_projected
+            .iter()
+            .filter_map(|record| match record {
+                Record::Tool(tool) => Some(tool),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mixed_tools.len(), 2);
+        assert_eq!(mixed_tools[0].result.call_id, call_real);
+        assert_eq!(mixed_tools[0].result.status, ToolStatus::Denied);
+        assert_eq!(
+            mixed_tools[0].result.content,
+            vec![ContentPart::Text {
+                text: "real tool denial".into()
+            }]
+        );
+        assert_eq!(mixed_tools[1].result.call_id, call_orphan);
+        assert_eq!(mixed_tools[1].result.status, ToolStatus::Denied);
+        assert_eq!(
+            mixed_tools[1].result.content,
+            vec![ContentPart::Text {
+                text: "orphan denial".into()
+            }]
         );
     }
 }

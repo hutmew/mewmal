@@ -21,12 +21,12 @@ use mewmal_core::ports::{
     ToolDefinition, ToolExecutionOutput, ToolOutputSink, ToolProvider,
 };
 use mewmal_core::{
-    ApiFormat, AssistantPart, AuthFlowEvent, BoxEventStream, CallId, ConnectionId, ContentPart,
-    CreateSessionRequest, EngineError, EngineEvent, ErrorCode, EventEnvelope, ExecutionId,
-    InteractionResponse, ModelId, ModelSelection, ProcessStatus, ProviderId, Record,
-    RequestOptions, ResponseStatus, Result, SessionConfig, SessionHeader, SessionId,
-    SessionMetadata, ShellCommandRequest, ToolApprovalDecision, ToolApprovalPreview, ToolCall,
-    ToolStatus, TurnFinishReason, TurnId, TurnInput,
+    ApiFormat, AssistantPart, AuthFlowEvent, BoxEventStream, CallId, CompactionBoundary,
+    ConnectionId, ContentPart, CreateSessionRequest, EngineError, EngineEvent, ErrorCode,
+    EventEnvelope, ExecutionId, InteractionKind, InteractionResponse, ModelId, ModelSelection,
+    ProcessStatus, ProviderId, Record, RequestOptions, ResponseStatus, Result, SessionConfig,
+    SessionHeader, SessionId, SessionMetadata, ShellCommandRequest, ToolApprovalDecision,
+    ToolApprovalPreview, ToolCall, ToolStatus, TurnFinishReason, TurnId, TurnInput,
 };
 use mewmal_engine::{
     Clock, ConnectionProfile, DefaultEngine, EngineBuilder, EngineConfig, NoopExecutionEnvironment,
@@ -546,6 +546,134 @@ impl ToolProvider for StaticToolProvider {
 
     async fn resolve(&self, name: &str, _ctx: &ToolContext) -> Result<Option<Arc<dyn Tool>>> {
         Ok(self.tools.get(name).cloned())
+    }
+}
+
+struct DropSignalTool {
+    name: String,
+    read_only: bool,
+    requires_approval: bool,
+    exec: ToolExecFn,
+    on_drop: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for DropSignalTool {
+    fn drop(&mut self) {
+        if let Some(tx) = self.on_drop.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for DropSignalTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name.clone(),
+            description: format!("tool {}", self.name),
+            parameters: json!({ "type": "object" }),
+            strict: None,
+            read_only: self.read_only,
+        }
+    }
+
+    async fn prepare(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<PreparedToolCall> {
+        Ok(PreparedToolCall {
+            call: call.clone(),
+            read_only: self.read_only,
+            requires_approval: self.requires_approval,
+            preview: ToolApprovalPreview::default(),
+            locks: Vec::new(),
+            validated_input: call.arguments.clone(),
+        })
+    }
+
+    async fn execute(
+        &self,
+        prepared: PreparedToolCall,
+        _ctx: &ToolContext,
+        _sink: &dyn ToolOutputSink,
+        cancel: CancellationToken,
+    ) -> Result<ToolExecutionOutput> {
+        (self.exec)(prepared, cancel).await
+    }
+}
+
+struct DropSignalToolProvider {
+    target_name: String,
+    read_only: bool,
+    requires_approval: bool,
+    exec: ToolExecFn,
+    on_drop: Mutex<Option<oneshot::Sender<()>>>,
+    others: HashMap<String, Arc<dyn Tool>>,
+}
+
+impl DropSignalToolProvider {
+    fn new<F>(
+        target_name: &str,
+        read_only: bool,
+        requires_approval: bool,
+        on_drop: oneshot::Sender<()>,
+        others: Vec<Arc<dyn Tool>>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(
+                PreparedToolCall,
+                CancellationToken,
+            ) -> Pin<Box<dyn Future<Output = Result<ToolExecutionOutput>> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let others = others
+            .into_iter()
+            .map(|t| (t.definition().name, t))
+            .collect();
+        Self {
+            target_name: target_name.into(),
+            read_only,
+            requires_approval,
+            exec: Arc::new(f),
+            on_drop: Mutex::new(Some(on_drop)),
+            others,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolProvider for DropSignalToolProvider {
+    fn name(&self) -> &str {
+        "drop-signal"
+    }
+
+    async fn definitions(&self, _ctx: &ToolContext) -> Result<Vec<ToolDefinition>> {
+        let mut defs: Vec<ToolDefinition> = self.others.values().map(|t| t.definition()).collect();
+        defs.push(ToolDefinition {
+            name: self.target_name.clone(),
+            description: format!("tool {}", self.target_name),
+            parameters: json!({ "type": "object" }),
+            strict: None,
+            read_only: self.read_only,
+        });
+        Ok(defs)
+    }
+
+    async fn instructions(&self, _ctx: &ToolContext) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn resolve(&self, name: &str, _ctx: &ToolContext) -> Result<Option<Arc<dyn Tool>>> {
+        if name == self.target_name {
+            return Ok(Some(Arc::new(DropSignalTool {
+                name: self.target_name.clone(),
+                read_only: self.read_only,
+                requires_approval: self.requires_approval,
+                exec: Arc::clone(&self.exec),
+                on_drop: self.on_drop.lock().unwrap().take(),
+            })));
+        }
+        Ok(self.others.get(name).cloned())
     }
 }
 
@@ -1149,6 +1277,368 @@ fn bug02_failed_tool_batch_cancels_running_sibling_token_before_releasing_lock()
 }
 
 #[test]
+fn bug02_normal_tool_batch_completion_leaves_child_tokens_uncancelled() {
+    struct RecordingApprovalPolicy {
+        token: Arc<Mutex<Option<CancellationToken>>>,
+    }
+
+    #[async_trait]
+    impl ApprovalPolicy for RecordingApprovalPolicy {
+        fn name(&self) -> &str {
+            "recording-allow"
+        }
+
+        async fn evaluate(
+            &self,
+            _ctx: &ApprovalContext,
+            cancel: CancellationToken,
+        ) -> Result<ApprovalDecision> {
+            *self.token.lock().unwrap() = Some(cancel);
+            Ok(ApprovalDecision::Allow {
+                reason: None,
+                evidence: Map::new(),
+            })
+        }
+    }
+
+    block_on(async {
+        let approval_token: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+        let exec_token: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+
+        let guarded_ok = SimpleTool::new("guarded_ok", false, true, &[], {
+            let exec_token = Arc::clone(&exec_token);
+            move |_prepared, cancel| {
+                let exec_token = Arc::clone(&exec_token);
+                Box::pin(async move {
+                    *exec_token.lock().unwrap() = Some(cancel);
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text { text: "ok".into() }],
+                        metadata: None,
+                    })
+                })
+            }
+        });
+
+        let adapter = Arc::new(ScriptedAdapter::new());
+        adapter.push_outcome(Ok(calls_outcome(vec![tool_call(
+            "c-ok",
+            "guarded_ok",
+            json!({}),
+        )])));
+        adapter.push_outcome(Ok(text_outcome("done")));
+
+        let engine = EngineBuilder::new(Arc::new(InMemoryStore::default()))
+            .with_connection(sample_connection("conn-a", None))
+            .with_api_adapter(adapter)
+            .with_approval_policy(Arc::new(RecordingApprovalPolicy {
+                token: Arc::clone(&approval_token),
+            }))
+            .with_tool_provider(Arc::new(StaticToolProvider::new(vec![Arc::new(
+                guarded_ok,
+            )])))
+            .build()
+            .unwrap();
+        let session = engine.create_session(create_req()).await.unwrap();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let turn_id = session.submit_turn(TurnInput::text("run")).await.unwrap();
+        let (_, reason, err) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Completed);
+        assert!(err.is_none());
+
+        assert!(
+            !approval_token
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("approval policy must be evaluated")
+                .is_cancelled()
+        );
+        assert!(
+            !exec_token
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("tool must execute")
+                .is_cancelled()
+        );
+    });
+}
+
+#[test]
+fn bug02_approval_audit_append_failure_cancels_sibling_before_releasing_lock() {
+    struct DropMarker {
+        dropped: Arc<AtomicBool>,
+        cancelled_on_drop: Arc<AtomicBool>,
+        cancel: CancellationToken,
+    }
+
+    impl Drop for DropMarker {
+        fn drop(&mut self) {
+            self.cancelled_on_drop
+                .store(self.cancel.is_cancelled(), Ordering::SeqCst);
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct GatedApprovalTool {
+        slow_started: Arc<Notify>,
+        executed: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for GatedApprovalTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "gated_approval".into(),
+                description: "waits for sibling before approval".into(),
+                parameters: json!({ "type": "object" }),
+                strict: None,
+                read_only: false,
+            }
+        }
+
+        async fn prepare(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<PreparedToolCall> {
+            self.slow_started.notified().await;
+            Ok(PreparedToolCall {
+                call: call.clone(),
+                read_only: false,
+                requires_approval: true,
+                preview: ToolApprovalPreview::default(),
+                locks: Vec::new(),
+                validated_input: call.arguments.clone(),
+            })
+        }
+
+        async fn execute(
+            &self,
+            _prepared: PreparedToolCall,
+            _ctx: &ToolContext,
+            _sink: &dyn ToolOutputSink,
+            _cancel: CancellationToken,
+        ) -> Result<ToolExecutionOutput> {
+            self.executed.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolExecutionOutput {
+                status: ToolStatus::Succeeded,
+                content: vec![ContentPart::Text { text: "ok".into() }],
+                metadata: None,
+            })
+        }
+    }
+
+    block_on(async {
+        let fail_approval = Arc::new(AtomicBool::new(true));
+        let fa = Arc::clone(&fail_approval);
+        let backing = Arc::new(InMemoryStore::default());
+        let store = Arc::new(
+            HookedStore::new(Arc::clone(&backing)).with_fail_append(move |r| {
+                fa.load(Ordering::SeqCst) && matches!(r, Record::Approval(_))
+            }),
+        );
+        let adapter = Arc::new(ScriptedAdapter::new());
+        adapter.push_outcome(Ok(calls_outcome(vec![
+            tool_call("c-approval", "gated_approval", json!({})),
+            tool_call("c-slow", "slow_write", json!({})),
+        ])));
+        adapter.push_outcome(Ok(calls_outcome(vec![tool_call(
+            "c-probe",
+            "probe_write",
+            json!({}),
+        )])));
+        adapter.push_outcome(Ok(text_outcome("done")));
+
+        let slow_started = Arc::new(Notify::new());
+        let slow_token: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+        let slow_dropped = Arc::new(AtomicBool::new(false));
+        let slow_cancelled_on_drop = Arc::new(AtomicBool::new(false));
+        let gated_executed = Arc::new(AtomicUsize::new(0));
+        let probe_saw: Arc<Mutex<Option<(bool, bool)>>> = Arc::new(Mutex::new(None));
+
+        let slow = SimpleTool::new("slow_write", false, false, &["lock-approval"], {
+            let slow_started = Arc::clone(&slow_started);
+            let slow_token = Arc::clone(&slow_token);
+            let slow_dropped = Arc::clone(&slow_dropped);
+            let slow_cancelled_on_drop = Arc::clone(&slow_cancelled_on_drop);
+            move |_prepared, cancel| {
+                let slow_started = Arc::clone(&slow_started);
+                let slow_token = Arc::clone(&slow_token);
+                let slow_dropped = Arc::clone(&slow_dropped);
+                let slow_cancelled_on_drop = Arc::clone(&slow_cancelled_on_drop);
+                Box::pin(async move {
+                    let _marker = DropMarker {
+                        dropped: slow_dropped,
+                        cancelled_on_drop: slow_cancelled_on_drop,
+                        cancel: cancel.clone(),
+                    };
+                    *slow_token.lock().unwrap() = Some(cancel.clone());
+                    slow_started.notify_one();
+                    cancel.cancelled().await;
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Interrupted,
+                        content: vec![ContentPart::Text {
+                            text: "stopped".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            }
+        });
+        let probe = SimpleTool::new("probe_write", false, false, &["lock-approval"], {
+            let slow_token = Arc::clone(&slow_token);
+            let slow_dropped = Arc::clone(&slow_dropped);
+            let probe_saw = Arc::clone(&probe_saw);
+            move |_prepared, _cancel| {
+                let slow_token = Arc::clone(&slow_token);
+                let slow_dropped = Arc::clone(&slow_dropped);
+                let probe_saw = Arc::clone(&probe_saw);
+                Box::pin(async move {
+                    let tok_cancelled = slow_token.lock().unwrap().as_ref().unwrap().is_cancelled();
+                    let dropped = slow_dropped.load(Ordering::SeqCst);
+                    *probe_saw.lock().unwrap() = Some((tok_cancelled, dropped));
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "probed".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            }
+        });
+
+        let engine = EngineBuilder::new(store as Arc<dyn SessionStore>)
+            .with_connection(sample_connection("conn-a", None))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_approval_policy(Arc::new(StaticApprovalPolicy {
+                decision: ApprovalDecision::Allow {
+                    reason: None,
+                    evidence: Map::new(),
+                },
+            }))
+            .with_tool_provider(Arc::new(StaticToolProvider::new(vec![
+                Arc::new(slow),
+                Arc::new(GatedApprovalTool {
+                    slow_started: Arc::clone(&slow_started),
+                    executed: Arc::clone(&gated_executed),
+                }),
+                Arc::new(probe),
+            ])))
+            .build()
+            .unwrap();
+        let session = engine.create_session(create_req()).await.unwrap();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let t1 = session.submit_turn(TurnInput::text("t1")).await.unwrap();
+        let (_, reason1, err1) = collect_until_turn_finished(&mut stream, t1).await;
+        assert_eq!(reason1, TurnFinishReason::Failed);
+        assert_eq!(err1.unwrap().code, ErrorCode::StorageFailure);
+        assert!(slow_dropped.load(Ordering::SeqCst));
+        assert!(slow_cancelled_on_drop.load(Ordering::SeqCst));
+        assert_eq!(gated_executed.load(Ordering::SeqCst), 0);
+
+        fail_approval.store(false, Ordering::SeqCst);
+        let t2 = session.submit_turn(TurnInput::text("t2")).await.unwrap();
+        let (_, reason2, err2) = collect_until_turn_finished(&mut stream, t2).await;
+        assert_eq!(reason2, TurnFinishReason::Completed);
+        assert!(err2.is_none());
+        assert_eq!(*probe_saw.lock().unwrap(), Some((true, true)));
+    });
+}
+
+#[test]
+fn bug02_late_completed_sibling_is_persisted_when_batch_fails() {
+    block_on(async {
+        let backing = Arc::new(InMemoryStore::default());
+        let (store, fail_entered, fail_release) = HookedStore::new(Arc::clone(&backing))
+            .with_fail_append(|r| matches!(r, Record::Tool(t) if t.call.id.as_str() == "c-fail"))
+            .with_gate(
+                false,
+                |r| matches!(r, Record::Tool(t) if t.call.id.as_str() == "c-fail"),
+            );
+        let adapter = Arc::new(ScriptedAdapter::new());
+        adapter.push_outcome(Ok(calls_outcome(vec![
+            tool_call("c-fail", "fail_tool", json!({})),
+            tool_call("c-late", "late_tool", json!({})),
+        ])));
+
+        let (late_release_tx, late_release_rx) = oneshot::channel::<()>();
+        let (late_done_tx, late_done_rx) = oneshot::channel::<()>();
+        let late_release_rx = Arc::new(Mutex::new(Some(late_release_rx)));
+
+        let fail_tool = SimpleTool::new("fail_tool", true, false, &[], |_p, _c| {
+            Box::pin(async {
+                Ok(ToolExecutionOutput {
+                    status: ToolStatus::Succeeded,
+                    content: vec![ContentPart::Text {
+                        text: "fail-ok".into(),
+                    }],
+                    metadata: None,
+                })
+            })
+        });
+        let provider = DropSignalToolProvider::new(
+            "late_tool",
+            true,
+            false,
+            late_done_tx,
+            vec![Arc::new(fail_tool)],
+            {
+                let late_release_rx = Arc::clone(&late_release_rx);
+                move |_prepared, _cancel| {
+                    let rx = late_release_rx.lock().unwrap().take();
+                    Box::pin(async move {
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        Ok(ToolExecutionOutput {
+                            status: ToolStatus::Succeeded,
+                            content: vec![ContentPart::Text {
+                                text: "late-ok".into(),
+                            }],
+                            metadata: None,
+                        })
+                    })
+                }
+            },
+        );
+
+        let engine = EngineBuilder::new(Arc::new(store) as Arc<dyn SessionStore>)
+            .with_connection(sample_connection("conn-a", None))
+            .with_api_adapter(adapter)
+            .with_tool_provider(Arc::new(provider))
+            .build()
+            .unwrap();
+        let session = engine.create_session(create_req()).await.unwrap();
+        let sid = session.id();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let turn_id = session.submit_turn(TurnInput::text("batch")).await.unwrap();
+        wait_signal("c-fail append gate entered", fail_entered).await;
+
+        let _ = late_release_tx.send(());
+        wait_signal("c-late task finished", late_done_rx).await;
+        tokio::task::yield_now().await;
+
+        let _ = fail_release.send(());
+        let (_, reason, err) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Failed);
+        assert_eq!(err.unwrap().code, ErrorCode::StorageFailure);
+
+        let stored = backing.stored_records(sid);
+        assert!(stored.iter().any(|r| matches!(
+            r,
+            Record::Tool(t) if t.call.id.as_str() == "c-late" && t.result.status == ToolStatus::Succeeded
+        )));
+        assert!(
+            !stored
+                .iter()
+                .any(|r| matches!(r, Record::Tool(t) if t.call.id.as_str() == "c-fail"))
+        );
+    });
+}
+
+#[test]
 fn bug07_and_prepare_mismatch_reject_duplicate_call_ids_and_corrupted_prepare_identity() {
     block_on(async {
         let exec_count = Arc::new(AtomicUsize::new(0));
@@ -1452,7 +1942,7 @@ fn bug06_final_step_steer_is_applied_and_plain_tool_loop_still_hits_step_limit()
             });
             let engine = EngineBuilder::new(store as Arc<dyn SessionStore>)
                 .with_config(EngineConfig {
-                    max_turn_steps: limit,
+                    max_turn_steps: Some(limit),
                     ..Default::default()
                 })
                 .with_connection(sample_connection("conn-a", None))
@@ -1525,7 +2015,7 @@ fn bug06_final_step_steer_is_applied_and_plain_tool_loop_still_hits_step_limit()
         });
         let engine = EngineBuilder::new(store as Arc<dyn SessionStore>)
             .with_config(EngineConfig {
-                max_turn_steps: 2,
+                max_turn_steps: Some(2),
                 ..Default::default()
             })
             .with_connection(sample_connection("conn-a", None))
@@ -1558,6 +2048,47 @@ fn bug06_final_step_steer_is_applied_and_plain_tool_loop_still_hits_step_limit()
             r,
             Record::User(u) if u.parts == vec![ContentPart::Text { text: "STEER_TOOL_LOOP".into() }]
         )));
+    });
+}
+
+#[test]
+fn bug06_default_max_turn_steps_is_unlimited_past_64_steps() {
+    block_on(async {
+        let store = Arc::new(InMemoryStore::default());
+        let adapter = Arc::new(ScriptedAdapter::new());
+        for step in 0..70usize {
+            adapter.push_outcome(Ok(calls_outcome(vec![tool_call(
+                &format!("step-{step}"),
+                "quick",
+                json!({}),
+            )])));
+        }
+        adapter.push_outcome(Ok(text_outcome("finished-71")));
+
+        let quick = SimpleTool::new("quick", true, false, &[], |_p, _c| {
+            Box::pin(async {
+                Ok(ToolExecutionOutput {
+                    status: ToolStatus::Succeeded,
+                    content: vec![ContentPart::Text { text: "ok".into() }],
+                    metadata: None,
+                })
+            })
+        });
+        let engine = EngineBuilder::new(store as Arc<dyn SessionStore>)
+            .with_config(EngineConfig::default())
+            .with_connection(sample_connection("conn-a", None))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(StaticToolProvider::new(vec![Arc::new(quick)])))
+            .build()
+            .unwrap();
+        let session = engine.create_session(create_req()).await.unwrap();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let turn_id = session.submit_turn(TurnInput::text("long")).await.unwrap();
+        let (_, reason, err) = collect_until_turn_finished(&mut stream, turn_id).await;
+        assert_eq!(reason, TurnFinishReason::Completed);
+        assert!(err.is_none());
+        assert_eq!(adapter.recorded_requests().len(), 71);
     });
 }
 
@@ -1763,20 +2294,7 @@ fn bug11_interrupt_waiting_on_writer_keeps_pending_interaction_consistent_until_
         ])));
 
         let approval_exec = Arc::new(AtomicUsize::new(0));
-        let needs_approval = SimpleTool::new("needs_approval", false, true, &[], {
-            let approval_exec = Arc::clone(&approval_exec);
-            move |_p, _c| {
-                let approval_exec = Arc::clone(&approval_exec);
-                Box::pin(async move {
-                    approval_exec.fetch_add(1, Ordering::SeqCst);
-                    Ok(ToolExecutionOutput {
-                        status: ToolStatus::Succeeded,
-                        content: vec![],
-                        metadata: None,
-                    })
-                })
-            }
-        });
+        let (cleanup_done_tx, cleanup_done_rx) = oneshot::channel::<()>();
         let fast = SimpleTool::new("fast", true, false, &[], |_p, _c| {
             Box::pin(async {
                 Ok(ToolExecutionOutput {
@@ -1786,6 +2304,27 @@ fn bug11_interrupt_waiting_on_writer_keeps_pending_interaction_consistent_until_
                 })
             })
         });
+        let provider = DropSignalToolProvider::new(
+            "needs_approval",
+            false,
+            true,
+            cleanup_done_tx,
+            vec![Arc::new(fast)],
+            {
+                let approval_exec = Arc::clone(&approval_exec);
+                move |_p, _c| {
+                    let approval_exec = Arc::clone(&approval_exec);
+                    Box::pin(async move {
+                        approval_exec.fetch_add(1, Ordering::SeqCst);
+                        Ok(ToolExecutionOutput {
+                            status: ToolStatus::Succeeded,
+                            content: vec![],
+                            metadata: None,
+                        })
+                    })
+                }
+            },
+        );
 
         let engine = EngineBuilder::new(Arc::new(store) as Arc<dyn SessionStore>)
             .with_connection(sample_connection("conn-a", None))
@@ -1793,10 +2332,7 @@ fn bug11_interrupt_waiting_on_writer_keeps_pending_interaction_consistent_until_
             .with_approval_policy(Arc::new(StaticApprovalPolicy {
                 decision: ApprovalDecision::AskInteraction,
             }))
-            .with_tool_provider(Arc::new(StaticToolProvider::new(vec![
-                Arc::new(needs_approval),
-                Arc::new(fast),
-            ])))
+            .with_tool_provider(Arc::new(provider))
             .build()
             .unwrap();
         let session = engine.create_session(create_req()).await.unwrap();
@@ -1819,6 +2355,8 @@ fn bug11_interrupt_waiting_on_writer_keeps_pending_interaction_consistent_until_
         let first_poll =
             std::future::poll_fn(|cx| Poll::Ready(interrupt_fut.as_mut().poll(cx))).await;
         assert!(first_poll.is_pending());
+
+        wait_signal("interaction cleanup finished", cleanup_done_rx).await;
 
         let during = session.snapshot().await.unwrap();
         assert_eq!(during.seq, last_seq);
@@ -1869,20 +2407,52 @@ fn bug11_interrupt_waiting_on_writer_keeps_pending_interaction_consistent_until_
 
 #[test]
 fn bug09_dropped_close_while_writer_busy_preserves_running_turn_and_pending_shell_spawn() {
-    block_on(async {
-        let backing = Arc::new(InMemoryStore::default());
-        let (store, gate_entered, gate_release) = HookedStore::new(Arc::clone(&backing)).with_gate(
-            false,
-            |r| matches!(r, Record::Shell(s) if s.command == "writer-holder"),
-        );
-        let env = Arc::new(ScriptedEnv::new());
-        let adapter = Arc::new(ScriptedAdapter::new());
-        let (gen_entered_tx, gen_entered_rx) = oneshot::channel();
-        let (gen_release_tx, gen_release_rx) = oneshot::channel();
-        adapter.push_async(move |_req, cancel| {
-            Box::pin(async move {
-                let _ = gen_entered_tx.send(());
-                let mut rel = std::pin::pin!(gen_release_rx);
+    struct GatedBackgroundCompaction {
+        planned_boundary: Mutex<Option<CompactionBoundary>>,
+        bg_entered: Mutex<Option<oneshot::Sender<CancellationToken>>>,
+        bg_release: Mutex<Option<oneshot::Receiver<()>>>,
+        compact_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl CompactionStrategy for GatedBackgroundCompaction {
+        fn name(&self) -> &str {
+            "gated-bg"
+        }
+
+        fn plan(&self, records: &[Record], _tokens: u64, _limit: Option<u64>) -> CompactionPlan {
+            if records.iter().any(|r| matches!(r, Record::Compaction(_))) {
+                return CompactionPlan::None;
+            }
+            let mut planned = self.planned_boundary.lock().unwrap();
+            match planned.as_ref() {
+                None => {
+                    let boundary = CompactionBoundary {
+                        covered_record_count: records.len(),
+                        fingerprint: None,
+                    };
+                    *planned = Some(boundary.clone());
+                    CompactionPlan::PrepareBackground { boundary }
+                }
+                Some(boundary) => CompactionPlan::CompactNow {
+                    boundary: boundary.clone(),
+                },
+            }
+        }
+
+        async fn compact(
+            &self,
+            input: CompactionInput,
+            cancel: CancellationToken,
+        ) -> Result<CompactionResult> {
+            self.compact_calls.fetch_add(1, Ordering::SeqCst);
+            let entered_tx = self.bg_entered.lock().unwrap().take();
+            if let Some(tx) = entered_tx {
+                let _ = tx.send(cancel.clone());
+            }
+            let release_rx = self.bg_release.lock().unwrap().take();
+            if let Some(rx) = release_rx {
+                let mut rel = std::pin::pin!(rx);
                 let mut can = std::pin::pin!(cancel.cancelled());
                 let cancelled = std::future::poll_fn(|cx| {
                     if can.as_mut().poll(cx).is_ready() {
@@ -1895,11 +2465,62 @@ fn bug09_dropped_close_while_writer_busy_preserves_running_turn_and_pending_shel
                 })
                 .await;
                 if cancelled {
-                    Err(EngineError::new(ErrorCode::Cancelled, "cancelled"))
-                } else {
-                    Ok(text_outcome("survived-dropped-close"))
+                    return Err(EngineError::new(
+                        ErrorCode::Cancelled,
+                        "background compaction cancelled",
+                    ));
                 }
+            }
+            Ok(CompactionResult {
+                summary: "bg-survived".into(),
+                boundary: input.boundary,
+                usage: None,
+                wait_duration_ms: 0,
+                completed_in_background: true,
             })
+        }
+    }
+
+    block_on(async {
+        let backing = Arc::new(InMemoryStore::default());
+        let (store, gate_entered, gate_release) = HookedStore::new(Arc::clone(&backing)).with_gate(
+            false,
+            |r| matches!(r, Record::Shell(s) if s.command == "writer-holder"),
+        );
+        let env = Arc::new(ScriptedEnv::new());
+        let adapter = Arc::new(ScriptedAdapter::new());
+        adapter.push_outcome(Ok(calls_outcome(vec![tool_call(
+            "c-approve",
+            "needs_approval",
+            json!({}),
+        )])));
+        adapter.push_outcome(Ok(text_outcome("survived-dropped-close")));
+
+        let approval_exec = Arc::new(AtomicUsize::new(0));
+        let needs_approval = SimpleTool::new("needs_approval", false, true, &[], {
+            let approval_exec = Arc::clone(&approval_exec);
+            move |_p, _c| {
+                let approval_exec = Arc::clone(&approval_exec);
+                Box::pin(async move {
+                    approval_exec.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolExecutionOutput {
+                        status: ToolStatus::Succeeded,
+                        content: vec![ContentPart::Text {
+                            text: "approved".into(),
+                        }],
+                        metadata: None,
+                    })
+                })
+            }
+        });
+
+        let (bg_entered_tx, bg_entered_rx) = oneshot::channel();
+        let (bg_release_tx, bg_release_rx) = oneshot::channel();
+        let compaction = Arc::new(GatedBackgroundCompaction {
+            planned_boundary: Mutex::new(None),
+            bg_entered: Mutex::new(Some(bg_entered_tx)),
+            bg_release: Mutex::new(Some(bg_release_rx)),
+            compact_calls: AtomicUsize::new(0),
         });
 
         let engine = Arc::new(
@@ -1908,6 +2529,13 @@ fn bug09_dropped_close_while_writer_busy_preserves_running_turn_and_pending_shel
                 .with_execution_environment(Arc::clone(&env) as _)
                 .with_connection(sample_connection("conn-a", None))
                 .with_api_adapter(Arc::clone(&adapter) as _)
+                .with_approval_policy(Arc::new(StaticApprovalPolicy {
+                    decision: ApprovalDecision::AskInteraction,
+                }))
+                .with_tool_provider(Arc::new(StaticToolProvider::new(vec![Arc::new(
+                    needs_approval,
+                )])))
+                .with_compaction_strategy(Arc::clone(&compaction) as _)
                 .build()
                 .unwrap(),
         );
@@ -1922,7 +2550,15 @@ fn bug09_dropped_close_while_writer_busy_preserves_running_turn_and_pending_shel
             .unwrap();
 
         let turn_id = session.submit_turn(TurnInput::text("slow")).await.unwrap();
-        wait_signal("generation entered", gen_entered_rx).await;
+        let bg_cancel = wait_signal("background compaction entered", bg_entered_rx).await;
+
+        let interaction_id = loop {
+            let env = next_event(&mut stream).await.unwrap();
+            if let EngineEvent::InteractionRequested { request } = env.event {
+                assert!(matches!(request.kind, InteractionKind::ToolApproval { .. }));
+                break request.id;
+            }
+        };
 
         holder.close_output();
         holder.finish_ok();
@@ -1943,8 +2579,15 @@ fn bug09_dropped_close_while_writer_busy_preserves_running_turn_and_pending_shel
         }
 
         assert!(!spawn_cancel.is_cancelled());
+        assert!(!bg_cancel.is_cancelled());
         let snap_mid = session.snapshot().await.unwrap();
         assert_eq!(snap_mid.active_turn, Some(turn_id));
+        assert_eq!(snap_mid.pending_interactions.len(), 1);
+        assert_eq!(snap_mid.pending_interactions[0].id, interaction_id);
+        assert!(matches!(
+            snap_mid.pending_interactions[0].kind,
+            InteractionKind::ToolApproval { .. }
+        ));
 
         let _ = spawn_release.send(());
         let pending_id = wait_join("pending spawn", spawn_task).await.unwrap();
@@ -1952,11 +2595,26 @@ fn bug09_dropped_close_while_writer_busy_preserves_running_turn_and_pending_shel
         spawn_ctrl.finish_ok();
 
         let _ = gate_release.send(());
-        let _ = gen_release_tx.send(());
+        let _ = bg_release_tx.send(());
+        session
+            .reply_interaction(
+                interaction_id,
+                InteractionResponse::ToolApproval(ToolApprovalDecision::Approve),
+            )
+            .await
+            .unwrap();
 
         let (turn_events, reason, err) = collect_until_turn_finished(&mut stream, turn_id).await;
         assert_eq!(reason, TurnFinishReason::Completed);
         assert!(err.is_none());
+        assert_eq!(approval_exec.load(Ordering::SeqCst), 1);
+        assert_eq!(compaction.compact_calls.load(Ordering::SeqCst), 1);
+        let snap_after = session.snapshot().await.unwrap();
+        assert!(snap_after.records.iter().any(|r| matches!(
+            r,
+            Record::Compaction(c) if c.summary == "bg-survived" && c.completed_in_background
+        )));
+
         let saw_pending_finished = turn_events.iter().any(|e| {
             matches!(
                 &e.event,

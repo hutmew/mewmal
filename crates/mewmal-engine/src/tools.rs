@@ -166,11 +166,23 @@ enum BatchEvent {
     AllTasksDone,
 }
 
-struct BatchCancelGuard(CancellationToken);
+struct BatchCancelGuard(Option<CancellationToken>);
+
+impl BatchCancelGuard {
+    fn new(cancel: CancellationToken) -> Self {
+        Self(Some(cancel))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for BatchCancelGuard {
     fn drop(&mut self) {
-        self.0.cancel();
+        if let Some(cancel) = self.0.take() {
+            cancel.cancel();
+        }
     }
 }
 
@@ -246,7 +258,7 @@ pub(crate) async fn execute_tool_batch(
     let (approval_tx, mut approval_rx) =
         mpsc::channel::<ApprovalPersistRequest>(calls.len().max(1));
     let mut join_set = JoinSet::new();
-    let _batch_guard = BatchCancelGuard(batch_cancel.clone());
+    let mut batch_guard = BatchCancelGuard::new(batch_cancel.clone());
 
     for call in calls {
         let shared = Arc::clone(&ctx);
@@ -359,6 +371,7 @@ pub(crate) async fn execute_tool_batch(
         return BatchOutcome::Cancelled;
     }
 
+    batch_guard.disarm();
     BatchOutcome::Completed
 }
 

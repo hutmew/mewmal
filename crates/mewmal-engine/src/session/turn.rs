@@ -177,7 +177,7 @@ impl SessionInner {
                 return;
             }
             if !pending_from_steer {
-                steps_taken += 1;
+                steps_taken = steps_taken.saturating_add(1);
             }
 
             let Some(step) = self.snapshot_step(generation) else {
@@ -526,12 +526,14 @@ impl SessionInner {
                     BatchOutcome::Completed => {}
                 }
 
-                if steps_taken >= self.deps.config.max_turn_steps {
+                if let Some(max_steps) = self.deps.config.max_turn_steps
+                    && steps_taken >= max_steps
+                {
                     let err = EngineError::new(
                         ErrorCode::InvalidState,
                         "turn exceeded configured max_turn_steps",
                     )
-                    .with_detail("max_turn_steps", self.deps.config.max_turn_steps);
+                    .with_detail("max_turn_steps", max_steps);
                     match self.drain_steer_or_finish(
                         turn_id,
                         generation,
