@@ -32,6 +32,8 @@ pub(crate) struct EventHub {
     buffer: VecDeque<EventEnvelope>,
     subscribers: Vec<mpsc::Sender<EventEnvelope>>,
     observer_tx: Option<mpsc::Sender<EventEnvelope>>,
+    global_observers: Vec<Arc<dyn SessionObserver>>,
+    is_global: bool,
     closed: bool,
 }
 
@@ -66,9 +68,25 @@ impl EventHub {
             buffer: VecDeque::with_capacity(capacity.min(1_024)),
             subscribers: Vec::new(),
             observer_tx,
+            global_observers: Vec::new(),
+            is_global: false,
             closed: false,
         };
         (hub, observer_task)
+    }
+
+    pub(crate) fn new_global(capacity: usize, observers: Vec<Arc<dyn SessionObserver>>) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            next_seq: 1,
+            capacity,
+            buffer: VecDeque::with_capacity(capacity.min(1_024)),
+            subscribers: Vec::new(),
+            observer_tx: None,
+            global_observers: observers,
+            is_global: true,
+            closed: false,
+        }
     }
 
     pub(crate) fn emit(
@@ -77,6 +95,25 @@ impl EventHub {
         timestamp_ms: u64,
         event: EngineEvent,
     ) -> EventEnvelope {
+        if !self.closed
+            && !self.global_observers.is_empty()
+            && self
+                .observer_tx
+                .as_ref()
+                .is_none_or(mpsc::Sender::is_closed)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let observers = self.global_observers.clone();
+            let (tx, mut rx) = mpsc::channel::<EventEnvelope>(self.capacity);
+            handle.spawn(async move {
+                while let Some(envelope) = rx.recv().await {
+                    for observer in &observers {
+                        observer.on_event(&envelope).await;
+                    }
+                }
+            });
+            self.observer_tx = Some(tx);
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let envelope = EventEnvelope {
@@ -101,23 +138,27 @@ impl EventHub {
         let current_seq = self.current_seq();
         if let Some(cursor) = after_seq {
             if cursor > current_seq {
-                return Err(EngineError::new(
-                    ErrorCode::InvalidState,
-                    "event cursor is ahead of current session sequence; fetch a fresh snapshot",
-                )
-                .with_detail("after_seq", cursor)
-                .with_detail("current_seq", current_seq));
+                let message = if self.is_global {
+                    "event cursor is ahead of current engine sequence; subscribe from the latest sequence"
+                } else {
+                    "event cursor is ahead of current session sequence; fetch a fresh snapshot"
+                };
+                return Err(EngineError::new(ErrorCode::InvalidState, message)
+                    .with_detail("after_seq", cursor)
+                    .with_detail("current_seq", current_seq));
             }
             if let Some(first) = self.buffer.front()
                 && cursor.saturating_add(1) < first.seq
             {
-                return Err(EngineError::new(
-                    ErrorCode::InvalidState,
-                    "event cursor predates retained replay buffer; fetch a fresh snapshot",
-                )
-                .with_detail("after_seq", cursor)
-                .with_detail("earliest_seq", first.seq)
-                .with_detail("current_seq", current_seq));
+                let message = if self.is_global {
+                    "event cursor predates retained engine replay buffer; subscribe without after_seq"
+                } else {
+                    "event cursor predates retained replay buffer; fetch a fresh snapshot"
+                };
+                return Err(EngineError::new(ErrorCode::InvalidState, message)
+                    .with_detail("after_seq", cursor)
+                    .with_detail("earliest_seq", first.seq)
+                    .with_detail("current_seq", current_seq));
             }
         }
 
@@ -131,6 +172,7 @@ impl EventHub {
         let last_emitted_seq = replay.back().map(|envelope| envelope.seq).unwrap_or(cutoff);
         let (tx, rx) = mpsc::channel(self.capacity);
         if !self.closed {
+            self.subscribers.retain(|existing| !existing.is_closed());
             self.subscribers.push(tx);
         }
 
@@ -149,6 +191,7 @@ impl EventHub {
         self.closed = true;
         self.subscribers.clear();
         self.observer_tx = None;
+        self.global_observers.clear();
     }
 }
 
@@ -251,5 +294,17 @@ mod tests {
         );
         assert!(hub.subscribe(Some(2)).is_ok());
         assert!(hub.subscribe(Some(4)).is_ok());
+    }
+
+    #[test]
+    fn subscribe_prunes_closed_subscribers_without_emitting() {
+        let mut hub = EventHub::new_global(8, Vec::new());
+        for _ in 0..16 {
+            let stream = hub.subscribe(None).unwrap();
+            drop(stream);
+        }
+        let active = hub.subscribe(None).unwrap();
+        assert_eq!(hub.subscribers.len(), 1);
+        drop(active);
     }
 }

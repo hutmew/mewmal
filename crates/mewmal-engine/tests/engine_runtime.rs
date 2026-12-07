@@ -2813,7 +2813,7 @@ fn explicit_placeholders_and_noop_env_return_structured_unsupported_errors() {
         );
         assert_eq!(
             engine.cancel_auth_flow(&pid).await.unwrap_err().code,
-            ErrorCode::UnsupportedCapability
+            ErrorCode::NotFound
         );
         assert_eq!(
             engine.logout(&pid).await.unwrap_err().code,

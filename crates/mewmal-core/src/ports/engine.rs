@@ -7,7 +7,7 @@ use crate::command::{
     CreateSessionRequest, RewindTarget, SessionConfig, ShellCommandRequest, TurnInput,
 };
 use crate::error::Result;
-use crate::event::{BoxEventStream, ProcessSnapshot, SessionSnapshot};
+use crate::event::{AuthFlowStart, BoxEventStream, ProcessSnapshot, SessionSnapshot};
 use crate::id::{ExecutionId, InteractionId, ProviderId, SessionId, TurnId};
 use crate::interaction::InteractionResponse;
 use crate::ports::auth::OAuthMethod;
@@ -15,6 +15,8 @@ use crate::ports::store::{SessionFilter, SessionSummary};
 
 #[async_trait]
 pub trait Engine: Send + Sync {
+    async fn subscribe(&self, after_seq: Option<u64>) -> Result<BoxEventStream>;
+
     async fn create_session(&self, request: CreateSessionRequest)
     -> Result<Arc<dyn SessionHandle>>;
 
@@ -37,7 +39,7 @@ pub trait Engine: Send + Sync {
         &self,
         provider_id: &ProviderId,
         method: Option<OAuthMethod>,
-    ) -> Result<()>;
+    ) -> Result<AuthFlowStart>;
 
     async fn cancel_auth_flow(&self, provider_id: &ProviderId) -> Result<()>;
 

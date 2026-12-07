@@ -107,9 +107,11 @@ EngineError {
 
 ### 5.1 Snapshot + 連番 Event ストリーム
 
-- すべての状態通知は `EventEnvelope { seq, timestamp_ms, session_id, event }` としてアクティブなランタイム単位で単調増加する `seq` 付きで発行します。
-- クライアントは `snapshot()` で現在状態を取得し、`subscribe(after_seq)` で指定番号以降のイベントを購読できます。これにより途中参加、再接続、複数クライアント同時接続、ワンショット完走ストリームを同一モデルで扱えます。
-- リプレイバッファおよびライブ購読キューは有界（`event_buffer_capacity`）とします。消費が追いつかずライブキューが満杯になった購読者はエンジンを止めずに切断し、クライアントは再接続時の `subscribe(after_seq)`（現在 `seq` を超えるカーソル、または次に要求するイベント `after_seq + 1` が既にバッファから破棄されているカーソルには `ErrorCode::InvalidState` を返却。例: 保持中の最古イベントが `seq = 3` なら `after_seq = 2` は有効で `seq = 3` から再生）から `snapshot()` による再同期へフォールバックします。セッション閉鎖やエンジン再起動後の新しいランタイムへ再接続する際は、旧ランタイムの `after_seq` を使い回さず `snapshot()` で基準 `seq` を取り直します。
+- すべての状態通知は `EventEnvelope { seq, timestamp_ms, session_id, event }` としてアクティブなランタイム単位で単調増加する `seq` 付きで発行します。セッション外（エンジン全体）の通知（`EngineEvent::AuthFlow` 等）は `session_id: None` とし、`Engine::subscribe(after_seq)` から同一の有界リプレイ・ライブ購読モデルで配信します。
+- セッションストリームではクライアントは `SessionHandle::snapshot()` で現在状態を取得し、`SessionHandle::subscribe(after_seq)` で指定番号以降のイベントを購読できます。これにより途中参加、再接続、複数クライアント同時接続、ワンショット完走ストリームを同一モデルで扱えます。
+- リプレイバッファおよびライブ購読キューは有界（`event_buffer_capacity`）とします。消費が追いつかずライブキューが満杯になった購読者はエンジンを止めずに切断し、再接続時の `subscribe(after_seq)` で現在 `seq` を超えるカーソル、または次に要求するイベント `after_seq + 1` が既にバッファから破棄されているカーソルを指定した場合は `ErrorCode::InvalidState` を返却します（例: 保持中の最古イベントが `seq = 3` なら `after_seq = 2` は有効で `seq = 3` から再生）。
+  - セッションストリームでは `InvalidState` 時に `SessionHandle::snapshot()` で現在状態と基準 `seq` を再同期します（セッション閉鎖やエンジン再起動後の新しいランタイムへ再接続する際も旧 `after_seq` を使い回さず `snapshot()` を取り直します）。
+  - エンジン全体ストリーム（`Engine::subscribe`）にはスナップショットが存在せず、`Engine::subscribe(None)` はリプレイバッファに残存しているイベントの再送と以降のライブ配信のみを行います。バッファから破棄されたイベントに起因する状態欠損は `Engine::subscribe(None)` では復元できないため、保持イベント再生と欠落状態の再同期（`CredentialStore` 等からの状態確認）は別責務として扱います。
 
 ### 5.2 統一された双方向インタラクション（`Interaction`）
 
@@ -123,7 +125,10 @@ EngineError {
 
 ### 5.3 セッション操作（`Engine` / `SessionHandle`）
 
-- `Engine`: セッションの作成・再開・一覧・`fork`・取得・クローズ（`close_session` はアクティブプロセスの終了待機上限 5 秒のタイムアウトや `kill` / `flush` 失敗時に構造化エラーを返す）、登録済み OAuth フローの開始・キャンセル・ログアウト。
+- `Engine`: エンジン全体イベントの購読（`subscribe`）、セッションの作成・再開・一覧・`fork`・取得・クローズ（`close_session` はアクティブプロセスの終了待機上限 5 秒のタイムアウトや `kill` / `flush` 失敗時に構造化エラーを返す）、OAuth フローの開始・キャンセルおよびログアウト。
+  - `start_auth_flow` は `OAuthProvider::start_flow` 完了時に `AuthFlowStart { provider_id, auth_url, user_code }` を呼び出し元へ同期返却しつつ、グローバルイベントストリームへは認可 URL やデバイスコードを含まない `AuthFlowEvent::Started { provider_id }` を発行し、バックグラウンド完了時に `Completed` / `Failed` / `Cancelled` のいずれか 1 件を発行する（ただし `DefaultEngine` 破棄時はチャネル閉鎖後に実行中フローを中断するため、購読者へは終端イベントではなくストリーム終了（EOF）が届く）。`method` 未指定時は `supported_methods()` の先頭を採用し、未対応メソッドは `UnsupportedCapability`、同一プロバイダーの重複開始は `Conflict` で拒否する。
+  - 取得した OAuth 資格情報は `CredentialStore` のキー `oauth:{encoded_provider_id}` へ `Credential::OAuth { credentials, identity }` として永続化する。キーの各セグメントは 1 パスの単射エスケープ（`%` → `%25`、`:` → `%3A`、その他はそのまま保持、長さ短縮なし）を施すことで、`ProviderId` が `:` や `%` を含んでも将来の同一プロバイダー複数アカウント用キー `oauth:{encoded_provider_id}:{encoded_connection_id}` と衝突せず可逆に分解できる設計とする。`wait_for_completion` が `identity: None` を返した場合は `fetch_identity` をベストエフォートで試行し、失敗時は `EngineEvent::Warning` を出して保存を続行する。登録された各 `OAuthProvider` は `EngineBuilder::build()` 時点で `profile.provider_id == Some(provider.id())` に一致する `ConnectionProfile` がちょうど 1 件存在することを検証し（0 件または複数一致は `InvalidConfiguration`）、解決済みの `ProviderId -> ConnectionId` を構築時に確定させることで `AuthFlowEvent::Completed.connection_id` が常に実在する有効な `ConnectionId` であることを保証する。
+  - `cancel_auth_flow` は実行中フローを中断してハンドル解放および完了まで待機する（未実行時は `NotFound`）。`start_flow` 待機中の中断は `start_auth_flow` へ `Cancelled` を返してイベントを発行せず、`CredentialStore::set` 開始後の中断は永続化の完了を待ってから終了（`Completed` または `Failed`）する。`logout` は `CredentialStore` が構成されていれば未登録プロバイダーに対しても冪等に動作し、同一プロバイダーの実行中フローを中断・待機し新規開始と直列化した上で `CredentialStore::delete("oauth:{encoded_provider_id}")` を実行する。
 - `SessionHandle`: `snapshot`, `subscribe`, `submit_turn`, `steer`, `interrupt`, `reply_interaction`, `rewind`, `compact`, `configure`, `exec_shell`（`SessionConfig.read_only == true` では新規起動を `PermissionDenied` で拒否し、起動済みプロセスは停止しない）, `list_processes`, `stop_process`。
 
 ---
@@ -138,13 +143,13 @@ EngineError {
 | `Tool` / `ToolProvider` | スキーマ定義、動的 `instructions`、引数検証と承認プレビュー生成（`prepare`）、排他ロックキー返却、実行（`execute`） | Built-in（FS / Bash / Web / AskUser）、MCP、Subagent、クライアント側カスタムツールを同一配列で扱う |
 | `ApprovalPolicy` | ツール呼び出しに対する `Allow` / `Deny` / `AskInteraction` 判定 | Manual・AlwaysApprove・AlwaysDeny・ルールベース・Jev 自動判定を差し替え可能にする |
 | `ApiAdapter` | `PreparedRequest` から各 LLM API へのリクエスト変換、SSE 復元、usage 正規化、不透明 `ProviderState` の再送判定 | API 形式追加時にコアの会話ループ・永続化・UI アダプタを変更しない |
-| `OAuthProvider` | OAuth フロー開始・交換・ポーリング・更新・HTTP 認証適用・任意のモデル一覧/アカウント情報取得 | コアに特定ベンダー型を持たせない。認証レコードは共通トークン＋不透明 `metadata` とする |
-| `CredentialStore` | API キー・OAuth 資格情報の永続化と更新ロック | 既定は `0600` ファイル（パス注入可）とし、Keychain や外部シークレット管理へ差し替え可能 |
+| `OAuthProvider` | OAuth フロー開始・交換・ポーリング・更新・HTTP 認証適用・任意のモデル一覧/アカウント情報取得 | コアに特定ベンダー型を持たせない。認証レコードは共通トークン＋不透明 `metadata` とする。エンジン本体はクライアント起点の OAuth フロー開始・中断・ログアウトと資格情報保存／削除を担い、LLM 呼び出し時の自動 `refresh`（single-flight 直列化）と `auth_headers` 解決は `mewmal-auth` の共有認証ランタイム層へ分離する |
+| `CredentialStore` | API キー・OAuth 資格情報の永続化と更新ロック | 既定は `0600` ファイル（パス注入可）とし、Keychain や外部シークレット管理へ差し替え可能。OAuth 資格情報の既定キーは 1 パス単射エスケープ（`%` → `%25`、`:` → `%3A`）を用いた `oauth:{encoded_provider_id}` とする |
 | `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能。`SessionWriter::append` が成功（`Ok(())`）を返した時点でレコードは再起動後も復元可能（永続化済み）である契約とし、エラーを返したときは可視レコードを残さない原子契約（エンジンはエラーを未コミット扱い）とする。`flush` はクローズ時の最終同期用 |
 | `ModelCatalogSource` | モデル定義・能力・料金メタデータの供給 | 同梱・リモート配信・ユーザー上書き・ローカル実行時取得を合成可能にする |
 | `InstructionProvider` | グローバル／ワークスペース／パス発見時の指示テキスト供給 | `AGENTS.md` / `CLAUDE.md` や `@path` 展開を差し替え可能にする |
 | `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | `plan` は履歴・推定トークン数・モデル上限 `context_limit: Option<u64>`（能力不明または 0 のときは `None`）から `CompactionBoundary` を返し、`compact` には全履歴から直前の有効要約を引き継いだ `..boundary.covered_record_count` のモデル可視投影（`include_in_context == false` の Shell・監査・失敗試行を除外）と `EngineConfig.max_summary_tokens`（既定 30,000）を渡す。非空要約・境界単調増加・範囲内・ツール呼び出し/結果の分断禁止・`fingerprint`・世代一致の検証と採用（`CompactionAttempt` / `Compaction` 追記）、および `CompactNow` 待機中の背景失敗時の同期一回要約フォールバックはコアが担う |
-| `SessionObserver` | `EventEnvelope` を非同期購読する補助処理 | セッションタイトル自動生成や外部監査ログをコアループから分離する。有界キューへ非ブロッキング投入し、キュー満杯時はコアループを止めずに欠落させるベストエフォート配信とする |
+| `SessionObserver` | `EventEnvelope` を非同期購読する補助処理 | セッションタイトル自動生成や外部監査ログをコアループから分離する。セッションイベントおよびエンジン全体イベント（`session_id: None`）を有界キューへ非ブロッキング投入し、キュー満杯時はコアループを止めずに欠落させるベストエフォート配信とする |
 
 ---
 

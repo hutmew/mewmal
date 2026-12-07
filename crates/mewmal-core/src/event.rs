@@ -68,14 +68,19 @@ pub struct ProcessSnapshot {
     pub full_log_path: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthFlowStart {
+    pub provider_id: ProviderId,
+    pub auth_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum AuthFlowEvent {
     Started {
         provider_id: ProviderId,
-        auth_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        user_code: Option<String>,
     },
     Completed {
         provider_id: ProviderId,
@@ -271,8 +276,6 @@ mod tests {
                 session_id: None,
                 event: EngineEvent::AuthFlow(AuthFlowEvent::Started {
                     provider_id: ProviderId::parse("synthetic-oauth").unwrap(),
-                    auth_url: "https://auth.example.test/authorize".into(),
-                    user_code: Some("ABCD-1234".into()),
                 }),
             },
             EventEnvelope {
@@ -330,5 +333,28 @@ mod tests {
         let legacy: SessionSnapshot = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.system_prompt, None);
         assert!(!legacy.read_only);
+    }
+
+    #[test]
+    fn auth_flow_start_round_trips_with_and_without_user_code() {
+        let with_code = AuthFlowStart {
+            provider_id: ProviderId::parse("synthetic-oauth").unwrap(),
+            auth_url: "https://auth.example.test/authorize".into(),
+            user_code: Some("ABCD-1234".into()),
+        };
+        let encoded = serde_json::to_value(&with_code).unwrap();
+        assert_eq!(encoded["user_code"], "ABCD-1234");
+        let decoded: AuthFlowStart = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, with_code);
+
+        let without_code = AuthFlowStart {
+            provider_id: ProviderId::parse("synthetic-oauth").unwrap(),
+            auth_url: "https://auth.example.test/authorize".into(),
+            user_code: None,
+        };
+        let encoded = serde_json::to_value(&without_code).unwrap();
+        assert!(encoded.get("user_code").is_none());
+        let decoded: AuthFlowStart = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, without_code);
     }
 }
