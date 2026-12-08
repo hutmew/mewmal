@@ -106,7 +106,7 @@ impl ToolRuntimeBridge for FencedToolBridge {
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if !core.is_turn_active_uncancelled(self.generation) {
+            if cancel.is_cancelled() || !core.is_turn_active_uncancelled(self.generation) {
                 return Err(EngineError::new(
                     ErrorCode::Cancelled,
                     "turn generation superseded",

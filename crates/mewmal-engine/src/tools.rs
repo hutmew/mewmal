@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -86,6 +86,9 @@ struct FencedToolExecutionSink {
 #[async_trait]
 impl ToolExecutionSink for FencedToolExecutionSink {
     fn emit_output(&self, call_id: &CallId, chunk: String) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
         let _ = self.bridge.emit_event(EngineEvent::ToolOutput {
             turn_id: self.turn_id,
             call_id: call_id.clone(),
@@ -310,27 +313,17 @@ enum PrepareEvent {
 }
 
 struct CompletionSignal {
-    tx: Option<watch::Sender<bool>>,
+    tx: watch::Sender<bool>,
 }
 
 impl CompletionSignal {
     fn new() -> (Self, watch::Receiver<bool>) {
         let (tx, rx) = watch::channel(false);
-        (Self { tx: Some(tx) }, rx)
+        (Self { tx }, rx)
     }
 
-    fn complete(mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(true);
-        }
-    }
-}
-
-impl Drop for CompletionSignal {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(true);
-        }
+    fn complete(self) {
+        let _ = self.tx.send(true);
     }
 }
 
@@ -340,18 +333,21 @@ struct LockOrderGate {
 }
 
 fn build_lock_order_gates(prepared_locks: &[&[ResourceLock]]) -> Vec<LockOrderGate> {
-    let mut last_by_lock: HashMap<ResourceLock, watch::Receiver<bool>> = HashMap::new();
+    let mut last_by_lock: HashMap<ResourceLock, (usize, watch::Receiver<bool>)> = HashMap::new();
     let mut gates = Vec::with_capacity(prepared_locks.len());
-    for locks in prepared_locks {
+    for (idx, locks) in prepared_locks.iter().enumerate() {
         let (completion, done_rx) = CompletionSignal::new();
         let mut predecessors = Vec::new();
         let mut seen_in_call = BTreeSet::new();
+        let mut seen_predecessors = HashSet::new();
         for lock in *locks {
             if seen_in_call.insert(lock.clone()) {
-                if let Some(prev) = last_by_lock.get(lock) {
+                if let Some((prev_idx, prev)) = last_by_lock.get(lock)
+                    && seen_predecessors.insert(*prev_idx)
+                {
                     predecessors.push(prev.clone());
                 }
-                last_by_lock.insert(lock.clone(), done_rx.clone());
+                last_by_lock.insert(lock.clone(), (idx, done_rx.clone()));
             }
         }
         gates.push(LockOrderGate {
@@ -371,8 +367,8 @@ async fn wait_for_predecessors(
             continue;
         }
         match race_cancel(cancel, rx.wait_for(|done| *done)).await {
-            Some(Ok(_)) | Some(Err(_)) => {}
-            None => return false,
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return false,
         }
     }
     !cancel.is_cancelled()
@@ -558,6 +554,7 @@ async fn drive_tool_batch(
                     return BatchOutcome::Cancelled;
                 }
                 Err(err) => {
+                    batch_cancel.cancel();
                     drop(req.reply);
                     if !abort_and_drain_batch_on_failure(batch_cancel, join_set, ctx, turn_cancel)
                         .await
@@ -858,7 +855,6 @@ async fn execute_prepared_call(
     .await;
 
     drop(guards);
-    gate.completion.complete();
 
     match exec_result {
         None => SingleCallOutcome::Cancelled,
@@ -866,6 +862,7 @@ async fn execute_prepared_call(
             if ctx.cancel.is_cancelled() {
                 return SingleCallOutcome::Cancelled;
             }
+            gate.completion.complete();
             let execution = ToolExecution {
                 turn_id: ctx.tool_ctx.turn_id,
                 result: ToolResult {
@@ -887,6 +884,7 @@ async fn execute_prepared_call(
             if ctx.cancel.is_cancelled() {
                 return SingleCallOutcome::Cancelled;
             }
+            gate.completion.complete();
             let status = map_tool_error_status(err.code);
             completed_error(&ctx, call_for_record, None, status, err)
         }
@@ -1101,16 +1099,18 @@ mod tests {
         let a = ResourceLock::new("a");
         let b = ResourceLock::new("b");
         let l0 = [a.clone(), a.clone(), b.clone()];
-        let l1 = [a.clone()];
-        let l2 = [b.clone()];
-        let l3 = [a, b];
-        let slices: Vec<&[ResourceLock]> = vec![&l0, &l1, &l2, &l3];
+        let l1 = [a.clone(), b.clone()];
+        let l2 = [a.clone()];
+        let l3 = [b.clone()];
+        let l4 = [a, b];
+        let slices: Vec<&[ResourceLock]> = vec![&l0, &l1, &l2, &l3, &l4];
 
         let gates = build_lock_order_gates(&slices);
-        assert_eq!(gates.len(), 4);
+        assert_eq!(gates.len(), 5);
         assert!(gates[0].predecessors.is_empty());
         assert_eq!(gates[1].predecessors.len(), 1);
         assert_eq!(gates[2].predecessors.len(), 1);
-        assert_eq!(gates[3].predecessors.len(), 2);
+        assert_eq!(gates[3].predecessors.len(), 1);
+        assert_eq!(gates[4].predecessors.len(), 2);
     }
 }
