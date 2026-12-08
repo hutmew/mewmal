@@ -18,7 +18,7 @@ use mewmal_core::ports::{
     OAuthCredentials, OAuthFlowHandle, OAuthMethod, OAuthProvider, PreparedRequest,
     PreparedToolCall, ReplacementResult, ResolvedModel, ResourceLock, SessionFilter,
     SessionObserver, SessionStore, SessionSummary, SessionWriter, Tool, ToolContext,
-    ToolDefinition, ToolExecutionOutput, ToolOutputSink, ToolProvider,
+    ToolDefinition, ToolExecutionOutput, ToolExecutionSink, ToolProvider,
 };
 use mewmal_core::{
     ApiFormat, AssistantPart, AuthFlowEvent, BoxEventStream, CallId, CompactionBoundary,
@@ -510,7 +510,7 @@ impl Tool for SimpleTool {
         &self,
         prepared: PreparedToolCall,
         _ctx: &ToolContext,
-        _sink: &dyn ToolOutputSink,
+        _sink: &dyn ToolExecutionSink,
         cancel: CancellationToken,
     ) -> Result<ToolExecutionOutput> {
         (self.exec)(prepared, cancel).await
@@ -593,7 +593,7 @@ impl Tool for DropSignalTool {
         &self,
         prepared: PreparedToolCall,
         _ctx: &ToolContext,
-        _sink: &dyn ToolOutputSink,
+        _sink: &dyn ToolExecutionSink,
         cancel: CancellationToken,
     ) -> Result<ToolExecutionOutput> {
         (self.exec)(prepared, cancel).await
@@ -1408,8 +1408,30 @@ fn bug02_approval_audit_append_failure_cancels_sibling_before_releasing_lock() {
         }
     }
 
-    struct GatedApprovalTool {
+    struct WaitForSiblingApprovalPolicy {
         slow_started: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ApprovalPolicy for WaitForSiblingApprovalPolicy {
+        fn name(&self) -> &str {
+            "wait-for-sibling"
+        }
+
+        async fn evaluate(
+            &self,
+            _ctx: &ApprovalContext,
+            _cancel: CancellationToken,
+        ) -> Result<ApprovalDecision> {
+            self.slow_started.notified().await;
+            Ok(ApprovalDecision::Allow {
+                reason: None,
+                evidence: Map::new(),
+            })
+        }
+    }
+
+    struct GatedApprovalTool {
         executed: Arc<AtomicUsize>,
     }
 
@@ -1426,7 +1448,6 @@ fn bug02_approval_audit_append_failure_cancels_sibling_before_releasing_lock() {
         }
 
         async fn prepare(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<PreparedToolCall> {
-            self.slow_started.notified().await;
             Ok(PreparedToolCall {
                 call: call.clone(),
                 read_only: false,
@@ -1441,7 +1462,7 @@ fn bug02_approval_audit_append_failure_cancels_sibling_before_releasing_lock() {
             &self,
             _prepared: PreparedToolCall,
             _ctx: &ToolContext,
-            _sink: &dyn ToolOutputSink,
+            _sink: &dyn ToolExecutionSink,
             _cancel: CancellationToken,
         ) -> Result<ToolExecutionOutput> {
             self.executed.fetch_add(1, Ordering::SeqCst);
@@ -1546,16 +1567,12 @@ fn bug02_approval_audit_append_failure_cancels_sibling_before_releasing_lock() {
         let engine = EngineBuilder::new(store as Arc<dyn SessionStore>)
             .with_connection(sample_connection("conn-a", None))
             .with_api_adapter(Arc::clone(&adapter) as _)
-            .with_approval_policy(Arc::new(StaticApprovalPolicy {
-                decision: ApprovalDecision::Allow {
-                    reason: None,
-                    evidence: Map::new(),
-                },
+            .with_approval_policy(Arc::new(WaitForSiblingApprovalPolicy {
+                slow_started: Arc::clone(&slow_started),
             }))
             .with_tool_provider(Arc::new(StaticToolProvider::new(vec![
                 Arc::new(slow),
                 Arc::new(GatedApprovalTool {
-                    slow_started: Arc::clone(&slow_started),
                     executed: Arc::clone(&gated_executed),
                 }),
                 Arc::new(probe),
@@ -2034,7 +2051,7 @@ fn bug07_and_prepare_mismatch_reject_duplicate_call_ids_and_corrupted_prepare_id
                 &self,
                 _prepared: PreparedToolCall,
                 _ctx: &ToolContext,
-                _sink: &dyn ToolOutputSink,
+                _sink: &dyn ToolExecutionSink,
                 _cancel: CancellationToken,
             ) -> Result<ToolExecutionOutput> {
                 self.executed.fetch_add(1, Ordering::SeqCst);

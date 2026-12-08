@@ -83,6 +83,25 @@ impl InteractionBroker {
         self.pending.remove(&id);
     }
 
+    pub(crate) fn cancel_interaction(
+        &mut self,
+        id: InteractionId,
+        session_id: SessionId,
+        events: &mut EventHub,
+        clock: &dyn Clock,
+    ) -> bool {
+        if self.pending.remove(&id).is_some() {
+            events.emit(
+                Some(session_id),
+                clock.now_ms(),
+                EngineEvent::InteractionCancelled { id },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn reply(
         &mut self,
         interaction_id: InteractionId,

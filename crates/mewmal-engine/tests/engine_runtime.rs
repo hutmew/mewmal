@@ -28,7 +28,7 @@ use mewmal_core::{
         ModelCatalogSource, ModelQuery, OutputStreamKind, PreparedRequest, PreparedToolCall,
         ReplacementResult, ResolvedModel, ResourceLock, Role, SessionFilter, SessionObserver,
         SessionStore, SessionSummary, SessionWriter, Tool, ToolContext, ToolDefinition,
-        ToolExecutionOutput, ToolOutputSink, ToolProvider,
+        ToolExecutionOutput, ToolExecutionSink, ToolProvider,
     },
     record::RECORD_FORMAT_VERSION,
 };
@@ -540,7 +540,7 @@ impl Tool for FakeTool {
         &self,
         prepared: PreparedToolCall,
         ctx: &ToolContext,
-        sink: &dyn ToolOutputSink,
+        sink: &dyn ToolExecutionSink,
         cancel: CancellationToken,
     ) -> Result<ToolExecutionOutput> {
         self.execute_count.fetch_add(1, Ordering::SeqCst);
@@ -2848,7 +2848,7 @@ impl Tool for FailingPrepareTool {
         &self,
         _prepared: PreparedToolCall,
         _ctx: &ToolContext,
-        _sink: &dyn ToolOutputSink,
+        _sink: &dyn ToolExecutionSink,
         _cancel: CancellationToken,
     ) -> Result<ToolExecutionOutput> {
         unreachable!("execute must not run when prepare fails")
@@ -2857,7 +2857,7 @@ impl Tool for FailingPrepareTool {
 
 struct DropLateToolOutput<'a> {
     call_id: CallId,
-    sink: &'a dyn ToolOutputSink,
+    sink: &'a dyn ToolExecutionSink,
     emitted: Option<oneshot::Sender<()>>,
 }
 
@@ -2904,7 +2904,7 @@ impl Tool for BlockingTool {
         &self,
         prepared: PreparedToolCall,
         _ctx: &ToolContext,
-        sink: &dyn ToolOutputSink,
+        sink: &dyn ToolExecutionSink,
         _cancel: CancellationToken,
     ) -> Result<ToolExecutionOutput> {
         let _guard = DropLateToolOutput {
@@ -3248,7 +3248,7 @@ fn spontaneous_tool_or_policy_cancelled_error_without_interrupt_completes_turn()
                 &self,
                 _prepared: PreparedToolCall,
                 _ctx: &ToolContext,
-                _sink: &dyn ToolOutputSink,
+                _sink: &dyn ToolExecutionSink,
                 _cancel: CancellationToken,
             ) -> Result<ToolExecutionOutput> {
                 unreachable!()
@@ -4430,7 +4430,7 @@ fn tool_events_do_not_publish_between_interrupt_accept_and_generation_bump() {
 
         struct DropEmitPhase1<'a> {
             call_id: CallId,
-            sink: &'a dyn ToolOutputSink,
+            sink: &'a dyn ToolExecutionSink,
             emitted: Option<oneshot::Sender<()>>,
         }
 
@@ -4480,7 +4480,7 @@ fn tool_events_do_not_publish_between_interrupt_accept_and_generation_bump() {
                 &self,
                 prepared: PreparedToolCall,
                 _ctx: &ToolContext,
-                sink: &dyn ToolOutputSink,
+                sink: &dyn ToolExecutionSink,
                 _cancel: CancellationToken,
             ) -> Result<ToolExecutionOutput> {
                 let _guard = DropEmitPhase1 {

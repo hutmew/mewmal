@@ -128,10 +128,20 @@ impl ToolRuntimeBridge for FencedToolBridge {
 
         let inner = Arc::clone(&self.inner);
         let generation = self.generation;
+        let cancel_for_cleanup = cancel.clone();
         await_interaction_response(rx, cancel, move || {
             let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
             if !core.is_turn_active(generation) {
                 core.interactions.remove(id);
+            } else if !cancel_for_cleanup.is_cancelled()
+                && core.is_turn_active_uncancelled(generation)
+            {
+                let SessionCore {
+                    interactions,
+                    events,
+                    ..
+                } = &mut *core;
+                interactions.cancel_interaction(id, inner.id, events, inner.deps.clock.as_ref());
             }
         })
         .await
