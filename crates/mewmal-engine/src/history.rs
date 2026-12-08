@@ -607,7 +607,6 @@ pub(crate) fn build_forked_records(
     child_config: &SessionConfig,
     selection_cleared: bool,
     instruction_directories: Vec<PathBuf>,
-    initial_store_len: usize,
     now: u64,
 ) -> Vec<Record> {
     let mut records = build_initial_session_records(
@@ -616,7 +615,7 @@ pub(crate) fn build_forked_records(
         instruction_directories,
         now,
     );
-    let base_offset = initial_store_len + records.len();
+    let base_offset = 1 + records.len();
     let compaction_boundaries: Vec<usize> = source_records
         .iter()
         .filter_map(|record| match record {
@@ -921,7 +920,7 @@ mod tests {
             selection: Some(sample_selection("model-a")),
             read_only: true,
         };
-        let appended = build_forked_records(&source_records, &child_config, false, vec![], 1, 10);
+        let appended = build_forked_records(&source_records, &child_config, false, vec![], 10);
         let mut child_records = vec![header(10)];
         child_records.extend(appended);
 
@@ -1549,8 +1548,7 @@ mod tests {
                 .any(|record| matches!(record, Record::Tool(_) | Record::Approval(_)))
         );
 
-        let appended =
-            build_forked_records(&records, &SessionConfig::default(), false, vec![], 1, 10);
+        let appended = build_forked_records(&records, &SessionConfig::default(), false, vec![], 10);
         let mut child = vec![header(10)];
         child.extend(appended);
 
@@ -1644,7 +1642,6 @@ mod tests {
             &SessionConfig::default(),
             false,
             vec![],
-            1,
             20,
         );
         let mut post_child = vec![header(20)];

@@ -217,14 +217,15 @@ impl SessionWriter for InMemorySessionWriter {
 
 #[async_trait]
 impl SessionStore for InMemorySessionStore {
-    async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-        let metadata = SessionMetadata {
-            title: None,
-            updated_at_ms: header.created_at_ms,
-            message_count: 0,
-            extra: Map::new(),
-        };
-        let records = vec![Record::Session(header.clone())];
+    async fn create(
+        &self,
+        header: SessionHeader,
+        initial_records: Vec<Record>,
+        metadata: SessionMetadata,
+    ) -> Result<Box<dyn SessionWriter>> {
+        let mut records = Vec::with_capacity(1 + initial_records.len());
+        records.push(Record::Session(header.clone()));
+        records.extend(initial_records);
         self.sessions.lock().unwrap().insert(
             header.id,
             StoredEntry {
@@ -3139,8 +3140,13 @@ struct CountingOpenStore {
 
 #[async_trait]
 impl SessionStore for CountingOpenStore {
-    async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-        self.inner.create(header).await
+    async fn create(
+        &self,
+        header: SessionHeader,
+        initial_records: Vec<Record>,
+        metadata: SessionMetadata,
+    ) -> Result<Box<dyn SessionWriter>> {
+        self.inner.create(header, initial_records, metadata).await
     }
 
     async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
@@ -3660,9 +3666,14 @@ fn metadata_failure_emits_warning_and_observer_reentrant_close_does_not_deadlock
 
         #[async_trait]
         impl SessionStore for MetadataFailStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(MetadataFailWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     fail_metadata: true,
                 }))
             }
@@ -3831,9 +3842,14 @@ fn dropped_interrupt_future_still_retires_turn_and_reconciles_unresolved_tool_ca
 
         #[async_trait]
         impl SessionStore for GatedAppendStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedAppendWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     append_entered: Arc::clone(&self.append_entered),
                     append_release: Arc::clone(&self.append_release),
                 }))
@@ -4227,9 +4243,14 @@ fn interrupt_during_final_metadata_update_retires_as_interrupted_and_advances_ge
 
         #[async_trait]
         impl SessionStore for GatedMetadataStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedMetadataWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     target_message_count: self.target_message_count,
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),
@@ -4381,9 +4402,14 @@ fn tool_events_do_not_publish_between_interrupt_accept_and_generation_bump() {
 
         #[async_trait]
         impl SessionStore for GatedToolRecordStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedToolRecordWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),
                 }))
@@ -4809,9 +4835,14 @@ fn dropped_close_session_while_writer_busy_keeps_runtime_registered_and_closable
 
         #[async_trait]
         impl SessionStore for GatedConfigStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedConfigWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     armed: Arc::clone(&self.armed),
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),
@@ -4977,9 +5008,14 @@ fn append_failure_after_interrupt_accept_retires_as_interrupted() {
 
         #[async_trait]
         impl SessionStore for FailAfterGateStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(FailAfterGateWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),
                 }))
@@ -5464,9 +5500,14 @@ fn approved_tool_audit_persists_before_execution_and_survives_mid_execution_inte
 
         #[async_trait]
         impl SessionStore for FailApprovalAppendStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(FailApprovalAppendWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                 }))
             }
 
@@ -6023,52 +6064,6 @@ fn engine_shared_resource_locks_serialize_mutations_across_concurrent_sessions()
 #[test]
 fn failed_read_only_create_session_cleans_up_incomplete_store_entry() {
     block_on(async {
-        struct FailConfigAppendWriter {
-            inner: Box<dyn SessionWriter>,
-            fail_config: Arc<std::sync::atomic::AtomicBool>,
-        }
-
-        #[async_trait]
-        impl SessionWriter for FailConfigAppendWriter {
-            fn header(&self) -> &SessionHeader {
-                self.inner.header()
-            }
-
-            fn metadata(&self) -> &SessionMetadata {
-                self.inner.metadata()
-            }
-
-            fn records(&self) -> &[Record] {
-                self.inner.records()
-            }
-
-            async fn append(&mut self, record: Record) -> Result<()> {
-                if self.fail_config.load(Ordering::SeqCst) && matches!(record, Record::Config(_)) {
-                    return Err(EngineError::new(
-                        ErrorCode::StorageFailure,
-                        "config record append failed",
-                    ));
-                }
-                self.inner.append(record).await
-            }
-
-            async fn replace(
-                &mut self,
-                records: Vec<Record>,
-                metadata: SessionMetadata,
-            ) -> Result<ReplacementResult> {
-                self.inner.replace(records, metadata).await
-            }
-
-            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
-                self.inner.update_metadata(metadata).await
-            }
-
-            async fn flush(&mut self) -> Result<()> {
-                self.inner.flush().await
-            }
-        }
-
         struct FailConfigAppendStore {
             inner: Arc<InMemorySessionStore>,
             fail_config: Arc<std::sync::atomic::AtomicBool>,
@@ -6076,11 +6071,23 @@ fn failed_read_only_create_session_cleans_up_incomplete_store_entry() {
 
         #[async_trait]
         impl SessionStore for FailConfigAppendStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-                Ok(Box::new(FailConfigAppendWriter {
-                    inner: self.inner.create(header).await?,
-                    fail_config: Arc::clone(&self.fail_config),
-                }))
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
+                if self.fail_config.load(Ordering::SeqCst)
+                    && initial_records
+                        .iter()
+                        .any(|record| matches!(record, Record::Config(_)))
+                {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "config record append failed",
+                    ));
+                }
+                self.inner.create(header, initial_records, metadata).await
             }
 
             async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
@@ -6187,9 +6194,14 @@ fn failed_configure_changing_read_only_and_selection_preserves_original_state() 
 
         #[async_trait]
         impl SessionStore for FailConfigAfterCreateStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(FailConfigAfterCreateWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     armed: Arc::clone(&self.armed),
                 }))
             }
@@ -6393,9 +6405,14 @@ fn approval_audit_failure_preserves_already_completed_sibling_result() {
 
         #[async_trait]
         impl SessionStore for GatedFailApprovalStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedFailApprovalWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     approval_entered: Arc::clone(&self.approval_entered),
                     approval_release: Arc::clone(&self.approval_release),
                 }))
@@ -6609,57 +6626,6 @@ fn concurrent_resume_waits_for_read_only_create_session_initialization() {
     rt.block_on(async {
         tokio::time::pause();
 
-        struct GatedCreateConfigWriter {
-            inner: Box<dyn SessionWriter>,
-            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
-            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
-        }
-
-        #[async_trait]
-        impl SessionWriter for GatedCreateConfigWriter {
-            fn header(&self) -> &SessionHeader {
-                self.inner.header()
-            }
-
-            fn metadata(&self) -> &SessionMetadata {
-                self.inner.metadata()
-            }
-
-            fn records(&self) -> &[Record] {
-                self.inner.records()
-            }
-
-            async fn append(&mut self, record: Record) -> Result<()> {
-                if matches!(record, Record::Config(_)) {
-                    let id = self.inner.header().id;
-                    if let Some(tx) = self.entered.lock().unwrap().take() {
-                        let _ = tx.send(id);
-                    }
-                    let rx = self.release.lock().unwrap().take();
-                    if let Some(rx) = rx {
-                        let _ = rx.await;
-                    }
-                }
-                self.inner.append(record).await
-            }
-
-            async fn replace(
-                &mut self,
-                records: Vec<Record>,
-                metadata: SessionMetadata,
-            ) -> Result<ReplacementResult> {
-                self.inner.replace(records, metadata).await
-            }
-
-            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
-                self.inner.update_metadata(metadata).await
-            }
-
-            async fn flush(&mut self) -> Result<()> {
-                self.inner.flush().await
-            }
-        }
-
         struct GatedCreateConfigStore {
             inner: Arc<InMemorySessionStore>,
             entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
@@ -6668,12 +6634,25 @@ fn concurrent_resume_waits_for_read_only_create_session_initialization() {
 
         #[async_trait]
         impl SessionStore for GatedCreateConfigStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-                Ok(Box::new(GatedCreateConfigWriter {
-                    inner: self.inner.create(header).await?,
-                    entered: Arc::clone(&self.entered),
-                    release: Arc::clone(&self.release),
-                }))
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
+                if initial_records
+                    .iter()
+                    .any(|record| matches!(record, Record::Config(_)))
+                {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(header.id);
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.create(header, initial_records, metadata).await
             }
 
             async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
@@ -6818,57 +6797,6 @@ fn cancelled_read_only_create_session_deletes_incomplete_session() {
     rt.block_on(async {
         tokio::time::pause();
 
-        struct GatedCancelCreateWriter {
-            inner: Box<dyn SessionWriter>,
-            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
-            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
-        }
-
-        #[async_trait]
-        impl SessionWriter for GatedCancelCreateWriter {
-            fn header(&self) -> &SessionHeader {
-                self.inner.header()
-            }
-
-            fn metadata(&self) -> &SessionMetadata {
-                self.inner.metadata()
-            }
-
-            fn records(&self) -> &[Record] {
-                self.inner.records()
-            }
-
-            async fn append(&mut self, record: Record) -> Result<()> {
-                if matches!(record, Record::Config(_)) {
-                    let id = self.inner.header().id;
-                    if let Some(tx) = self.entered.lock().unwrap().take() {
-                        let _ = tx.send(id);
-                    }
-                    let rx = self.release.lock().unwrap().take();
-                    if let Some(rx) = rx {
-                        let _ = rx.await;
-                    }
-                }
-                self.inner.append(record).await
-            }
-
-            async fn replace(
-                &mut self,
-                records: Vec<Record>,
-                metadata: SessionMetadata,
-            ) -> Result<ReplacementResult> {
-                self.inner.replace(records, metadata).await
-            }
-
-            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
-                self.inner.update_metadata(metadata).await
-            }
-
-            async fn flush(&mut self) -> Result<()> {
-                self.inner.flush().await
-            }
-        }
-
         struct GatedCancelCreateStore {
             inner: Arc<InMemorySessionStore>,
             entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
@@ -6877,12 +6805,25 @@ fn cancelled_read_only_create_session_deletes_incomplete_session() {
 
         #[async_trait]
         impl SessionStore for GatedCancelCreateStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-                Ok(Box::new(GatedCancelCreateWriter {
-                    inner: self.inner.create(header).await?,
-                    entered: Arc::clone(&self.entered),
-                    release: Arc::clone(&self.release),
-                }))
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
+                if initial_records
+                    .iter()
+                    .any(|record| matches!(record, Record::Config(_)))
+                {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(header.id);
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.create(header, initial_records, metadata).await
             }
 
             async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
@@ -6997,58 +6938,6 @@ fn pending_and_abandoned_create_session_do_not_block_unrelated_session_ops() {
             }
         }
 
-        struct GatedConfigAppendWriter {
-            inner: Box<dyn SessionWriter>,
-            gate_cwd: PathBuf,
-            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
-            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
-        }
-
-        #[async_trait]
-        impl SessionWriter for GatedConfigAppendWriter {
-            fn header(&self) -> &SessionHeader {
-                self.inner.header()
-            }
-
-            fn metadata(&self) -> &SessionMetadata {
-                self.inner.metadata()
-            }
-
-            fn records(&self) -> &[Record] {
-                self.inner.records()
-            }
-
-            async fn append(&mut self, record: Record) -> Result<()> {
-                if matches!(record, Record::Config(_)) && self.inner.header().cwd == self.gate_cwd {
-                    let id = self.inner.header().id;
-                    if let Some(tx) = self.entered.lock().unwrap().take() {
-                        let _ = tx.send(id);
-                    }
-                    let rx = self.release.lock().unwrap().take();
-                    if let Some(rx) = rx {
-                        let _ = rx.await;
-                    }
-                }
-                self.inner.append(record).await
-            }
-
-            async fn replace(
-                &mut self,
-                records: Vec<Record>,
-                metadata: SessionMetadata,
-            ) -> Result<ReplacementResult> {
-                self.inner.replace(records, metadata).await
-            }
-
-            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
-                self.inner.update_metadata(metadata).await
-            }
-
-            async fn flush(&mut self) -> Result<()> {
-                self.inner.flush().await
-            }
-        }
-
         struct GatedConfigAppendStore {
             inner: Arc<InMemorySessionStore>,
             gate_cwd: PathBuf,
@@ -7058,13 +6947,26 @@ fn pending_and_abandoned_create_session_do_not_block_unrelated_session_ops() {
 
         #[async_trait]
         impl SessionStore for GatedConfigAppendStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-                Ok(Box::new(GatedConfigAppendWriter {
-                    inner: self.inner.create(header).await?,
-                    gate_cwd: self.gate_cwd.clone(),
-                    entered: Arc::clone(&self.entered),
-                    release: Arc::clone(&self.release),
-                }))
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
+                if header.cwd == self.gate_cwd
+                    && initial_records
+                        .iter()
+                        .any(|record| matches!(record, Record::Config(_)))
+                {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(header.id);
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.create(header, initial_records, metadata).await
             }
 
             async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
@@ -7495,9 +7397,14 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
 
         #[async_trait]
         impl SessionStore for GatedConfigureStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedConfigureWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     armed: Arc::clone(&self.armed),
                     config_appends: Arc::clone(&self.config_appends),
                     entered: Arc::clone(&self.entered),
@@ -7552,7 +7459,7 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
             .await
             .unwrap();
         let session_id = session.id();
-        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         armed.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut drop_cfg = Box::pin(session.configure(SessionConfig {
@@ -7578,7 +7485,7 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
         })
         .await
         .expect("timed out waiting for dropped configure to commit");
-        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!session.snapshot().await.unwrap().read_only);
         let stored_read_only = backing
             .sessions
@@ -7603,7 +7510,7 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
             })
             .await
             .unwrap();
-        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let (entered2_tx, entered2_rx) = oneshot::channel();
         let (release2_tx, release2_rx) = oneshot::channel();
@@ -7617,7 +7524,7 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
             })
             .await
             .unwrap();
-        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(session.snapshot().await.unwrap().read_only);
 
         armed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -7645,7 +7552,7 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
             })
             .await
             .unwrap();
-        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert_eq!(config_appends.load(std::sync::atomic::Ordering::SeqCst), 4);
         assert!(session.snapshot().await.unwrap().read_only);
 
         engine.close_session(session_id).await.unwrap();
@@ -7663,70 +7570,49 @@ fn dropped_configure_future_completes_append_and_keeps_memory_and_store_in_sync(
 
 #[test]
 fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume() {
-    block_on(async {
-        struct FailConfigWriter {
-            inner: Box<dyn SessionWriter>,
-        }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::pause();
 
-        #[async_trait]
-        impl SessionWriter for FailConfigWriter {
-            fn header(&self) -> &SessionHeader {
-                self.inner.header()
-            }
-
-            fn metadata(&self) -> &SessionMetadata {
-                self.inner.metadata()
-            }
-
-            fn records(&self) -> &[Record] {
-                self.inner.records()
-            }
-
-            async fn append(&mut self, record: Record) -> Result<()> {
-                if matches!(record, Record::Config(_)) {
-                    return Err(EngineError::new(
-                        ErrorCode::StorageFailure,
-                        "config append failed",
-                    ));
-                }
-                self.inner.append(record).await
-            }
-
-            async fn replace(
-                &mut self,
-                records: Vec<Record>,
-                metadata: SessionMetadata,
-            ) -> Result<ReplacementResult> {
-                self.inner.replace(records, metadata).await
-            }
-
-            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
-                self.inner.update_metadata(metadata).await
-            }
-
-            async fn flush(&mut self) -> Result<()> {
-                self.inner.flush().await
-            }
-        }
-
-        struct FailCreateAndDeleteStore {
+        struct FailAbandonedCreateAndDeleteStore {
             inner: Arc<InMemorySessionStore>,
             fail_delete: Arc<std::sync::atomic::AtomicBool>,
             created_id: Arc<Mutex<Option<SessionId>>>,
+            entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
+            release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+            delete_attempted: Arc<Mutex<Option<oneshot::Sender<()>>>>,
         }
 
         #[async_trait]
-        impl SessionStore for FailCreateAndDeleteStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-                {
+        impl SessionStore for FailAbandonedCreateAndDeleteStore {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
+                let first = {
                     let mut slot = self.created_id.lock().unwrap();
                     if slot.is_none() {
                         *slot = Some(header.id);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if first {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(header.id);
+                    }
+                    let rx = self.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
                     }
                 }
-                Ok(Box::new(FailConfigWriter {
-                    inner: self.inner.create(header).await?,
-                }))
+                self.inner.create(header, initial_records, metadata).await
             }
 
             async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
@@ -7748,6 +7634,9 @@ fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume()
 
             async fn delete(&self, session_id: SessionId) -> Result<bool> {
                 if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(tx) = self.delete_attempted.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
                     return Err(EngineError::new(
                         ErrorCode::StorageFailure,
                         "cleanup delete failed",
@@ -7760,10 +7649,16 @@ fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume()
         let backing = Arc::new(InMemorySessionStore::default());
         let fail_delete = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let created_id = Arc::new(Mutex::new(None));
-        let store = Arc::new(FailCreateAndDeleteStore {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (delete_attempted_tx, delete_attempted_rx) = oneshot::channel();
+        let store = Arc::new(FailAbandonedCreateAndDeleteStore {
             inner: Arc::clone(&backing),
             fail_delete: Arc::clone(&fail_delete),
             created_id: Arc::clone(&created_id),
+            entered: Arc::new(Mutex::new(Some(entered_tx))),
+            release: Arc::new(Mutex::new(Some(release_rx))),
+            delete_attempted: Arc::new(Mutex::new(Some(delete_attempted_tx))),
         });
         let adapter = Arc::new(FakeApiAdapter::new(ApiFormat::Responses));
         let engine = EngineBuilder::new(store)
@@ -7772,22 +7667,30 @@ fn failed_read_only_create_and_delete_cleanup_surfaces_error_and_blocks_resume()
             .build()
             .unwrap();
 
-        let err = engine
-            .create_session(CreateSessionRequest {
-                cwd: PathBuf::from("/workspace"),
-                config: SessionConfig {
-                    system_prompt: Some("strict".into()),
-                    selection: Some(sample_selection("conn-a", "model-a")),
-                    read_only: true,
-                },
-            })
+        let mut create_fut = Box::pin(engine.create_session(CreateSessionRequest {
+            cwd: PathBuf::from("/workspace"),
+            config: SessionConfig {
+                system_prompt: Some("strict".into()),
+                selection: Some(sample_selection("conn-a", "model-a")),
+                read_only: true,
+            },
+        }));
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(create_fut.as_mut().poll(cx))).await;
+        assert!(matches!(first_poll, std::task::Poll::Pending));
+        let orphaned_id = tokio::time::timeout(Duration::from_secs(5), entered_rx)
             .await
-            .err()
-            .expect("create_session must fail when initial config append fails");
-        assert_eq!(err.code, ErrorCode::StorageFailure);
-        assert!(err.details.get("cleanup_error").is_some());
+            .expect("timed out waiting for create_session entry")
+            .expect("entered channel dropped");
 
-        let orphaned_id = created_id.lock().unwrap().expect("header was created");
+        drop(create_fut);
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), delete_attempted_rx)
+            .await
+            .expect("timed out waiting for abandoned create delete attempt")
+            .expect("delete_attempted channel dropped");
+        tokio::task::yield_now().await;
+
         assert!(
             engine
                 .list_sessions(SessionFilter::default())
@@ -8157,9 +8060,14 @@ fn dropped_rewind_future_completes_replace_and_keeps_memory_and_store_in_sync() 
 
         #[async_trait]
         impl SessionStore for GatedReplaceStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedReplaceWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),
                 }))
@@ -9126,52 +9034,6 @@ fn fork_session_copies_visible_history_remaps_compaction_and_inherits_config_saf
 #[test]
 fn fork_preserves_explicitly_cleared_selection_and_cleans_up_on_metadata_failure() {
     block_on(async {
-        struct FailChildMetadataWriter {
-            inner: Box<dyn SessionWriter>,
-            fail_metadata: bool,
-        }
-
-        #[async_trait]
-        impl SessionWriter for FailChildMetadataWriter {
-            fn header(&self) -> &SessionHeader {
-                self.inner.header()
-            }
-
-            fn metadata(&self) -> &SessionMetadata {
-                self.inner.metadata()
-            }
-
-            fn records(&self) -> &[Record] {
-                self.inner.records()
-            }
-
-            async fn append(&mut self, record: Record) -> Result<()> {
-                self.inner.append(record).await
-            }
-
-            async fn replace(
-                &mut self,
-                records: Vec<Record>,
-                metadata: SessionMetadata,
-            ) -> Result<ReplacementResult> {
-                self.inner.replace(records, metadata).await
-            }
-
-            async fn update_metadata(&mut self, metadata: SessionMetadata) -> Result<()> {
-                if self.fail_metadata {
-                    return Err(EngineError::new(
-                        ErrorCode::StorageFailure,
-                        "metadata sync failed",
-                    ));
-                }
-                self.inner.update_metadata(metadata).await
-            }
-
-            async fn flush(&mut self) -> Result<()> {
-                self.inner.flush().await
-            }
-        }
-
         struct FailChildMetadataStore {
             inner: Arc<InMemorySessionStore>,
             fail_children: AtomicBool,
@@ -9179,13 +9041,19 @@ fn fork_preserves_explicitly_cleared_selection_and_cleans_up_on_metadata_failure
 
         #[async_trait]
         impl SessionStore for FailChildMetadataStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-                let fail_metadata =
-                    header.parent_session_id.is_some() && self.fail_children.load(Ordering::SeqCst);
-                Ok(Box::new(FailChildMetadataWriter {
-                    inner: self.inner.create(header).await?,
-                    fail_metadata,
-                }))
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
+                if header.parent_session_id.is_some() && self.fail_children.load(Ordering::SeqCst) {
+                    return Err(EngineError::new(
+                        ErrorCode::StorageFailure,
+                        "metadata sync failed",
+                    ));
+                }
+                self.inner.create(header, initial_records, metadata).await
             }
 
             async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
@@ -9619,9 +9487,14 @@ fn history_ops_review_regressions_cover_timeouts_warnings_aborts_and_mid_commit_
 
         #[async_trait]
         impl SessionStore for ControlledStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(ControlledWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     control: Arc::clone(&self.control),
                 }))
             }
@@ -11640,9 +11513,14 @@ fn exec_shell_fences_rewind_cleans_up_on_close_and_survives_interleaved_tool_tur
 
         #[async_trait]
         impl SessionStore for FailShellAppendStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(FailShellAppendWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                 }))
             }
 
@@ -11866,9 +11744,14 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
         }
         #[async_trait]
         impl SessionStore for GatedConfigAppendStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedConfigAppendWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),
                 }))
@@ -12048,9 +11931,14 @@ fn shell_review_regressions_cover_read_only_race_stream_utf8_stop_persistence_an
 
         #[async_trait]
         impl SessionStore for GatedShellAppendStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedShellAppendWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),
                 }))
@@ -12869,9 +12757,14 @@ fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_o
 
         #[async_trait]
         impl SessionStore for GatedFlushStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedFlushWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),
                     flushed: Arc::clone(&self.flushed),
@@ -13197,9 +13090,14 @@ fn dropped_close_during_flush_or_process_shutdown_completes_and_reports_errors_o
         }
         #[async_trait]
         impl SessionStore for GatedAppendStore {
-            async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+            async fn create(
+                &self,
+                header: SessionHeader,
+                initial_records: Vec<Record>,
+                metadata: SessionMetadata,
+            ) -> Result<Box<dyn SessionWriter>> {
                 Ok(Box::new(GatedAppendWriter {
-                    inner: self.inner.create(header).await?,
+                    inner: self.inner.create(header, initial_records, metadata).await?,
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),
                 }))

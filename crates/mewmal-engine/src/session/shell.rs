@@ -1056,8 +1056,8 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
             }
         };
 
-        if should_append {
-            let append_result = writer.append(Record::Shell(execution.clone())).await;
+        if should_append && let Some(writer_ref) = writer.as_deref_mut() {
+            let append_result = writer_ref.append(Record::Shell(execution.clone())).await;
             let updated_metadata = {
                 let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
                 let _ = core.processes.remove(&execution_id);
@@ -1093,7 +1093,7 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
                 }
             };
             if let Some(updated_metadata) = updated_metadata
-                && let Err(error) = writer.update_metadata(updated_metadata).await
+                && let Err(error) = writer_ref.update_metadata(updated_metadata).await
             {
                 let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
                 if !matches!(core.lifecycle, TurnLifecycle::Closed) {

@@ -367,7 +367,7 @@ struct SessionInner {
     id: SessionId,
     instance_id: u64,
     deps: Arc<EngineDeps>,
-    writer: Arc<tokio::sync::Mutex<Box<dyn SessionWriter>>>,
+    writer: Arc<tokio::sync::Mutex<Option<Box<dyn SessionWriter>>>>,
     shell_launch_gate: Arc<tokio::sync::RwLock<()>>,
     core: Mutex<SessionCore>,
 }
@@ -423,7 +423,7 @@ impl SessionRuntime {
                 id,
                 instance_id,
                 deps,
-                writer: Arc::new(tokio::sync::Mutex::new(writer)),
+                writer: Arc::new(tokio::sync::Mutex::new(Some(writer))),
                 shell_launch_gate: Arc::new(tokio::sync::RwLock::new(())),
                 core: Mutex::new(SessionCore {
                     header,
@@ -592,7 +592,14 @@ impl SessionRuntime {
         }
         tokio::spawn(async move {
             let mut on_closed_guard = CloseCallbackGuard::new(on_closed);
-            let flush_result = writer.flush().await;
+            let flush_result = match writer.take() {
+                Some(mut owned_writer) => {
+                    let result = owned_writer.flush().await;
+                    drop(owned_writer);
+                    result
+                }
+                None => Ok(()),
+            };
             drop(writer);
             let process_close_result = shell::await_closed_processes(process_tasks).await;
             let result = flush_result.and(process_close_result);
@@ -780,13 +787,16 @@ impl SessionInner {
         record: Record,
         extra_event: Option<EngineEvent>,
     ) -> Result<bool> {
-        let mut writer = self.writer.lock().await;
+        let mut writer_guard = self.writer.lock().await;
         {
             let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
             if !core.is_turn_active_uncancelled(expected_generation) {
                 return Ok(false);
             }
         }
+        let Some(writer) = writer_guard.as_deref_mut() else {
+            return Ok(false);
+        };
 
         writer.append(record.clone()).await?;
 
@@ -821,13 +831,16 @@ impl SessionInner {
         audit: Option<ApprovalAudit>,
         execution: ToolExecution,
     ) -> Result<bool> {
-        let mut writer = self.writer.lock().await;
+        let mut writer_guard = self.writer.lock().await;
         {
             let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
             if !core.is_turn_active_uncancelled(expected_generation) {
                 return Ok(false);
             }
         }
+        let Some(writer) = writer_guard.as_deref_mut() else {
+            return Ok(false);
+        };
 
         let mut wrote_approval = false;
         if let Some(audit) = audit {

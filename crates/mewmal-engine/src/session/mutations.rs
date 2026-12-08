@@ -140,7 +140,17 @@ impl SessionRuntime {
                 (new_generation, new_records, new_metadata)
             };
 
-            let replacement = match writer
+            let Some(writer_ref) = writer.as_deref_mut() else {
+                drop(guard);
+                drop(writer);
+                let _ = tx.send(Err(EngineError::new(
+                    ErrorCode::InvalidState,
+                    "session is closed",
+                )));
+                return;
+            };
+
+            let replacement = match writer_ref
                 .replace(new_records.clone(), new_metadata.clone())
                 .await
             {
@@ -293,7 +303,17 @@ impl SessionRuntime {
         let inner = Arc::clone(&self.inner);
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            if let Err(err) = writer.append(record.clone()).await {
+            let Some(writer_ref) = writer.as_deref_mut() else {
+                drop(guard);
+                drop(writer);
+                drop(shell_launch_guard);
+                let _ = tx.send(Err(EngineError::new(
+                    ErrorCode::InvalidState,
+                    "session is closed",
+                )));
+                return;
+            };
+            if let Err(err) = writer_ref.append(record.clone()).await {
                 drop(guard);
                 drop(writer);
                 drop(shell_launch_guard);
@@ -318,7 +338,7 @@ impl SessionRuntime {
                 core.metadata.clone()
             };
 
-            if let Err(err) = writer.update_metadata(updated_metadata).await {
+            if let Err(err) = writer_ref.update_metadata(updated_metadata).await {
                 let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
                 if !matches!(core.lifecycle, TurnLifecycle::Closed) {
                     core.events.emit(

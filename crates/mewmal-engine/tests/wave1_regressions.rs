@@ -240,14 +240,15 @@ impl SessionWriter for InMemoryWriter {
 
 #[async_trait]
 impl SessionStore for InMemoryStore {
-    async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-        let metadata = SessionMetadata {
-            title: None,
-            updated_at_ms: header.created_at_ms,
-            message_count: 0,
-            extra: Map::new(),
-        };
-        let records = vec![Record::Session(header.clone())];
+    async fn create(
+        &self,
+        header: SessionHeader,
+        initial_records: Vec<Record>,
+        metadata: SessionMetadata,
+    ) -> Result<Box<dyn SessionWriter>> {
+        let mut records = Vec::with_capacity(1 + initial_records.len());
+        records.push(Record::Session(header.clone()));
+        records.extend(initial_records);
         let mut sessions = self.sessions.lock().unwrap();
         if sessions.contains_key(&header.id) {
             return Err(EngineError::new(
@@ -1025,8 +1026,13 @@ impl HookedStore {
 
 #[async_trait]
 impl SessionStore for HookedStore {
-    async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
-        Ok(self.wrap(self.inner.create(header).await?))
+    async fn create(
+        &self,
+        header: SessionHeader,
+        initial_records: Vec<Record>,
+        metadata: SessionMetadata,
+    ) -> Result<Box<dyn SessionWriter>> {
+        Ok(self.wrap(self.inner.create(header, initial_records, metadata).await?))
     }
 
     async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>> {
