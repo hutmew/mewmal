@@ -513,7 +513,8 @@ fn sanitize_standalone_tool_record(record: &Record) -> Record {
     match record {
         Record::Tool(tool) => {
             let mut cloned = tool.clone();
-            cloned.result = projection::sanitize_tool_result_for_model(&tool.result, None);
+            cloned.result =
+                projection::sanitize_tool_result_for_model(&tool.result, None).into_owned();
             Record::Tool(cloned)
         }
         other => other.clone(),
@@ -594,7 +595,8 @@ fn prepare_model_visible_denials(
             if let Some(&(tool_idx, tool)) = matched_tool_slots.get(call_id) {
                 let mut cloned = tool.clone();
                 cloned.result =
-                    projection::sanitize_tool_result_for_model(&tool.result, Some(audit));
+                    projection::sanitize_tool_result_for_model(&tool.result, Some(audit))
+                        .into_owned();
                 sanitized_tools.insert(tool_idx, Record::Tool(cloned));
                 continue;
             }

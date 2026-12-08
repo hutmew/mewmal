@@ -1034,6 +1034,7 @@ fn sec1_denial_isolates_policy_evidence_and_eval_error_from_model_fork_and_compa
                         let mut evidence = Map::new();
                         evidence.insert("rule_id".into(), json!("secret-internal-rule"));
                         evidence.insert("internal_host".into(), json!("10.0.0.9"));
+                        evidence.insert("evaluation_error".into(), json!(false));
                         Ok(ApprovalDecision::Deny {
                             reason: "blocked by policy".into(),
                             evidence,
@@ -5705,8 +5706,11 @@ fn sec1_restored_legacy_denials_strip_metadata_and_raw_eval_error_across_resume_
                     metadata: Some(json!({
                         "reason": "http://10.0.0.7/secret-crash",
                         "evidence": {
-                            "evaluation_error": { "code": "internal" },
-                            "secret_host": "10.0.0.7"
+                            "evaluation_error": {
+                                "code": "internal",
+                                "retryable": false,
+                                "details": { "secret_host": "10.0.0.7" }
+                            }
                         }
                     })),
                 },

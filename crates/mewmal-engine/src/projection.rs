@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use mewmal_core::{
@@ -20,6 +21,19 @@ fn active_slice(records: &[Record]) -> (Option<&str>, &[Record]) {
     }
 }
 
+fn is_evaluation_error_evidence(evidence: &serde_json::Map<String, serde_json::Value>) -> bool {
+    evidence.len() == 1
+        && evidence
+            .get("evaluation_error")
+            .and_then(|value| value.as_object())
+            .is_some_and(|err| {
+                err.get("code").is_some_and(serde_json::Value::is_string)
+                    && err
+                        .get("retryable")
+                        .is_some_and(serde_json::Value::is_boolean)
+            })
+}
+
 fn is_blank_tool_content(content: &[ContentPart]) -> bool {
     content.is_empty()
         || content
@@ -28,7 +42,7 @@ fn is_blank_tool_content(content: &[ContentPart]) -> bool {
 }
 
 pub(crate) fn denied_approval_reason(audit: &ApprovalAudit) -> &str {
-    if audit.evidence.contains_key("evaluation_error") {
+    if is_evaluation_error_evidence(&audit.evidence) {
         return "approval policy evaluation failed";
     }
     audit
@@ -55,30 +69,35 @@ pub(crate) fn build_denied_tool_result(call: &ToolCall, audit: &ApprovalAudit) -
     }
 }
 
-pub(crate) fn sanitize_tool_result_for_model(
-    result: &ToolResult,
+pub(crate) fn sanitize_tool_result_for_model<'a>(
+    result: &'a ToolResult,
     denied_audit: Option<&ApprovalAudit>,
-) -> ToolResult {
+) -> Cow<'a, ToolResult> {
     if result.status == ToolStatus::Denied {
         if let Some(audit) = denied_audit {
-            let content = if audit.evidence.contains_key("evaluation_error") {
+            let is_eval_error = is_evaluation_error_evidence(&audit.evidence);
+            let is_blank = is_blank_tool_content(&result.content);
+            if result.metadata.is_none() && !is_eval_error && !is_blank {
+                return Cow::Borrowed(result);
+            }
+            let content = if is_eval_error {
                 vec![ContentPart::Text {
                     text: "approval policy evaluation failed".into(),
                 }]
-            } else if is_blank_tool_content(&result.content) {
+            } else if is_blank {
                 vec![ContentPart::Text {
                     text: denied_approval_reason(audit).to_string(),
                 }]
             } else {
                 result.content.clone()
             };
-            return ToolResult {
+            return Cow::Owned(ToolResult {
                 call_id: result.call_id.clone(),
                 tool_name: result.tool_name.clone(),
                 status: ToolStatus::Denied,
                 content,
                 metadata: None,
-            };
+            });
         }
         if let Some(meta) = result.metadata.as_ref().and_then(|value| value.as_object())
             && !meta.contains_key("code")
@@ -87,7 +106,7 @@ pub(crate) fn sanitize_tool_result_for_model(
             let is_eval_error = meta
                 .get("evidence")
                 .and_then(|value| value.as_object())
-                .is_some_and(|evidence| evidence.contains_key("evaluation_error"));
+                .is_some_and(is_evaluation_error_evidence);
             let content = if is_eval_error {
                 vec![ContentPart::Text {
                     text: "approval policy evaluation failed".into(),
@@ -99,16 +118,16 @@ pub(crate) fn sanitize_tool_result_for_model(
             } else {
                 result.content.clone()
             };
-            return ToolResult {
+            return Cow::Owned(ToolResult {
                 call_id: result.call_id.clone(),
                 tool_name: result.tool_name.clone(),
                 status: ToolStatus::Denied,
                 content,
                 metadata: None,
-            };
+            });
         }
     }
-    result.clone()
+    Cow::Borrowed(result)
 }
 
 pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
@@ -227,7 +246,8 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                             let sanitized = sanitize_tool_result_for_model(
                                 actual,
                                 denied_approvals.get(&call.id).copied(),
-                            );
+                            )
+                            .into_owned();
                             result_parts.push(InputPart::ToolResult(sanitized));
                         } else if let Some(audit) = denied_approvals.get(&call.id) {
                             result_parts
@@ -1285,5 +1305,55 @@ mod tests {
         }));
         let est_matched = estimate_context_tokens(&records_with_matched_tool, "sys");
         assert!(est_matched < est_long);
+    }
+
+    #[test]
+    fn sanitize_tool_result_borrows_unchanged_results_and_preserves_policy_reason_with_non_engine_eval_key()
+     {
+        let ok_result = ToolResult {
+            call_id: CallId::parse("ok-1").unwrap(),
+            tool_name: "read".into(),
+            status: ToolStatus::Succeeded,
+            content: vec![ContentPart::Text {
+                text: "payload".into(),
+            }],
+            metadata: None,
+        };
+        assert!(matches!(
+            sanitize_tool_result_for_model(&ok_result, None),
+            Cow::Borrowed(_)
+        ));
+
+        let mut policy_evidence = serde_json::Map::new();
+        policy_evidence.insert("evaluation_error".into(), serde_json::Value::Bool(false));
+        let policy_audit = ApprovalAudit {
+            turn_id: TurnId::new(),
+            call_id: CallId::parse("deny-1").unwrap(),
+            tool_name: "write".into(),
+            policy_name: "rules".into(),
+            approved: false,
+            reason: Some("maintenance window".into()),
+            evidence: policy_evidence,
+            created_at_ms: 1,
+        };
+        assert_eq!(denied_approval_reason(&policy_audit), "maintenance window");
+
+        let clean_denied = ToolResult {
+            call_id: policy_audit.call_id.clone(),
+            tool_name: "write".into(),
+            status: ToolStatus::Denied,
+            content: vec![ContentPart::Text {
+                text: "maintenance window".into(),
+            }],
+            metadata: None,
+        };
+        let sanitized = sanitize_tool_result_for_model(&clean_denied, Some(&policy_audit));
+        assert!(matches!(sanitized, Cow::Borrowed(_)));
+        assert_eq!(
+            sanitized.content,
+            vec![ContentPart::Text {
+                text: "maintenance window".into(),
+            }]
+        );
     }
 }
