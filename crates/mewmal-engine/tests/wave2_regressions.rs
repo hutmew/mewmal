@@ -4042,132 +4042,341 @@ fn sec1_orphan_evaluation_error_stays_isolated_across_projection_fork_and_compac
 
 #[test]
 fn bug05_denied_middle_call_waits_for_lock_predecessor_before_unblocking_successor() {
-    block_on(async {
-        struct HeadAskMidDenyPolicy;
-
-        #[async_trait]
-        impl ApprovalPolicy for HeadAskMidDenyPolicy {
-            fn name(&self) -> &str {
-                "head-ask-mid-deny"
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            struct HeadAskMidDenyPolicy {
+                mid_evaluated: Mutex<Option<oneshot::Sender<()>>>,
+                tail_evaluated: Mutex<Option<oneshot::Sender<()>>>,
             }
 
-            async fn evaluate(
-                &self,
-                ctx: &ApprovalContext,
-                _cancel: CancellationToken,
-            ) -> Result<ApprovalDecision> {
-                match ctx.prepared.call.name.as_str() {
-                    "head_tool" => Ok(ApprovalDecision::AskInteraction),
-                    "mid_denied" => Ok(ApprovalDecision::Deny {
-                        reason: "policy denied middle".into(),
-                        evidence: Map::new(),
-                    }),
-                    _ => Ok(ApprovalDecision::Allow {
-                        reason: None,
-                        evidence: Map::new(),
-                    }),
+            #[async_trait]
+            impl ApprovalPolicy for HeadAskMidDenyPolicy {
+                fn name(&self) -> &str {
+                    "head-ask-mid-deny"
+                }
+
+                async fn evaluate(
+                    &self,
+                    ctx: &ApprovalContext,
+                    _cancel: CancellationToken,
+                ) -> Result<ApprovalDecision> {
+                    match ctx.prepared.call.name.as_str() {
+                        "head_tool" => Ok(ApprovalDecision::AskInteraction),
+                        "mid_denied" => {
+                            if let Some(tx) = self.mid_evaluated.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            Ok(ApprovalDecision::Deny {
+                                reason: "policy denied middle".into(),
+                                evidence: Map::new(),
+                            })
+                        }
+                        _ => {
+                            if let Some(tx) = self.tail_evaluated.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            Ok(ApprovalDecision::Allow {
+                                reason: None,
+                                evidence: Map::new(),
+                            })
+                        }
+                    }
                 }
             }
-        }
 
-        let shared_lock = ResourceLock::new("same-file");
-        let events = Arc::new(Mutex::new(Vec::<String>::new()));
-        let tail_runs = Arc::new(AtomicUsize::new(0));
-        let (head_entered_tx, head_entered_rx) = oneshot::channel::<()>();
-        let (head_release_tx, head_release_rx) = oneshot::channel::<()>();
-        let head_entered_slot = Arc::new(Mutex::new(Some(head_entered_tx)));
-        let head_release_slot = Arc::new(Mutex::new(Some(head_release_rx)));
+            let shared_lock = ResourceLock::new("same-file");
+            let events = Arc::new(Mutex::new(Vec::<String>::new()));
+            let tail_runs = Arc::new(AtomicUsize::new(0));
+            let (head_entered_tx, head_entered_rx) = oneshot::channel::<()>();
+            let (head_release_tx, head_release_rx) = oneshot::channel::<()>();
+            let (mid_eval_tx, mid_eval_rx) = oneshot::channel::<()>();
+            let (tail_eval_tx, tail_eval_rx) = oneshot::channel::<()>();
+            let head_entered_slot = Arc::new(Mutex::new(Some(head_entered_tx)));
+            let head_release_slot = Arc::new(Mutex::new(Some(head_release_rx)));
 
-        let head_tool = Arc::new(ScriptedTool {
-            name: "head_tool".into(),
-            requires_approval: true,
-            locks: vec![shared_lock.clone()],
-            prepare_delay_ms: 0,
-            handler: Box::new({
-                let events = Arc::clone(&events);
-                let head_entered_slot = Arc::clone(&head_entered_slot);
-                let head_release_slot = Arc::clone(&head_release_slot);
-                move |_prepared, _sink, _cancel| {
+            let head_tool = Arc::new(ScriptedTool {
+                name: "head_tool".into(),
+                requires_approval: true,
+                locks: vec![shared_lock.clone()],
+                prepare_delay_ms: 0,
+                handler: Box::new({
                     let events = Arc::clone(&events);
                     let head_entered_slot = Arc::clone(&head_entered_slot);
                     let head_release_slot = Arc::clone(&head_release_slot);
-                    Box::pin(async move {
-                        events.lock().unwrap().push("head-start".into());
-                        if let Some(tx) = head_entered_slot.lock().unwrap().take() {
-                            let _ = tx.send(());
-                        }
-                        let rx = head_release_slot.lock().unwrap().take();
-                        if let Some(rx) = rx {
-                            let _ = rx.await;
-                        }
-                        events.lock().unwrap().push("head-end".into());
-                        Ok(ToolExecutionOutput {
-                            status: ToolStatus::Succeeded,
-                            content: vec![ContentPart::Text {
-                                text: "head".into(),
-                            }],
-                            metadata: None,
+                    move |_prepared, _sink, _cancel| {
+                        let events = Arc::clone(&events);
+                        let head_entered_slot = Arc::clone(&head_entered_slot);
+                        let head_release_slot = Arc::clone(&head_release_slot);
+                        Box::pin(async move {
+                            events.lock().unwrap().push("head-start".into());
+                            if let Some(tx) = head_entered_slot.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let rx = head_release_slot.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            events.lock().unwrap().push("head-end".into());
+                            Ok(ToolExecutionOutput {
+                                status: ToolStatus::Succeeded,
+                                content: vec![ContentPart::Text {
+                                    text: "head".into(),
+                                }],
+                                metadata: None,
+                            })
                         })
+                    }
+                }),
+            });
+            let mid_denied = Arc::new(ScriptedTool {
+                name: "mid_denied".into(),
+                requires_approval: true,
+                locks: vec![shared_lock.clone()],
+                prepare_delay_ms: 0,
+                handler: Box::new(|_prepared, _sink, _cancel| {
+                    Box::pin(async move {
+                        panic!("denied middle tool must not execute");
                     })
-                }
-            }),
-        });
-        let mid_denied = Arc::new(ScriptedTool {
-            name: "mid_denied".into(),
-            requires_approval: true,
-            locks: vec![shared_lock.clone()],
-            prepare_delay_ms: 0,
-            handler: Box::new(|_prepared, _sink, _cancel| {
-                Box::pin(async move {
-                    panic!("denied middle tool must not execute");
-                })
-            }),
-        });
-        let tail_tool = Arc::new(ScriptedTool {
-            name: "tail_tool".into(),
-            requires_approval: false,
-            locks: vec![shared_lock],
-            prepare_delay_ms: 0,
-            handler: Box::new({
-                let events = Arc::clone(&events);
-                let tail_runs = Arc::clone(&tail_runs);
-                move |_prepared, _sink, _cancel| {
+                }),
+            });
+            let tail_tool = Arc::new(ScriptedTool {
+                name: "tail_tool".into(),
+                requires_approval: true,
+                locks: vec![shared_lock],
+                prepare_delay_ms: 0,
+                handler: Box::new({
                     let events = Arc::clone(&events);
                     let tail_runs = Arc::clone(&tail_runs);
-                    Box::pin(async move {
-                        tail_runs.fetch_add(1, Ordering::SeqCst);
-                        events.lock().unwrap().push("tail-start".into());
-                        events.lock().unwrap().push("tail-end".into());
-                        Ok(ToolExecutionOutput {
-                            status: ToolStatus::Succeeded,
-                            content: vec![ContentPart::Text {
-                                text: "tail".into(),
-                            }],
-                            metadata: None,
+                    move |_prepared, _sink, _cancel| {
+                        let events = Arc::clone(&events);
+                        let tail_runs = Arc::clone(&tail_runs);
+                        Box::pin(async move {
+                            tail_runs.fetch_add(1, Ordering::SeqCst);
+                            events.lock().unwrap().push("tail-start".into());
+                            events.lock().unwrap().push("tail-end".into());
+                            Ok(ToolExecutionOutput {
+                                status: ToolStatus::Succeeded,
+                                content: vec![ContentPart::Text {
+                                    text: "tail".into(),
+                                }],
+                                metadata: None,
+                            })
                         })
+                    }
+                }),
+            });
+
+            let adapter = Arc::new(RecordingApiAdapter::new(vec![
+                Ok(GenerationOutcome {
+                    parts: vec![
+                        AssistantPart::ToolCall(ToolCall {
+                            id: CallId::parse("c0").unwrap(),
+                            name: "head_tool".into(),
+                            arguments: json!({}),
+                            provider_state: None,
+                        }),
+                        AssistantPart::ToolCall(ToolCall {
+                            id: CallId::parse("c1").unwrap(),
+                            name: "mid_denied".into(),
+                            arguments: json!({}),
+                            provider_state: None,
+                        }),
+                        AssistantPart::ToolCall(ToolCall {
+                            id: CallId::parse("c2").unwrap(),
+                            name: "tail_tool".into(),
+                            arguments: json!({}),
+                            provider_state: None,
+                        }),
+                    ],
+                    status: ResponseStatus::Completed,
+                    reason: None,
+                    usage: None,
+                    effective_service_tier: None,
+                }),
+                Ok(GenerationOutcome {
+                    parts: vec![AssistantPart::Text {
+                        text: "done".into(),
+                        provider_state: None,
+                    }],
+                    status: ResponseStatus::Completed,
+                    reason: None,
+                    usage: None,
+                    effective_service_tier: None,
+                }),
+            ]));
+
+            let engine = EngineBuilder::new(Arc::new(ExclusiveLockStore::default()))
+                .with_clock(Arc::new(StepClock::new(1_000)))
+                .with_connection(sample_connection("conn-a"))
+                .with_api_adapter(adapter)
+                .with_approval_policy(Arc::new(HeadAskMidDenyPolicy {
+                    mid_evaluated: Mutex::new(Some(mid_eval_tx)),
+                    tail_evaluated: Mutex::new(Some(tail_eval_tx)),
+                }))
+                .with_tool_provider(Arc::new(StaticToolProvider {
+                    tools: vec![head_tool, mid_denied, tail_tool],
+                }))
+                .build()
+                .unwrap();
+            let session = engine
+                .create_session(CreateSessionRequest {
+                    cwd: PathBuf::from("/workspace"),
+                    config: SessionConfig {
+                        selection: Some(sample_selection("conn-a", "model-a")),
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+
+            let mut stream = session.subscribe(None).await.unwrap();
+            let turn_id = session
+                .submit_turn(TurnInput::text("head ask, mid deny, tail run"))
+                .await
+                .unwrap();
+
+            let approval_id = loop {
+                let env = next_event(&mut stream).await.unwrap();
+                if let EngineEvent::InteractionRequested { request } = env.event
+                    && matches!(request.kind, InteractionKind::ToolApproval { .. })
+                {
+                    break request.id;
+                }
+            };
+
+            tokio::time::timeout(Duration::from_secs(5), mid_eval_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), tail_eval_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            while !session
+                .snapshot()
+                .await
+                .unwrap()
+                .records
+                .iter()
+                .any(|r| matches!(r, Record::Approval(a) if a.call_id.as_str() == "c2"))
+            {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(tail_runs.load(Ordering::SeqCst), 0);
+
+            session
+                .reply_interaction(
+                    approval_id,
+                    InteractionResponse::ToolApproval(ToolApprovalDecision::Approve),
+                )
+                .await
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), head_entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(tail_runs.load(Ordering::SeqCst), 0);
+
+            let _ = head_release_tx.send(());
+            assert_eq!(
+                wait_turn_finished(&session, turn_id).await,
+                TurnFinishReason::Completed
+            );
+            assert_eq!(tail_runs.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["head-start", "head-end", "tail-start", "tail-end"]
+            );
+        });
+}
+
+#[test]
+fn bug05_denied_and_executed_persist_failures_block_lock_successor_from_executing() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            struct DenyFirstPolicy;
+
+            #[async_trait]
+            impl ApprovalPolicy for DenyFirstPolicy {
+                fn name(&self) -> &str {
+                    "deny-first"
+                }
+
+                async fn evaluate(
+                    &self,
+                    _ctx: &ApprovalContext,
+                    _cancel: CancellationToken,
+                ) -> Result<ApprovalDecision> {
+                    Ok(ApprovalDecision::Deny {
+                        reason: "denied first".into(),
+                        evidence: Map::new(),
                     })
                 }
-            }),
-        });
+            }
 
-        let adapter = Arc::new(RecordingApiAdapter::new(vec![
-            Ok(GenerationOutcome {
+            let store1 = Arc::new(ExclusiveLockStore::default());
+            store1.fail_tool_append.store(true, Ordering::SeqCst);
+            let (entered1_tx, entered1_rx) = oneshot::channel();
+            let (release1_tx, release1_rx) = oneshot::channel();
+            *store1.tool_append_entered.lock().unwrap() = Some(entered1_tx);
+            *store1.tool_append_release.lock().unwrap() = Some(release1_rx);
+
+            let succ_runs1 = Arc::new(AtomicUsize::new(0));
+            let denied_head = Arc::new(ScriptedTool {
+                name: "denied_head".into(),
+                requires_approval: true,
+                locks: vec![ResourceLock::new("persist-deny-lock")],
+                prepare_delay_ms: 0,
+                handler: Box::new(|_prepared, _sink, _cancel| {
+                    Box::pin(async move {
+                        panic!("denied head must not execute");
+                    })
+                }),
+            });
+            let succ1 = Arc::new(ScriptedTool {
+                name: "succ_after_deny".into(),
+                requires_approval: false,
+                locks: vec![ResourceLock::new("persist-deny-lock")],
+                prepare_delay_ms: 0,
+                handler: Box::new({
+                    let succ_runs1 = Arc::clone(&succ_runs1);
+                    move |_prepared, _sink, _cancel| {
+                        let succ_runs1 = Arc::clone(&succ_runs1);
+                        Box::pin(async move {
+                            succ_runs1.fetch_add(1, Ordering::SeqCst);
+                            Ok(ToolExecutionOutput {
+                                status: ToolStatus::Succeeded,
+                                content: vec![],
+                                metadata: None,
+                            })
+                        })
+                    }
+                }),
+            });
+            let adapter1 = Arc::new(RecordingApiAdapter::new(vec![Ok(GenerationOutcome {
                 parts: vec![
                     AssistantPart::ToolCall(ToolCall {
-                        id: CallId::parse("c0").unwrap(),
-                        name: "head_tool".into(),
+                        id: CallId::parse("pd0").unwrap(),
+                        name: "denied_head".into(),
                         arguments: json!({}),
                         provider_state: None,
                     }),
                     AssistantPart::ToolCall(ToolCall {
-                        id: CallId::parse("c1").unwrap(),
-                        name: "mid_denied".into(),
-                        arguments: json!({}),
-                        provider_state: None,
-                    }),
-                    AssistantPart::ToolCall(ToolCall {
-                        id: CallId::parse("c2").unwrap(),
-                        name: "tail_tool".into(),
+                        id: CallId::parse("pd1").unwrap(),
+                        name: "succ_after_deny".into(),
                         arguments: json!({}),
                         provider_state: None,
                     }),
@@ -4176,308 +4385,151 @@ fn bug05_denied_middle_call_waits_for_lock_predecessor_before_unblocking_success
                 reason: None,
                 usage: None,
                 effective_service_tier: None,
-            }),
-            Ok(GenerationOutcome {
-                parts: vec![AssistantPart::Text {
-                    text: "done".into(),
-                    provider_state: None,
-                }],
+            })]));
+            let engine1 = EngineBuilder::new(store1)
+                .with_clock(Arc::new(StepClock::new(1_000)))
+                .with_connection(sample_connection("conn-a"))
+                .with_api_adapter(adapter1)
+                .with_approval_policy(Arc::new(DenyFirstPolicy))
+                .with_tool_provider(Arc::new(StaticToolProvider {
+                    tools: vec![denied_head, succ1],
+                }))
+                .build()
+                .unwrap();
+            let session1 = engine1
+                .create_session(CreateSessionRequest {
+                    cwd: PathBuf::from("/workspace"),
+                    config: SessionConfig {
+                        selection: Some(sample_selection("conn-a", "model-a")),
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+            let t1 = session1
+                .submit_turn(TurnInput::text("persist failure on denied predecessor"))
+                .await
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), entered1_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(succ_runs1.load(Ordering::SeqCst), 0);
+
+            let _ = release1_tx.send(());
+            assert_eq!(
+                wait_turn_finished(&session1, t1).await,
+                TurnFinishReason::Failed
+            );
+            assert_eq!(succ_runs1.load(Ordering::SeqCst), 0);
+
+            let store2 = Arc::new(ExclusiveLockStore::default());
+            store2.fail_tool_append.store(true, Ordering::SeqCst);
+            let (entered2_tx, entered2_rx) = oneshot::channel();
+            let (release2_tx, release2_rx) = oneshot::channel();
+            *store2.tool_append_entered.lock().unwrap() = Some(entered2_tx);
+            *store2.tool_append_release.lock().unwrap() = Some(release2_rx);
+
+            let succ_runs2 = Arc::new(AtomicUsize::new(0));
+            let exec_head = Arc::new(ScriptedTool {
+                name: "exec_head".into(),
+                requires_approval: false,
+                locks: vec![ResourceLock::new("persist-exec-lock")],
+                prepare_delay_ms: 0,
+                handler: Box::new(|_prepared, _sink, _cancel| {
+                    Box::pin(async move {
+                        Ok(ToolExecutionOutput {
+                            status: ToolStatus::Succeeded,
+                            content: vec![],
+                            metadata: None,
+                        })
+                    })
+                }),
+            });
+            let succ2 = Arc::new(ScriptedTool {
+                name: "succ_after_exec".into(),
+                requires_approval: false,
+                locks: vec![ResourceLock::new("persist-exec-lock")],
+                prepare_delay_ms: 0,
+                handler: Box::new({
+                    let succ_runs2 = Arc::clone(&succ_runs2);
+                    move |_prepared, _sink, _cancel| {
+                        let succ_runs2 = Arc::clone(&succ_runs2);
+                        Box::pin(async move {
+                            succ_runs2.fetch_add(1, Ordering::SeqCst);
+                            Ok(ToolExecutionOutput {
+                                status: ToolStatus::Succeeded,
+                                content: vec![],
+                                metadata: None,
+                            })
+                        })
+                    }
+                }),
+            });
+            let adapter2 = Arc::new(RecordingApiAdapter::new(vec![Ok(GenerationOutcome {
+                parts: vec![
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("pe0").unwrap(),
+                        name: "exec_head".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("pe1").unwrap(),
+                        name: "succ_after_exec".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                ],
                 status: ResponseStatus::Completed,
                 reason: None,
                 usage: None,
                 effective_service_tier: None,
-            }),
-        ]));
-
-        let engine = EngineBuilder::new(Arc::new(ExclusiveLockStore::default()))
-            .with_clock(Arc::new(StepClock::new(1_000)))
-            .with_connection(sample_connection("conn-a"))
-            .with_api_adapter(adapter)
-            .with_approval_policy(Arc::new(HeadAskMidDenyPolicy))
-            .with_tool_provider(Arc::new(StaticToolProvider {
-                tools: vec![head_tool, mid_denied, tail_tool],
-            }))
-            .build()
-            .unwrap();
-        let session = engine
-            .create_session(CreateSessionRequest {
-                cwd: PathBuf::from("/workspace"),
-                config: SessionConfig {
-                    selection: Some(sample_selection("conn-a", "model-a")),
-                    ..Default::default()
-                },
-            })
-            .await
-            .unwrap();
-
-        let mut stream = session.subscribe(None).await.unwrap();
-        let turn_id = session
-            .submit_turn(TurnInput::text("head ask, mid deny, tail run"))
-            .await
-            .unwrap();
-
-        let approval_id = loop {
-            let env = next_event(&mut stream).await.unwrap();
-            if let EngineEvent::InteractionRequested { request } = env.event
-                && matches!(request.kind, InteractionKind::ToolApproval { .. })
-            {
-                break request.id;
-            }
-        };
-
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(tail_runs.load(Ordering::SeqCst), 0);
-
-        session
-            .reply_interaction(
-                approval_id,
-                InteractionResponse::ToolApproval(ToolApprovalDecision::Approve),
-            )
-            .await
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(5), head_entered_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(tail_runs.load(Ordering::SeqCst), 0);
-
-        let _ = head_release_tx.send(());
-        assert_eq!(
-            wait_turn_finished(&session, turn_id).await,
-            TurnFinishReason::Completed
-        );
-        assert_eq!(tail_runs.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec!["head-start", "head-end", "tail-start", "tail-end"]
-        );
-    });
-}
-
-#[test]
-fn bug05_denied_and_executed_persist_failures_block_lock_successor_from_executing() {
-    block_on(async {
-        struct DenyFirstPolicy;
-
-        #[async_trait]
-        impl ApprovalPolicy for DenyFirstPolicy {
-            fn name(&self) -> &str {
-                "deny-first"
-            }
-
-            async fn evaluate(
-                &self,
-                _ctx: &ApprovalContext,
-                _cancel: CancellationToken,
-            ) -> Result<ApprovalDecision> {
-                Ok(ApprovalDecision::Deny {
-                    reason: "denied first".into(),
-                    evidence: Map::new(),
+            })]));
+            let engine2 = EngineBuilder::new(store2)
+                .with_clock(Arc::new(StepClock::new(1_000)))
+                .with_connection(sample_connection("conn-a"))
+                .with_api_adapter(adapter2)
+                .with_tool_provider(Arc::new(StaticToolProvider {
+                    tools: vec![exec_head, succ2],
+                }))
+                .build()
+                .unwrap();
+            let session2 = engine2
+                .create_session(CreateSessionRequest {
+                    cwd: PathBuf::from("/workspace"),
+                    config: SessionConfig {
+                        selection: Some(sample_selection("conn-a", "model-a")),
+                        ..Default::default()
+                    },
                 })
+                .await
+                .unwrap();
+            let t2 = session2
+                .submit_turn(TurnInput::text("persist failure on executed predecessor"))
+                .await
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), entered2_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
             }
-        }
+            assert_eq!(succ_runs2.load(Ordering::SeqCst), 0);
 
-        let store1 = Arc::new(ExclusiveLockStore::default());
-        store1.fail_tool_append.store(true, Ordering::SeqCst);
-        let (entered1_tx, entered1_rx) = oneshot::channel();
-        let (release1_tx, release1_rx) = oneshot::channel();
-        *store1.tool_append_entered.lock().unwrap() = Some(entered1_tx);
-        *store1.tool_append_release.lock().unwrap() = Some(release1_rx);
-
-        let succ_runs1 = Arc::new(AtomicUsize::new(0));
-        let denied_head = Arc::new(ScriptedTool {
-            name: "denied_head".into(),
-            requires_approval: true,
-            locks: vec![ResourceLock::new("persist-deny-lock")],
-            prepare_delay_ms: 0,
-            handler: Box::new(|_prepared, _sink, _cancel| {
-                Box::pin(async move {
-                    panic!("denied head must not execute");
-                })
-            }),
+            let _ = release2_tx.send(());
+            assert_eq!(
+                wait_turn_finished(&session2, t2).await,
+                TurnFinishReason::Failed
+            );
+            assert_eq!(succ_runs2.load(Ordering::SeqCst), 0);
         });
-        let succ1 = Arc::new(ScriptedTool {
-            name: "succ_after_deny".into(),
-            requires_approval: false,
-            locks: vec![ResourceLock::new("persist-deny-lock")],
-            prepare_delay_ms: 0,
-            handler: Box::new({
-                let succ_runs1 = Arc::clone(&succ_runs1);
-                move |_prepared, _sink, _cancel| {
-                    let succ_runs1 = Arc::clone(&succ_runs1);
-                    Box::pin(async move {
-                        succ_runs1.fetch_add(1, Ordering::SeqCst);
-                        Ok(ToolExecutionOutput {
-                            status: ToolStatus::Succeeded,
-                            content: vec![],
-                            metadata: None,
-                        })
-                    })
-                }
-            }),
-        });
-        let adapter1 = Arc::new(RecordingApiAdapter::new(vec![Ok(GenerationOutcome {
-            parts: vec![
-                AssistantPart::ToolCall(ToolCall {
-                    id: CallId::parse("pd0").unwrap(),
-                    name: "denied_head".into(),
-                    arguments: json!({}),
-                    provider_state: None,
-                }),
-                AssistantPart::ToolCall(ToolCall {
-                    id: CallId::parse("pd1").unwrap(),
-                    name: "succ_after_deny".into(),
-                    arguments: json!({}),
-                    provider_state: None,
-                }),
-            ],
-            status: ResponseStatus::Completed,
-            reason: None,
-            usage: None,
-            effective_service_tier: None,
-        })]));
-        let engine1 = EngineBuilder::new(store1)
-            .with_clock(Arc::new(StepClock::new(1_000)))
-            .with_connection(sample_connection("conn-a"))
-            .with_api_adapter(adapter1)
-            .with_approval_policy(Arc::new(DenyFirstPolicy))
-            .with_tool_provider(Arc::new(StaticToolProvider {
-                tools: vec![denied_head, succ1],
-            }))
-            .build()
-            .unwrap();
-        let session1 = engine1
-            .create_session(CreateSessionRequest {
-                cwd: PathBuf::from("/workspace"),
-                config: SessionConfig {
-                    selection: Some(sample_selection("conn-a", "model-a")),
-                    ..Default::default()
-                },
-            })
-            .await
-            .unwrap();
-        let t1 = session1
-            .submit_turn(TurnInput::text("persist failure on denied predecessor"))
-            .await
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(5), entered1_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(succ_runs1.load(Ordering::SeqCst), 0);
-
-        let _ = release1_tx.send(());
-        assert_eq!(
-            wait_turn_finished(&session1, t1).await,
-            TurnFinishReason::Failed
-        );
-        assert_eq!(succ_runs1.load(Ordering::SeqCst), 0);
-
-        let store2 = Arc::new(ExclusiveLockStore::default());
-        store2.fail_tool_append.store(true, Ordering::SeqCst);
-        let (entered2_tx, entered2_rx) = oneshot::channel();
-        let (release2_tx, release2_rx) = oneshot::channel();
-        *store2.tool_append_entered.lock().unwrap() = Some(entered2_tx);
-        *store2.tool_append_release.lock().unwrap() = Some(release2_rx);
-
-        let succ_runs2 = Arc::new(AtomicUsize::new(0));
-        let exec_head = Arc::new(ScriptedTool {
-            name: "exec_head".into(),
-            requires_approval: false,
-            locks: vec![ResourceLock::new("persist-exec-lock")],
-            prepare_delay_ms: 0,
-            handler: Box::new(|_prepared, _sink, _cancel| {
-                Box::pin(async move {
-                    Ok(ToolExecutionOutput {
-                        status: ToolStatus::Succeeded,
-                        content: vec![],
-                        metadata: None,
-                    })
-                })
-            }),
-        });
-        let succ2 = Arc::new(ScriptedTool {
-            name: "succ_after_exec".into(),
-            requires_approval: false,
-            locks: vec![ResourceLock::new("persist-exec-lock")],
-            prepare_delay_ms: 0,
-            handler: Box::new({
-                let succ_runs2 = Arc::clone(&succ_runs2);
-                move |_prepared, _sink, _cancel| {
-                    let succ_runs2 = Arc::clone(&succ_runs2);
-                    Box::pin(async move {
-                        succ_runs2.fetch_add(1, Ordering::SeqCst);
-                        Ok(ToolExecutionOutput {
-                            status: ToolStatus::Succeeded,
-                            content: vec![],
-                            metadata: None,
-                        })
-                    })
-                }
-            }),
-        });
-        let adapter2 = Arc::new(RecordingApiAdapter::new(vec![Ok(GenerationOutcome {
-            parts: vec![
-                AssistantPart::ToolCall(ToolCall {
-                    id: CallId::parse("pe0").unwrap(),
-                    name: "exec_head".into(),
-                    arguments: json!({}),
-                    provider_state: None,
-                }),
-                AssistantPart::ToolCall(ToolCall {
-                    id: CallId::parse("pe1").unwrap(),
-                    name: "succ_after_exec".into(),
-                    arguments: json!({}),
-                    provider_state: None,
-                }),
-            ],
-            status: ResponseStatus::Completed,
-            reason: None,
-            usage: None,
-            effective_service_tier: None,
-        })]));
-        let engine2 = EngineBuilder::new(store2)
-            .with_clock(Arc::new(StepClock::new(1_000)))
-            .with_connection(sample_connection("conn-a"))
-            .with_api_adapter(adapter2)
-            .with_tool_provider(Arc::new(StaticToolProvider {
-                tools: vec![exec_head, succ2],
-            }))
-            .build()
-            .unwrap();
-        let session2 = engine2
-            .create_session(CreateSessionRequest {
-                cwd: PathBuf::from("/workspace"),
-                config: SessionConfig {
-                    selection: Some(sample_selection("conn-a", "model-a")),
-                    ..Default::default()
-                },
-            })
-            .await
-            .unwrap();
-        let t2 = session2
-            .submit_turn(TurnInput::text("persist failure on executed predecessor"))
-            .await
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(5), entered2_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(succ_runs2.load(Ordering::SeqCst), 0);
-
-        let _ = release2_tx.send(());
-        assert_eq!(
-            wait_turn_finished(&session2, t2).await,
-            TurnFinishReason::Failed
-        );
-        assert_eq!(succ_runs2.load(Ordering::SeqCst), 0);
-    });
 }
 
 #[test]
@@ -4699,4 +4751,712 @@ fn dq3_batch_failure_drain_cancels_pending_ask_user_and_clears_snapshot() {
                 }
             }
         });
+}
+
+#[test]
+fn bug05_predecessor_panic_reports_failed_not_interrupted_when_dependent_sees_closed_gate_first() {
+    block_on(async {
+        for iter in 0..20 {
+            let lock = ResourceLock::new(format!("panic-gate-race-{iter}"));
+            let succ_runs = Arc::new(AtomicUsize::new(0));
+            let panic_head = Arc::new(ScriptedTool {
+                name: "panic_head".into(),
+                requires_approval: false,
+                locks: vec![lock.clone()],
+                prepare_delay_ms: 0,
+                handler: Box::new(|_prepared, _sink, _cancel| {
+                    Box::pin(async move {
+                        tokio::task::yield_now().await;
+                        panic!("predecessor panic in execute");
+                    })
+                }),
+            });
+            let succ = Arc::new(ScriptedTool {
+                name: "succ".into(),
+                requires_approval: false,
+                locks: vec![lock],
+                prepare_delay_ms: 0,
+                handler: Box::new({
+                    let succ_runs = Arc::clone(&succ_runs);
+                    move |_prepared, _sink, _cancel| {
+                        let succ_runs = Arc::clone(&succ_runs);
+                        Box::pin(async move {
+                            succ_runs.fetch_add(1, Ordering::SeqCst);
+                            Ok(ToolExecutionOutput {
+                                status: ToolStatus::Succeeded,
+                                content: vec![],
+                                metadata: None,
+                            })
+                        })
+                    }
+                }),
+            });
+            let adapter = Arc::new(RecordingApiAdapter::new(vec![Ok(GenerationOutcome {
+                parts: vec![
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("p0").unwrap(),
+                        name: "panic_head".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("p1").unwrap(),
+                        name: "succ".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })]));
+            let engine = EngineBuilder::new(Arc::new(ExclusiveLockStore::default()))
+                .with_clock(Arc::new(StepClock::new(1_000)))
+                .with_connection(sample_connection("conn-a"))
+                .with_api_adapter(adapter)
+                .with_tool_provider(Arc::new(StaticToolProvider {
+                    tools: vec![panic_head, succ],
+                }))
+                .build()
+                .unwrap();
+            let session = engine
+                .create_session(CreateSessionRequest {
+                    cwd: PathBuf::from("/workspace"),
+                    config: SessionConfig {
+                        selection: Some(sample_selection("conn-a", "model-a")),
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+            let mut stream = session.subscribe(None).await.unwrap();
+            let turn_id = session
+                .submit_turn(TurnInput::text("panic predecessor"))
+                .await
+                .unwrap();
+            loop {
+                let env = next_event(&mut stream).await.unwrap();
+                if let EngineEvent::TurnFinished {
+                    turn_id: finished_turn,
+                    reason,
+                    error,
+                } = env.event
+                    && finished_turn == turn_id
+                {
+                    assert_eq!(reason, TurnFinishReason::Failed);
+                    assert_eq!(
+                        error.expect("internal error expected").code,
+                        ErrorCode::Internal
+                    );
+                    break;
+                }
+            }
+            assert_eq!(succ_runs.load(Ordering::SeqCst), 0);
+        }
+    });
+}
+
+#[test]
+fn bug05_read_only_denied_middle_call_preserves_transitive_lock_order_and_blocks_on_persist_failure()
+ {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            type ToolExecFuture = Pin<Box<dyn Future<Output = Result<ToolExecutionOutput>> + Send>>;
+            type ReadOnlyHandler = Box<dyn Fn() -> ToolExecFuture + Send + Sync>;
+
+            struct ReadOnlyTool {
+                name: String,
+                read_only: bool,
+                requires_approval: bool,
+                locks: Vec<ResourceLock>,
+                handler: ReadOnlyHandler,
+            }
+
+            #[async_trait]
+            impl Tool for ReadOnlyTool {
+                fn definition(&self) -> ToolDefinition {
+                    ToolDefinition {
+                        name: self.name.clone(),
+                        description: "read-only order tool".into(),
+                        parameters: json!({"type": "object"}),
+                        strict: None,
+                        read_only: self.read_only,
+                    }
+                }
+
+                async fn prepare(
+                    &self,
+                    call: &ToolCall,
+                    _ctx: &ToolContext,
+                ) -> Result<PreparedToolCall> {
+                    Ok(PreparedToolCall {
+                        call: call.clone(),
+                        preview: ToolApprovalPreview::default(),
+                        locks: self.locks.clone(),
+                        requires_approval: self.requires_approval,
+                        read_only: self.read_only,
+                        validated_input: json!({}),
+                    })
+                }
+
+                async fn execute(
+                    &self,
+                    _prepared: PreparedToolCall,
+                    _ctx: &ToolContext,
+                    _sink: &dyn ToolExecutionSink,
+                    _cancel: CancellationToken,
+                ) -> Result<ToolExecutionOutput> {
+                    (self.handler)().await
+                }
+            }
+
+            struct AskForAToolPolicy;
+
+            #[async_trait]
+            impl ApprovalPolicy for AskForAToolPolicy {
+                fn name(&self) -> &str {
+                    "ask-a"
+                }
+
+                async fn evaluate(
+                    &self,
+                    ctx: &ApprovalContext,
+                    _cancel: CancellationToken,
+                ) -> Result<ApprovalDecision> {
+                    if ctx.prepared.call.name == "tool_a" {
+                        Ok(ApprovalDecision::AskInteraction)
+                    } else {
+                        Ok(ApprovalDecision::Allow {
+                            reason: None,
+                            evidence: Map::new(),
+                        })
+                    }
+                }
+            }
+
+            let lock_x = ResourceLock::new("ro-x");
+            let lock_y = ResourceLock::new("ro-y");
+            let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+            let c_runs = Arc::new(AtomicUsize::new(0));
+            let (a_entered_tx, a_entered_rx) = oneshot::channel::<()>();
+            let (a_release_tx, a_release_rx) = oneshot::channel::<()>();
+            let a_entered_slot = Arc::new(Mutex::new(Some(a_entered_tx)));
+            let a_release_slot = Arc::new(Mutex::new(Some(a_release_rx)));
+
+            let tool_a = Arc::new(ReadOnlyTool {
+                name: "tool_a".into(),
+                read_only: true,
+                requires_approval: true,
+                locks: vec![lock_x.clone()],
+                handler: Box::new({
+                    let trace = Arc::clone(&trace);
+                    let a_entered_slot = Arc::clone(&a_entered_slot);
+                    let a_release_slot = Arc::clone(&a_release_slot);
+                    move || {
+                        let trace = Arc::clone(&trace);
+                        let a_entered_slot = Arc::clone(&a_entered_slot);
+                        let a_release_slot = Arc::clone(&a_release_slot);
+                        Box::pin(async move {
+                            trace.lock().unwrap().push("A-start".into());
+                            if let Some(tx) = a_entered_slot.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let rx = a_release_slot.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            trace.lock().unwrap().push("A-end".into());
+                            Ok(ToolExecutionOutput {
+                                status: ToolStatus::Succeeded,
+                                content: vec![ContentPart::Text { text: "a".into() }],
+                                metadata: None,
+                            })
+                        })
+                    }
+                }),
+            });
+            let tool_b = Arc::new(ReadOnlyTool {
+                name: "tool_b".into(),
+                read_only: false,
+                requires_approval: false,
+                locks: vec![lock_x, lock_y.clone()],
+                handler: Box::new(|| {
+                    Box::pin(async move {
+                        panic!("read-only denied tool B must not execute");
+                    })
+                }),
+            });
+            let tool_c = Arc::new(ReadOnlyTool {
+                name: "tool_c".into(),
+                read_only: true,
+                requires_approval: false,
+                locks: vec![lock_y.clone()],
+                handler: Box::new({
+                    let trace = Arc::clone(&trace);
+                    let c_runs = Arc::clone(&c_runs);
+                    move || {
+                        let trace = Arc::clone(&trace);
+                        let c_runs = Arc::clone(&c_runs);
+                        Box::pin(async move {
+                            c_runs.fetch_add(1, Ordering::SeqCst);
+                            trace.lock().unwrap().push("C-start".into());
+                            trace.lock().unwrap().push("C-end".into());
+                            Ok(ToolExecutionOutput {
+                                status: ToolStatus::Succeeded,
+                                content: vec![ContentPart::Text { text: "c".into() }],
+                                metadata: None,
+                            })
+                        })
+                    }
+                }),
+            });
+
+            let adapter1 = Arc::new(RecordingApiAdapter::new(vec![
+                Ok(GenerationOutcome {
+                    parts: vec![
+                        AssistantPart::ToolCall(ToolCall {
+                            id: CallId::parse("ro-a").unwrap(),
+                            name: "tool_a".into(),
+                            arguments: json!({}),
+                            provider_state: None,
+                        }),
+                        AssistantPart::ToolCall(ToolCall {
+                            id: CallId::parse("ro-b").unwrap(),
+                            name: "tool_b".into(),
+                            arguments: json!({}),
+                            provider_state: None,
+                        }),
+                        AssistantPart::ToolCall(ToolCall {
+                            id: CallId::parse("ro-c").unwrap(),
+                            name: "tool_c".into(),
+                            arguments: json!({}),
+                            provider_state: None,
+                        }),
+                    ],
+                    status: ResponseStatus::Completed,
+                    reason: None,
+                    usage: None,
+                    effective_service_tier: None,
+                }),
+                Ok(GenerationOutcome {
+                    parts: vec![AssistantPart::Text {
+                        text: "done".into(),
+                        provider_state: None,
+                    }],
+                    status: ResponseStatus::Completed,
+                    reason: None,
+                    usage: None,
+                    effective_service_tier: None,
+                }),
+            ]));
+            let engine1 = EngineBuilder::new(Arc::new(ExclusiveLockStore::default()))
+                .with_clock(Arc::new(StepClock::new(1_000)))
+                .with_connection(sample_connection("conn-a"))
+                .with_api_adapter(adapter1)
+                .with_approval_policy(Arc::new(AskForAToolPolicy))
+                .with_tool_provider(Arc::new(StaticToolProvider {
+                    tools: vec![tool_a, tool_b, tool_c],
+                }))
+                .build()
+                .unwrap();
+            let session1 = engine1
+                .create_session(CreateSessionRequest {
+                    cwd: PathBuf::from("/workspace"),
+                    config: SessionConfig {
+                        selection: Some(sample_selection("conn-a", "model-a")),
+                        read_only: true,
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+            let mut stream1 = session1.subscribe(None).await.unwrap();
+            let t1 = session1
+                .submit_turn(TurnInput::text("read-only transitive lock order"))
+                .await
+                .unwrap();
+
+            let approval_id = loop {
+                let env = next_event(&mut stream1).await.unwrap();
+                if let EngineEvent::InteractionRequested { request } = env.event
+                    && matches!(request.kind, InteractionKind::ToolApproval { .. })
+                {
+                    break request.id;
+                }
+            };
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !session1
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .records
+                    .iter()
+                    .any(|r| matches!(r, Record::Tool(_)))
+            );
+            assert_eq!(c_runs.load(Ordering::SeqCst), 0);
+
+            session1
+                .reply_interaction(
+                    approval_id,
+                    InteractionResponse::ToolApproval(ToolApprovalDecision::Approve),
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), a_entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !session1
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .records
+                    .iter()
+                    .any(|r| matches!(r, Record::Tool(_)))
+            );
+            assert_eq!(c_runs.load(Ordering::SeqCst), 0);
+
+            let _ = a_release_tx.send(());
+            assert_eq!(
+                wait_turn_finished(&session1, t1).await,
+                TurnFinishReason::Completed
+            );
+            assert_eq!(c_runs.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *trace.lock().unwrap(),
+                vec!["A-start", "A-end", "C-start", "C-end"]
+            );
+            let persisted_tools: Vec<(String, ToolStatus)> = session1
+                .snapshot()
+                .await
+                .unwrap()
+                .records
+                .iter()
+                .filter_map(|r| match r {
+                    Record::Tool(t) => Some((t.call.id.as_str().to_string(), t.result.status)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                persisted_tools,
+                vec![
+                    ("ro-a".into(), ToolStatus::Succeeded),
+                    ("ro-b".into(), ToolStatus::Denied),
+                    ("ro-c".into(), ToolStatus::Succeeded),
+                ]
+            );
+
+            let store2 = Arc::new(ExclusiveLockStore::default());
+            store2.fail_tool_append.store(true, Ordering::SeqCst);
+            let (entered2_tx, entered2_rx) = oneshot::channel();
+            let (release2_tx, release2_rx) = oneshot::channel();
+            *store2.tool_append_entered.lock().unwrap() = Some(entered2_tx);
+            *store2.tool_append_release.lock().unwrap() = Some(release2_rx);
+            let c_runs2 = Arc::new(AtomicUsize::new(0));
+
+            let ro_deny_head = Arc::new(ReadOnlyTool {
+                name: "ro_deny_head".into(),
+                read_only: false,
+                requires_approval: false,
+                locks: vec![lock_y.clone()],
+                handler: Box::new(|| {
+                    Box::pin(async move {
+                        panic!("read-only denied head must not execute");
+                    })
+                }),
+            });
+            let ro_succ = Arc::new(ReadOnlyTool {
+                name: "ro_succ".into(),
+                read_only: true,
+                requires_approval: false,
+                locks: vec![lock_y],
+                handler: Box::new({
+                    let c_runs2 = Arc::clone(&c_runs2);
+                    move || {
+                        let c_runs2 = Arc::clone(&c_runs2);
+                        Box::pin(async move {
+                            c_runs2.fetch_add(1, Ordering::SeqCst);
+                            Ok(ToolExecutionOutput {
+                                status: ToolStatus::Succeeded,
+                                content: vec![],
+                                metadata: None,
+                            })
+                        })
+                    }
+                }),
+            });
+            let adapter2 = Arc::new(RecordingApiAdapter::new(vec![Ok(GenerationOutcome {
+                parts: vec![
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("rof0").unwrap(),
+                        name: "ro_deny_head".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("rof1").unwrap(),
+                        name: "ro_succ".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            })]));
+            let engine2 = EngineBuilder::new(store2)
+                .with_clock(Arc::new(StepClock::new(1_000)))
+                .with_connection(sample_connection("conn-a"))
+                .with_api_adapter(adapter2)
+                .with_tool_provider(Arc::new(StaticToolProvider {
+                    tools: vec![ro_deny_head, ro_succ],
+                }))
+                .build()
+                .unwrap();
+            let session2 = engine2
+                .create_session(CreateSessionRequest {
+                    cwd: PathBuf::from("/workspace"),
+                    config: SessionConfig {
+                        selection: Some(sample_selection("conn-a", "model-a")),
+                        read_only: true,
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+            let t2 = session2
+                .submit_turn(TurnInput::text(
+                    "read-only persist failure blocks successor",
+                ))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), entered2_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(c_runs2.load(Ordering::SeqCst), 0);
+            let _ = release2_tx.send(());
+            assert_eq!(
+                wait_turn_finished(&session2, t2).await,
+                TurnFinishReason::Failed
+            );
+            assert_eq!(c_runs2.load(Ordering::SeqCst), 0);
+        });
+}
+
+#[test]
+fn sec1_policy_named_interaction_with_blank_reason_never_reports_user_denial() {
+    block_on(async {
+        struct NamedInteractionPolicy;
+
+        #[async_trait]
+        impl ApprovalPolicy for NamedInteractionPolicy {
+            fn name(&self) -> &str {
+                "interaction"
+            }
+
+            async fn evaluate(
+                &self,
+                ctx: &ApprovalContext,
+                _cancel: CancellationToken,
+            ) -> Result<ApprovalDecision> {
+                if ctx.prepared.call.id.as_str() == "call-real-user" {
+                    Ok(ApprovalDecision::AskInteraction)
+                } else {
+                    Ok(ApprovalDecision::Deny {
+                        reason: "   ".into(),
+                        evidence: Map::new(),
+                    })
+                }
+            }
+        }
+
+        let store = Arc::new(ExclusiveLockStore::default());
+        store.fail_tool_append.store(true, Ordering::SeqCst);
+        let adapter = Arc::new(RecordingApiAdapter::new(vec![
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(ToolCall {
+                    id: CallId::parse("call-policy-orphan").unwrap(),
+                    name: "guarded".into(),
+                    arguments: json!({}),
+                    provider_state: None,
+                })],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+            Ok(GenerationOutcome {
+                parts: vec![
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("call-policy-live").unwrap(),
+                        name: "guarded".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("call-real-user").unwrap(),
+                        name: "guarded".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "done".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+        ]));
+        let tool = Arc::new(SimpleApprovalTool {
+            name: "guarded".into(),
+            requires_approval: true,
+        });
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_clock(Arc::new(StepClock::new(1_000)))
+            .with_connection(sample_connection("conn-a"))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_approval_policy(Arc::new(NamedInteractionPolicy))
+            .with_tool_provider(Arc::new(StaticToolProvider { tools: vec![tool] }))
+            .build()
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let t1 = session
+            .submit_turn(TurnInput::text("trigger orphan policy denial"))
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_turn_finished(&session, t1).await,
+            TurnFinishReason::Failed
+        );
+
+        store.fail_tool_append.store(false, Ordering::SeqCst);
+        let mut stream = session.subscribe(None).await.unwrap();
+        let t2 = session
+            .submit_turn(TurnInput::text("live policy vs real user denial"))
+            .await
+            .unwrap();
+        let approval_id = loop {
+            let env = next_event(&mut stream).await.unwrap();
+            if let EngineEvent::InteractionRequested { request } = env.event
+                && matches!(request.kind, InteractionKind::ToolApproval { .. })
+            {
+                break request.id;
+            }
+        };
+        session
+            .reply_interaction(
+                approval_id,
+                InteractionResponse::ToolApproval(ToolApprovalDecision::Deny {
+                    reason: Some("   ".into()),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_turn_finished(&session, t2).await,
+            TurnFinishReason::Completed
+        );
+
+        let reqs = adapter.take_requests();
+        assert_eq!(reqs.len(), 3);
+        let projected_results: HashMap<String, Vec<ContentPart>> = reqs[2]
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                InputPart::ToolResult(tr) => {
+                    assert_eq!(tr.metadata, None);
+                    Some((tr.call_id.as_str().to_string(), tr.content.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            projected_results["call-policy-orphan"],
+            vec![ContentPart::Text {
+                text: "tool execution denied".into(),
+            }]
+        );
+        assert_eq!(
+            projected_results["call-policy-live"],
+            vec![ContentPart::Text {
+                text: "tool execution denied".into(),
+            }]
+        );
+        assert_eq!(
+            projected_results["call-real-user"],
+            vec![ContentPart::Text {
+                text: "tool execution denied by user".into(),
+            }]
+        );
+
+        let child = engine
+            .fork_session(session.id(), None, SessionConfig::default())
+            .await
+            .unwrap();
+        let child_results: HashMap<String, Vec<ContentPart>> = child
+            .snapshot()
+            .await
+            .unwrap()
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Tool(t) => Some((t.call.id.as_str().to_string(), t.result.content.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            child_results["call-policy-orphan"],
+            vec![ContentPart::Text {
+                text: "tool execution denied".into(),
+            }]
+        );
+        assert_eq!(
+            child_results["call-policy-live"],
+            vec![ContentPart::Text {
+                text: "tool execution denied".into(),
+            }]
+        );
+        assert_eq!(
+            child_results["call-real-user"],
+            vec![ContentPart::Text {
+                text: "tool execution denied by user".into(),
+            }]
+        );
+    });
 }

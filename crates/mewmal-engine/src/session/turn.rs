@@ -91,8 +91,13 @@ struct FencedToolBridge {
 
 #[async_trait]
 impl ToolRuntimeBridge for FencedToolBridge {
-    fn emit_event(&self, event: EngineEvent) -> bool {
-        self.inner.emit_fenced(self.generation, event)
+    fn emit_event(&self, event: EngineEvent, cancel: &CancellationToken) -> bool {
+        self.inner
+            .emit_fenced_with_cancel(self.generation, event, cancel)
+    }
+
+    fn cancel_batch(&self, cancel: &CancellationToken) {
+        self.inner.cancel_batch_fenced(cancel);
     }
 
     async fn request_interaction(

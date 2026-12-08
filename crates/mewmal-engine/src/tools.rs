@@ -26,7 +26,9 @@ use crate::race_cancel;
 
 #[async_trait]
 pub(crate) trait ToolRuntimeBridge: Send + Sync {
-    fn emit_event(&self, event: EngineEvent) -> bool;
+    fn emit_event(&self, event: EngineEvent, cancel: &CancellationToken) -> bool;
+
+    fn cancel_batch(&self, cancel: &CancellationToken);
 
     async fn request_interaction(
         &self,
@@ -75,6 +77,13 @@ pub(crate) enum BatchOutcome {
 
 enum SingleCallOutcome {
     Completed(Box<CompletedToolCall>),
+    PredecessorFailed,
+    Cancelled,
+}
+
+enum PredecessorWait {
+    Ready,
+    PredecessorFailed,
     Cancelled,
 }
 
@@ -87,14 +96,14 @@ struct FencedToolExecutionSink {
 #[async_trait]
 impl ToolExecutionSink for FencedToolExecutionSink {
     fn emit_output(&self, call_id: &CallId, chunk: String) {
-        if self.cancel.is_cancelled() {
-            return;
-        }
-        let _ = self.bridge.emit_event(EngineEvent::ToolOutput {
-            turn_id: self.turn_id,
-            call_id: call_id.clone(),
-            output: chunk,
-        });
+        let _ = self.bridge.emit_event(
+            EngineEvent::ToolOutput {
+                turn_id: self.turn_id,
+                call_id: call_id.clone(),
+                output: chunk,
+            },
+            &self.cancel,
+        );
     }
 
     async fn ask_user(&self, prompt: AskUserPrompt) -> Result<AskUserOutcome> {
@@ -220,11 +229,11 @@ enum BatchEvent {
     AllTasksDone,
 }
 
-struct BatchCancelGuard(Option<CancellationToken>);
+struct BatchCancelGuard(Option<(Arc<dyn ToolRuntimeBridge>, CancellationToken)>);
 
 impl BatchCancelGuard {
-    fn new(cancel: CancellationToken) -> Self {
-        Self(Some(cancel))
+    fn new(bridge: Arc<dyn ToolRuntimeBridge>, cancel: CancellationToken) -> Self {
+        Self(Some((bridge, cancel)))
     }
 
     fn disarm(&mut self) {
@@ -234,8 +243,8 @@ impl BatchCancelGuard {
 
 impl Drop for BatchCancelGuard {
     fn drop(&mut self) {
-        if let Some(cancel) = self.0.take() {
-            cancel.cancel();
+        if let Some((bridge, cancel)) = self.0.take() {
+            bridge.cancel_batch(&cancel);
         }
     }
 }
@@ -260,10 +269,11 @@ where
 }
 
 async fn abort_and_drain_batch(
+    bridge: &dyn ToolRuntimeBridge,
     batch_cancel: &CancellationToken,
     join_set: &mut JoinSet<SingleCallOutcome>,
 ) {
-    batch_cancel.cancel();
+    bridge.cancel_batch(batch_cancel);
     join_set.abort_all();
     while join_set.join_next().await.is_some() {}
 }
@@ -274,7 +284,7 @@ async fn abort_and_drain_batch_on_failure(
     ctx: &ToolBatchContext,
     turn_cancel: &CancellationToken,
 ) -> bool {
-    batch_cancel.cancel();
+    ctx.bridge.cancel_batch(batch_cancel);
     join_set.abort_all();
     let mut not_cancelled = true;
     while let Some(res) = join_set.join_next().await {
@@ -300,6 +310,21 @@ async fn abort_and_drain_batch_on_failure(
 
 enum PreparedSlot {
     EarlyCompleted(Box<CompletedToolCall>),
+    ReadOnlyDenied {
+        locks: Vec<ResourceLock>,
+        item: Box<CompletedToolCall>,
+    },
+    Ready {
+        tool: Arc<dyn Tool>,
+        prepared: Box<PreparedToolCall>,
+    },
+}
+
+enum Phase2Call {
+    ReadOnlyDenied {
+        locks: Vec<ResourceLock>,
+        item: Box<CompletedToolCall>,
+    },
     Ready {
         tool: Arc<dyn Tool>,
         prepared: Box<PreparedToolCall>,
@@ -366,24 +391,35 @@ fn build_lock_order_gates(prepared_locks: &[&[ResourceLock]]) -> Vec<LockOrderGa
 async fn wait_for_predecessors(
     predecessors: &mut [watch::Receiver<bool>],
     cancel: &CancellationToken,
-) -> bool {
+) -> PredecessorWait {
     for rx in predecessors {
         if *rx.borrow() {
             continue;
         }
         match race_cancel(cancel, rx.wait_for(|done| *done)).await {
             Some(Ok(_)) => {}
-            Some(Err(_)) | None => return false,
+            Some(Err(_)) => {
+                if cancel.is_cancelled() {
+                    return PredecessorWait::Cancelled;
+                }
+                return PredecessorWait::PredecessorFailed;
+            }
+            None => return PredecessorWait::Cancelled,
         }
     }
-    !cancel.is_cancelled()
+    if cancel.is_cancelled() {
+        PredecessorWait::Cancelled
+    } else {
+        PredecessorWait::Ready
+    }
 }
 
 async fn abort_and_drain_prepare(
+    bridge: &dyn ToolRuntimeBridge,
     batch_cancel: &CancellationToken,
     prepare_set: &mut JoinSet<PrepareTaskOutcome>,
 ) {
-    batch_cancel.cancel();
+    bridge.cancel_batch(batch_cancel);
     prepare_set.abort_all();
     while prepare_set.join_next().await.is_some() {}
 }
@@ -423,7 +459,7 @@ async fn prepare_tool_batch(
 
         match next_event {
             PrepareEvent::Cancelled => {
-                abort_and_drain_prepare(batch_cancel, prepare_set).await;
+                abort_and_drain_prepare(ctx.bridge.as_ref(), batch_cancel, prepare_set).await;
                 return Err(BatchOutcome::Cancelled);
             }
             PrepareEvent::AllTasksDone => break,
@@ -431,11 +467,11 @@ async fn prepare_tool_batch(
                 slots[index] = Some(slot);
             }
             PrepareEvent::TaskFinished(Ok(PrepareTaskOutcome::Cancelled)) => {
-                abort_and_drain_prepare(batch_cancel, prepare_set).await;
+                abort_and_drain_prepare(ctx.bridge.as_ref(), batch_cancel, prepare_set).await;
                 return Err(BatchOutcome::Cancelled);
             }
             PrepareEvent::TaskFinished(Err(join_err)) => {
-                abort_and_drain_prepare(batch_cancel, prepare_set).await;
+                abort_and_drain_prepare(ctx.bridge.as_ref(), batch_cancel, prepare_set).await;
                 if turn_cancel.is_cancelled() {
                     return Err(BatchOutcome::Cancelled);
                 }
@@ -470,7 +506,7 @@ async fn drive_tool_batch(
         Err(outcome) => return outcome,
     };
 
-    let mut ready_calls = Vec::new();
+    let mut phase2_calls = Vec::new();
     for slot in slots {
         match slot {
             PreparedSlot::EarlyCompleted(item) => {
@@ -488,8 +524,11 @@ async fn drive_tool_batch(
                     }
                 }
             }
+            PreparedSlot::ReadOnlyDenied { locks, item } => {
+                phase2_calls.push(Phase2Call::ReadOnlyDenied { locks, item });
+            }
             PreparedSlot::Ready { tool, prepared } => {
-                ready_calls.push((tool, prepared));
+                phase2_calls.push(Phase2Call::Ready { tool, prepared });
             }
         }
     }
@@ -498,29 +537,46 @@ async fn drive_tool_batch(
         return BatchOutcome::Cancelled;
     }
 
-    for (_, prepared) in &ready_calls {
-        if !ctx.bridge.emit_event(EngineEvent::ToolPrepared {
-            turn_id: ctx.tool_ctx.turn_id,
-            call: prepared.call.clone(),
-        }) {
+    for entry in &phase2_calls {
+        if let Phase2Call::Ready { prepared, .. } = entry
+            && !ctx.bridge.emit_event(
+                EngineEvent::ToolPrepared {
+                    turn_id: ctx.tool_ctx.turn_id,
+                    call: prepared.call.clone(),
+                },
+                &ctx.cancel,
+            )
+        {
             return BatchOutcome::Cancelled;
         }
     }
 
-    let lock_slices: Vec<&[ResourceLock]> = ready_calls
+    let lock_slices: Vec<&[ResourceLock]> = phase2_calls
         .iter()
-        .map(|(_, prepared)| prepared.locks.as_slice())
+        .map(|entry| match entry {
+            Phase2Call::ReadOnlyDenied { locks, .. } => locks.as_slice(),
+            Phase2Call::Ready { prepared, .. } => prepared.locks.as_slice(),
+        })
         .collect();
     let gates = build_lock_order_gates(&lock_slices);
 
-    for ((tool, prepared), gate) in ready_calls.into_iter().zip(gates) {
+    for (entry, gate) in phase2_calls.into_iter().zip(gates) {
         let shared = Arc::clone(ctx);
-        let tx = approval_tx.clone();
-        join_set
-            .spawn(async move { execute_prepared_call(tool, prepared, gate, shared, tx).await });
+        match entry {
+            Phase2Call::ReadOnlyDenied { item, .. } => {
+                join_set.spawn(async move { execute_read_only_denied(item, gate, shared).await });
+            }
+            Phase2Call::Ready { tool, prepared } => {
+                let tx = approval_tx.clone();
+                join_set.spawn(async move {
+                    execute_prepared_call(tool, prepared, gate, shared, tx).await
+                });
+            }
+        }
     }
     drop(approval_tx);
 
+    let mut saw_predecessor_failed = false;
     loop {
         let next_event = {
             let mut cancelled = pin!(turn_cancel.cancelled());
@@ -545,7 +601,7 @@ async fn drive_tool_batch(
 
         match next_event {
             BatchEvent::Cancelled => {
-                abort_and_drain_batch(batch_cancel, join_set).await;
+                abort_and_drain_batch(ctx.bridge.as_ref(), batch_cancel, join_set).await;
                 return BatchOutcome::Cancelled;
             }
             BatchEvent::AllTasksDone => break,
@@ -554,11 +610,11 @@ async fn drive_tool_batch(
                     let _ = req.reply.send(());
                 }
                 Ok(false) => {
-                    abort_and_drain_batch(batch_cancel, join_set).await;
+                    abort_and_drain_batch(ctx.bridge.as_ref(), batch_cancel, join_set).await;
                     return BatchOutcome::Cancelled;
                 }
                 Err(err) => {
-                    batch_cancel.cancel();
+                    ctx.bridge.cancel_batch(batch_cancel);
                     drop(req.reply);
                     if !abort_and_drain_batch_on_failure(batch_cancel, join_set, ctx, turn_cancel)
                         .await
@@ -582,7 +638,7 @@ async fn drive_tool_batch(
                     }
                     Ok(false) => {
                         drop(completion);
-                        abort_and_drain_batch(batch_cancel, join_set).await;
+                        abort_and_drain_batch(ctx.bridge.as_ref(), batch_cancel, join_set).await;
                         return BatchOutcome::Cancelled;
                     }
                     Err(err) => {
@@ -601,8 +657,15 @@ async fn drive_tool_batch(
                     }
                 }
             }
+            BatchEvent::TaskFinished(Ok(SingleCallOutcome::PredecessorFailed)) => {
+                if turn_cancel.is_cancelled() {
+                    abort_and_drain_batch(ctx.bridge.as_ref(), batch_cancel, join_set).await;
+                    return BatchOutcome::Cancelled;
+                }
+                saw_predecessor_failed = true;
+            }
             BatchEvent::TaskFinished(Ok(SingleCallOutcome::Cancelled)) => {
-                abort_and_drain_batch(batch_cancel, join_set).await;
+                abort_and_drain_batch(ctx.bridge.as_ref(), batch_cancel, join_set).await;
                 return BatchOutcome::Cancelled;
             }
             BatchEvent::TaskFinished(Err(join_err)) => {
@@ -622,6 +685,13 @@ async fn drive_tool_batch(
         return BatchOutcome::Cancelled;
     }
 
+    if saw_predecessor_failed {
+        return BatchOutcome::Failed(EngineError::new(
+            ErrorCode::Internal,
+            "tool dependency aborted unexpectedly",
+        ));
+    }
+
     BatchOutcome::Completed
 }
 
@@ -637,7 +707,7 @@ pub(crate) async fn execute_tool_batch(
         mpsc::channel::<ApprovalPersistRequest>(calls.len().max(1));
     let mut prepare_set = JoinSet::new();
     let mut join_set = JoinSet::new();
-    let mut batch_guard = BatchCancelGuard::new(batch_cancel.clone());
+    let mut batch_guard = BatchCancelGuard::new(Arc::clone(&ctx.bridge), batch_cancel.clone());
 
     let outcome = catch_unwind_future(drive_tool_batch(
         calls,
@@ -658,7 +728,7 @@ pub(crate) async fn execute_tool_batch(
         }
         Ok(other) => other,
         Err(()) => {
-            abort_and_drain_prepare(&batch_cancel, &mut prepare_set).await;
+            abort_and_drain_prepare(ctx.bridge.as_ref(), &batch_cancel, &mut prepare_set).await;
             let not_cancelled =
                 abort_and_drain_batch_on_failure(&batch_cancel, &mut join_set, &ctx, &turn_cancel)
                     .await;
@@ -769,13 +839,16 @@ async fn prepare_single_call(
         .with_detail("reason", "read_only");
         return PrepareTaskOutcome::Prepared {
             index,
-            slot: PreparedSlot::EarlyCompleted(Box::new(completed_error_call(
-                &ctx,
-                prepared.call,
-                None,
-                ToolStatus::Denied,
-                err,
-            ))),
+            slot: PreparedSlot::ReadOnlyDenied {
+                locks: prepared.locks,
+                item: Box::new(completed_error_call(
+                    &ctx,
+                    prepared.call,
+                    None,
+                    ToolStatus::Denied,
+                    err,
+                )),
+            },
         };
     }
 
@@ -786,6 +859,24 @@ async fn prepare_single_call(
             prepared: Box::new(prepared),
         },
     }
+}
+
+async fn execute_read_only_denied(
+    mut item: Box<CompletedToolCall>,
+    mut gate: LockOrderGate,
+    ctx: Arc<ToolBatchContext>,
+) -> SingleCallOutcome {
+    if ctx.cancel.is_cancelled() {
+        return SingleCallOutcome::Cancelled;
+    }
+    match wait_for_predecessors(&mut gate.predecessors, &ctx.cancel).await {
+        PredecessorWait::Ready => {}
+        PredecessorWait::PredecessorFailed => return SingleCallOutcome::PredecessorFailed,
+        PredecessorWait::Cancelled => return SingleCallOutcome::Cancelled,
+    }
+    item.execution.created_at_ms = ctx.clock.now_ms();
+    item.completion = Some(gate.completion);
+    SingleCallOutcome::Completed(item)
 }
 
 async fn execute_prepared_call(
@@ -827,8 +918,12 @@ async fn execute_prepared_call(
                 }
             }
             ApprovalStep::Denied(audit) => {
-                if !wait_for_predecessors(&mut gate.predecessors, &ctx.cancel).await {
-                    return SingleCallOutcome::Cancelled;
+                match wait_for_predecessors(&mut gate.predecessors, &ctx.cancel).await {
+                    PredecessorWait::Ready => {}
+                    PredecessorWait::PredecessorFailed => {
+                        return SingleCallOutcome::PredecessorFailed;
+                    }
+                    PredecessorWait::Cancelled => return SingleCallOutcome::Cancelled,
                 }
                 let execution = build_denied_execution(
                     ctx.tool_ctx.turn_id,
@@ -846,8 +941,10 @@ async fn execute_prepared_call(
         }
     }
 
-    if !wait_for_predecessors(&mut gate.predecessors, &ctx.cancel).await {
-        return SingleCallOutcome::Cancelled;
+    match wait_for_predecessors(&mut gate.predecessors, &ctx.cancel).await {
+        PredecessorWait::Ready => {}
+        PredecessorWait::PredecessorFailed => return SingleCallOutcome::PredecessorFailed,
+        PredecessorWait::Cancelled => return SingleCallOutcome::Cancelled,
     }
 
     let guards = match ctx.locks.acquire_all(&prepared.locks, &ctx.cancel).await {
@@ -972,6 +1069,11 @@ async fn evaluate_approval(
             created_at_ms: ctx.clock.now_ms(),
         }),
         ApprovalDecision::Deny { reason, evidence } => {
+            let reason = if reason.trim().is_empty() {
+                "tool execution denied".to_string()
+            } else {
+                reason
+            };
             let audit = ApprovalAudit {
                 turn_id: ctx.tool_ctx.turn_id,
                 call_id: prepared.call.id.clone(),
@@ -1110,7 +1212,163 @@ fn map_tool_error_status(code: ErrorCode) -> ToolStatus {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
+
+    use mewmal_core::ports::ToolExecutionOutput;
+    use mewmal_core::{SessionId, ToolApprovalPreview};
+
+    use crate::config::NoopExecutionEnvironment;
+
     use super::*;
+
+    struct TestClock;
+
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+    }
+
+    struct RecordingBridge {
+        events: Mutex<Vec<EngineEvent>>,
+    }
+
+    impl RecordingBridge {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ToolRuntimeBridge for RecordingBridge {
+        fn emit_event(&self, event: EngineEvent, cancel: &CancellationToken) -> bool {
+            let mut events = self.events.lock().unwrap();
+            if cancel.is_cancelled() {
+                return false;
+            }
+            events.push(event);
+            true
+        }
+
+        fn cancel_batch(&self, cancel: &CancellationToken) {
+            let _events = self.events.lock().unwrap();
+            cancel.cancel();
+        }
+
+        async fn request_interaction(
+            &self,
+            _kind: InteractionKind,
+            _cancel: &CancellationToken,
+        ) -> Result<InteractionResponse> {
+            Err(EngineError::new(ErrorCode::Cancelled, "unused"))
+        }
+
+        async fn persist_approval_audit(&self, _audit: ApprovalAudit) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn persist_tool_outcome(
+            &self,
+            _audit: Option<ApprovalAudit>,
+            _execution: ToolExecution,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    struct AlwaysDenyTestPolicy;
+
+    #[async_trait]
+    impl ApprovalPolicy for AlwaysDenyTestPolicy {
+        fn name(&self) -> &str {
+            "deny-all"
+        }
+
+        async fn evaluate(
+            &self,
+            _ctx: &ApprovalContext,
+            _cancel: CancellationToken,
+        ) -> Result<ApprovalDecision> {
+            Ok(ApprovalDecision::Deny {
+                reason: "blocked".into(),
+                evidence: Map::new(),
+            })
+        }
+    }
+
+    struct CountingTestTool {
+        name: String,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for CountingTestTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.name.clone(),
+                description: "counting tool".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                strict: None,
+                read_only: false,
+            }
+        }
+
+        async fn prepare(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<PreparedToolCall> {
+            Ok(PreparedToolCall {
+                call: call.clone(),
+                preview: ToolApprovalPreview::default(),
+                locks: Vec::new(),
+                requires_approval: false,
+                read_only: false,
+                validated_input: serde_json::json!({}),
+            })
+        }
+
+        async fn execute(
+            &self,
+            _prepared: PreparedToolCall,
+            _ctx: &ToolContext,
+            _sink: &dyn ToolExecutionSink,
+            _cancel: CancellationToken,
+        ) -> Result<ToolExecutionOutput> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolExecutionOutput {
+                status: ToolStatus::Succeeded,
+                content: Vec::new(),
+                metadata: None,
+            })
+        }
+    }
+
+    fn test_batch_context(
+        bridge: Arc<dyn ToolRuntimeBridge>,
+        cancel: CancellationToken,
+    ) -> Arc<ToolBatchContext> {
+        let session_id = SessionId::new();
+        let turn_id = TurnId::new();
+        Arc::new(ToolBatchContext {
+            advertised_tools: HashMap::new(),
+            approval_policy: Arc::new(AlwaysDenyTestPolicy),
+            locks: Arc::new(ResourceLockTable::default()),
+            tool_ctx: ToolContext {
+                session_id,
+                turn_id,
+                cwd: PathBuf::from("/workspace"),
+                read_only: false,
+                env: Arc::new(NoopExecutionEnvironment),
+            },
+            project_instructions: Arc::from(""),
+            history_snapshot: Arc::from(Vec::<Record>::new()),
+            clock: Arc::new(TestClock),
+            bridge,
+            cancel,
+        })
+    }
 
     #[test]
     fn lock_order_gates_deduplicate_per_call_keys_and_build_diamond_dag() {
@@ -1130,5 +1388,146 @@ mod tests {
         assert_eq!(gates[2].predecessors.len(), 1);
         assert_eq!(gates[3].predecessors.len(), 1);
         assert_eq!(gates[4].predecessors.len(), 2);
+    }
+
+    #[test]
+    fn gate_futures_hold_denied_middle_and_successor_and_distinguish_closed_gate_from_cancel() {
+        let lock = ResourceLock::new("shared-x");
+        let l0 = [lock.clone()];
+        let l1 = [lock.clone()];
+        let l2 = [lock.clone()];
+        let mut gates = build_lock_order_gates(&[&l0, &l1, &l2]).into_iter();
+        let head_gate = gates.next().unwrap();
+        let mid_gate = gates.next().unwrap();
+        let tail_gate = gates.next().unwrap();
+
+        let bridge = Arc::new(RecordingBridge::new());
+        let cancel = CancellationToken::new();
+        let ctx = test_batch_context(bridge, cancel.clone());
+        let (approval_tx, _approval_rx) = mpsc::channel(4);
+
+        let mid_runs = Arc::new(AtomicUsize::new(0));
+        let tail_runs = Arc::new(AtomicUsize::new(0));
+        let mid_tool = Arc::new(CountingTestTool {
+            name: "mid".into(),
+            runs: Arc::clone(&mid_runs),
+        });
+        let tail_tool = Arc::new(CountingTestTool {
+            name: "tail".into(),
+            runs: Arc::clone(&tail_runs),
+        });
+        let mid_prepared = Box::new(PreparedToolCall {
+            call: ToolCall {
+                id: CallId::parse("mid-1").unwrap(),
+                name: "mid".into(),
+                arguments: serde_json::json!({}),
+                provider_state: None,
+            },
+            preview: ToolApprovalPreview::default(),
+            locks: vec![lock.clone()],
+            requires_approval: true,
+            read_only: false,
+            validated_input: serde_json::json!({}),
+        });
+        let tail_prepared = Box::new(PreparedToolCall {
+            call: ToolCall {
+                id: CallId::parse("tail-1").unwrap(),
+                name: "tail".into(),
+                arguments: serde_json::json!({}),
+                provider_state: None,
+            },
+            preview: ToolApprovalPreview::default(),
+            locks: vec![lock.clone()],
+            requires_approval: false,
+            read_only: false,
+            validated_input: serde_json::json!({}),
+        });
+
+        let mut mid_fut = Box::pin(execute_prepared_call(
+            mid_tool,
+            mid_prepared,
+            mid_gate,
+            Arc::clone(&ctx),
+            approval_tx.clone(),
+        ));
+        let mut tail_fut = Box::pin(execute_prepared_call(
+            tail_tool,
+            tail_prepared,
+            tail_gate,
+            Arc::clone(&ctx),
+            approval_tx,
+        ));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(mid_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(tail_fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(tail_runs.load(Ordering::SeqCst), 0);
+
+        head_gate.completion.complete();
+        let mid_completed = match mid_fut.as_mut().poll(&mut cx) {
+            Poll::Ready(SingleCallOutcome::Completed(item)) => item,
+            _ => panic!("expected denied middle call to complete after head"),
+        };
+        assert_eq!(mid_runs.load(Ordering::SeqCst), 0);
+        assert!(mid_completed.completion.is_some());
+        assert!(tail_fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(tail_runs.load(Ordering::SeqCst), 0);
+
+        mid_completed.completion.unwrap().complete();
+        assert!(matches!(
+            tail_fut.as_mut().poll(&mut cx),
+            Poll::Ready(SingleCallOutcome::Completed(_))
+        ));
+        assert_eq!(tail_runs.load(Ordering::SeqCst), 1);
+
+        let mut dropped_gates = build_lock_order_gates(&[&l0, &l1]).into_iter();
+        let dropped_head = dropped_gates.next().unwrap();
+        let mut dropped_succ = dropped_gates.next().unwrap();
+        drop(dropped_head.completion);
+        let mut wait_failed = Box::pin(wait_for_predecessors(
+            &mut dropped_succ.predecessors,
+            &cancel,
+        ));
+        assert!(matches!(
+            wait_failed.as_mut().poll(&mut cx),
+            Poll::Ready(PredecessorWait::PredecessorFailed)
+        ));
+
+        let mut cancelled_gates = build_lock_order_gates(&[&l0, &l1]).into_iter();
+        let _live_head = cancelled_gates.next().unwrap();
+        let mut cancelled_succ = cancelled_gates.next().unwrap();
+        let cancel2 = CancellationToken::new();
+        cancel2.cancel();
+        let mut wait_cancelled = Box::pin(wait_for_predecessors(
+            &mut cancelled_succ.predecessors,
+            &cancel2,
+        ));
+        assert!(matches!(
+            wait_cancelled.as_mut().poll(&mut cx),
+            Poll::Ready(PredecessorWait::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn emit_output_after_cancel_batch_is_blocked_under_shared_lock() {
+        let bridge = Arc::new(RecordingBridge::new());
+        let cancel = CancellationToken::new();
+        let sink = FencedToolExecutionSink {
+            turn_id: TurnId::new(),
+            bridge: Arc::clone(&bridge) as _,
+            cancel: cancel.clone(),
+        };
+        let call_id = CallId::parse("out-1").unwrap();
+
+        sink.emit_output(&call_id, "before".into());
+        bridge.cancel_batch(&cancel);
+        sink.emit_output(&call_id, "after".into());
+
+        let emitted = bridge.events.lock().unwrap();
+        assert_eq!(emitted.len(), 1);
+        match &emitted[0] {
+            EngineEvent::ToolOutput { output, .. } => assert_eq!(output, "before"),
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

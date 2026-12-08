@@ -636,6 +636,26 @@ impl SessionInner {
         true
     }
 
+    fn emit_fenced_with_cancel(
+        &self,
+        expected_generation: u64,
+        event: EngineEvent,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+        if cancel.is_cancelled() || !core.is_turn_active_uncancelled(expected_generation) {
+            return false;
+        }
+        core.events
+            .emit(Some(self.id), self.deps.clock.now_ms(), event);
+        true
+    }
+
+    fn cancel_batch_fenced(&self, cancel: &CancellationToken) {
+        let _core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+        cancel.cancel();
+    }
+
     fn finish_turn_if_active(
         &self,
         turn_id: TurnId,
