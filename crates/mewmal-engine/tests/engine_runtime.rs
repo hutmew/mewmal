@@ -5705,6 +5705,10 @@ fn approval_policy_evaluation_error_preserves_code_retryable_and_details_in_audi
             .expect("approval audit recorded");
         assert!(!audit.approved);
         assert_eq!(audit.policy_name, "jev-policy");
+        assert_eq!(
+            audit.reason.as_deref(),
+            Some("approval policy evaluation failed")
+        );
         let eval_err = audit
             .evidence
             .get("evaluation_error")
@@ -5715,6 +5719,10 @@ fn approval_policy_evaluation_error_preserves_code_retryable_and_details_in_audi
             Some(&serde_json::to_value(ErrorCode::ProviderUnavailable).unwrap())
         );
         assert_eq!(eval_err.get("retryable"), Some(&json!(true)));
+        assert_eq!(
+            eval_err.get("message"),
+            Some(&json!("evaluator unreachable"))
+        );
         assert_eq!(
             eval_err.get("details"),
             Some(&json!({"endpoint": "jev-local"}))
@@ -5730,13 +5738,12 @@ fn approval_policy_evaluation_error_preserves_code_retryable_and_details_in_audi
             .expect("denied tool execution recorded");
         assert_eq!(tool_exec.result.status, ToolStatus::Denied);
         assert_eq!(
-            tool_exec
-                .result
-                .metadata
-                .as_ref()
-                .and_then(|m| m.pointer("/evidence/evaluation_error/retryable")),
-            Some(&json!(true))
+            tool_exec.result.content,
+            vec![ContentPart::Text {
+                text: "approval policy evaluation failed".into(),
+            }]
         );
+        assert_eq!(tool_exec.result.metadata, None);
     });
 }
 

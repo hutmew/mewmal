@@ -14,13 +14,14 @@ use mewmal_core::{
         ToolOutputSink, ToolProvider,
     },
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Clock;
 use crate::locks::ResourceLockTable;
+use crate::projection;
 use crate::race_cancel;
 
 #[async_trait]
@@ -53,8 +54,8 @@ pub(crate) struct ToolBatchContext {
     pub approval_policy: Arc<dyn ApprovalPolicy>,
     pub locks: Arc<ResourceLockTable>,
     pub tool_ctx: ToolContext,
-    pub project_instructions: String,
-    pub history_snapshot: Vec<Record>,
+    pub project_instructions: Arc<str>,
+    pub history_snapshot: Arc<[Record]>,
     pub clock: Arc<dyn Clock>,
     pub bridge: Arc<dyn ToolRuntimeBridge>,
     pub cancel: CancellationToken,
@@ -495,12 +496,11 @@ async fn execute_single_call(
                     return SingleCallOutcome::Cancelled;
                 }
             }
-            ApprovalStep::Denied { audit, reason } => {
+            ApprovalStep::Denied(audit) => {
                 let execution = build_denied_execution(
                     ctx.tool_ctx.turn_id,
                     prepared.call,
-                    reason,
-                    &audit.evidence,
+                    &audit,
                     ctx.clock.now_ms(),
                 );
                 return SingleCallOutcome::Completed(Box::new(CompletedToolCall {
@@ -563,10 +563,7 @@ async fn execute_single_call(
 
 enum ApprovalStep {
     Approved(ApprovalAudit),
-    Denied {
-        audit: ApprovalAudit,
-        reason: String,
-    },
+    Denied(ApprovalAudit),
     Cancelled,
 }
 
@@ -578,8 +575,8 @@ async fn evaluate_approval(
         session_id: ctx.tool_ctx.session_id,
         turn_id: ctx.tool_ctx.turn_id,
         prepared: prepared.clone(),
-        project_instructions: ctx.project_instructions.clone(),
-        history: ctx.history_snapshot.clone(),
+        project_instructions: Arc::clone(&ctx.project_instructions),
+        history: Arc::clone(&ctx.history_snapshot),
     };
 
     let decision = match race_cancel(
@@ -595,12 +592,12 @@ async fn evaluate_approval(
             if ctx.cancel.is_cancelled() {
                 return ApprovalStep::Cancelled;
             }
-            let reason = err.message;
             let mut evaluation_error = Map::new();
             if let Ok(code) = serde_json::to_value(err.code) {
                 evaluation_error.insert("code".into(), code);
             }
             evaluation_error.insert("retryable".into(), Value::Bool(err.retryable));
+            evaluation_error.insert("message".into(), Value::String(err.message));
             if !err.details.is_empty() {
                 evaluation_error.insert("details".into(), Value::Object(err.details));
             }
@@ -612,11 +609,11 @@ async fn evaluate_approval(
                 tool_name: prepared.call.name.clone(),
                 policy_name: ctx.approval_policy.name().to_string(),
                 approved: false,
-                reason: Some(reason.clone()),
+                reason: Some("approval policy evaluation failed".into()),
                 evidence,
                 created_at_ms: ctx.clock.now_ms(),
             };
-            return ApprovalStep::Denied { audit, reason };
+            return ApprovalStep::Denied(audit);
         }
     };
 
@@ -638,11 +635,11 @@ async fn evaluate_approval(
                 tool_name: prepared.call.name.clone(),
                 policy_name: ctx.approval_policy.name().to_string(),
                 approved: false,
-                reason: Some(reason.clone()),
+                reason: Some(reason),
                 evidence,
                 created_at_ms: ctx.clock.now_ms(),
             };
-            ApprovalStep::Denied { audit, reason }
+            ApprovalStep::Denied(audit)
         }
         ApprovalDecision::AskInteraction => {
             let response = match ctx
@@ -674,9 +671,6 @@ async fn evaluate_approval(
                     })
                 }
                 InteractionResponse::ToolApproval(ToolApprovalDecision::Deny { reason }) => {
-                    let message = reason
-                        .clone()
-                        .unwrap_or_else(|| "tool execution denied by user".to_string());
                     let audit = ApprovalAudit {
                         turn_id: ctx.tool_ctx.turn_id,
                         call_id: prepared.call.id.clone(),
@@ -687,24 +681,20 @@ async fn evaluate_approval(
                         evidence: Map::new(),
                         created_at_ms: ctx.clock.now_ms(),
                     };
-                    ApprovalStep::Denied {
-                        audit,
-                        reason: message,
-                    }
+                    ApprovalStep::Denied(audit)
                 }
                 _ => {
-                    let reason = "unexpected interaction response kind".to_string();
                     let audit = ApprovalAudit {
                         turn_id: ctx.tool_ctx.turn_id,
                         call_id: prepared.call.id.clone(),
                         tool_name: prepared.call.name.clone(),
                         policy_name: "interaction".to_string(),
                         approved: false,
-                        reason: Some(reason.clone()),
+                        reason: Some("unexpected interaction response kind".into()),
                         evidence: Map::new(),
                         created_at_ms: ctx.clock.now_ms(),
                     };
-                    ApprovalStep::Denied { audit, reason }
+                    ApprovalStep::Denied(audit)
                 }
             }
         }
@@ -737,25 +727,14 @@ fn completed_error(
 fn build_denied_execution(
     turn_id: TurnId,
     call: ToolCall,
-    reason: String,
-    evidence: &Map<String, Value>,
+    audit: &ApprovalAudit,
     created_at_ms: u64,
 ) -> ToolExecution {
-    let metadata = if evidence.is_empty() {
-        Some(json!({ "reason": reason }))
-    } else {
-        Some(json!({ "reason": reason, "evidence": evidence }))
-    };
+    let result = projection::build_denied_tool_result(&call, audit);
     ToolExecution {
         turn_id,
-        result: ToolResult {
-            call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            status: ToolStatus::Denied,
-            content: vec![ContentPart::Text { text: reason }],
-            metadata,
-        },
         call,
+        result,
         created_at_ms,
     }
 }

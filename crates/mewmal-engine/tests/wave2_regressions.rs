@@ -8,18 +8,25 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mewmal_core::{
-    ApiFormat, AssistantPart, ConnectionId, CreateSessionRequest, EngineError, ErrorCode, ModelId,
-    Record, RequestOptions, ResponseStatus, Result, SessionConfig, SessionHeader, SessionId,
-    SessionMetadata, ShellCommandRequest, TurnFinishReason, TurnInput,
+    ApiFormat, AssistantPart, CallId, ConnectionId, ContentPart, CreateSessionRequest, EngineError,
+    EngineEvent, ErrorCode, InteractionKind, InteractionResponse, ModelId, Record, RequestOptions,
+    ResponseStatus, Result, SessionConfig, SessionHeader, SessionId, SessionMetadata,
+    ShellCommandRequest, ToolApprovalDecision, ToolApprovalPreview, ToolCall, ToolStatus,
+    TurnFinishReason, TurnInput,
     ports::{
-        ApiAdapter, BoxOutputStream, CommandHandle, CommandRunner, CommandSpec, DirEntry, Engine,
-        ExecExitStatus, ExecutionEnvironment, FileMetadata, FileSystem, GenerationOutcome,
-        GenerationSink, InstructionEntry, InstructionProvider, InstructionScope, PreparedRequest,
-        ReplacementResult, SessionFilter, SessionStore, SessionSummary, SessionWriter,
+        ApiAdapter, ApprovalContext, ApprovalDecision, ApprovalPolicy, BoxOutputStream,
+        CommandHandle, CommandRunner, CommandSpec, CompactionInput, CompactionPlan,
+        CompactionResult, CompactionStrategy, DirEntry, Engine, ExecExitStatus,
+        ExecutionEnvironment, FileMetadata, FileSystem, GenerationOutcome, GenerationSink,
+        InputPart, InstructionEntry, InstructionProvider, InstructionScope, PreparedRequest,
+        PreparedToolCall, ReplacementResult, SessionFilter, SessionStore, SessionSummary,
+        SessionWriter, Tool, ToolContext, ToolDefinition, ToolExecutionOutput, ToolOutputSink,
+        ToolProvider,
     },
 };
 use mewmal_engine::{Clock, ConnectionProfile, EngineBuilder};
-use tokio::sync::oneshot;
+use serde_json::{Map, json};
+use tokio::sync::{Barrier, oneshot};
 use tokio_util::sync::CancellationToken;
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -79,6 +86,7 @@ struct ExclusiveLockStore {
     fail_delete: Arc<AtomicBool>,
     fail_flush: Arc<AtomicBool>,
     panic_flush: Arc<AtomicBool>,
+    fail_tool_append: Arc<AtomicBool>,
     create_gate_entered: Arc<Mutex<Option<oneshot::Sender<SessionId>>>>,
     create_gate_release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     delete_attempted: Arc<Mutex<Option<oneshot::Sender<()>>>>,
@@ -97,6 +105,7 @@ impl Default for ExclusiveLockStore {
             fail_delete: Arc::new(AtomicBool::new(false)),
             fail_flush: Arc::new(AtomicBool::new(false)),
             panic_flush: Arc::new(AtomicBool::new(false)),
+            fail_tool_append: Arc::new(AtomicBool::new(false)),
             create_gate_entered: Arc::new(Mutex::new(None)),
             create_gate_release: Arc::new(Mutex::new(None)),
             delete_attempted: Arc::new(Mutex::new(None)),
@@ -112,6 +121,7 @@ struct ExclusiveLockWriter {
     metadata_calls: Arc<AtomicUsize>,
     fail_flush: Arc<AtomicBool>,
     panic_flush: Arc<AtomicBool>,
+    fail_tool_append: Arc<AtomicBool>,
     header: SessionHeader,
     metadata: SessionMetadata,
     records: Vec<Record>,
@@ -140,6 +150,12 @@ impl SessionWriter for ExclusiveLockWriter {
 
     async fn append(&mut self, record: Record) -> Result<()> {
         self.append_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_tool_append.load(Ordering::SeqCst) && matches!(record, Record::Tool(_)) {
+            return Err(EngineError::new(
+                ErrorCode::StorageFailure,
+                "simulated tool append failure",
+            ));
+        }
         self.records.push(record.clone());
         if let Some(entry) = self.sessions.lock().unwrap().get_mut(&self.header.id) {
             entry.records.push(record);
@@ -237,6 +253,7 @@ impl SessionStore for ExclusiveLockStore {
             metadata_calls: Arc::clone(&self.metadata_calls),
             fail_flush: Arc::clone(&self.fail_flush),
             panic_flush: Arc::clone(&self.panic_flush),
+            fail_tool_append: Arc::clone(&self.fail_tool_append),
             header,
             metadata,
             records,
@@ -268,6 +285,7 @@ impl SessionStore for ExclusiveLockStore {
             metadata_calls: Arc::clone(&self.metadata_calls),
             fail_flush: Arc::clone(&self.fail_flush),
             panic_flush: Arc::clone(&self.panic_flush),
+            fail_tool_append: Arc::clone(&self.fail_tool_append),
             header: entry.header,
             metadata: entry.metadata,
             records: entry.records,
@@ -346,13 +364,19 @@ impl InstructionProvider for StaticInstructionProvider {
 
 struct RecordingApiAdapter {
     responses: Mutex<VecDeque<Result<GenerationOutcome>>>,
+    requests: Mutex<Vec<PreparedRequest>>,
 }
 
 impl RecordingApiAdapter {
     fn new(responses: Vec<Result<GenerationOutcome>>) -> Self {
         Self {
             responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
         }
+    }
+
+    fn take_requests(&self) -> Vec<PreparedRequest> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
     }
 }
 
@@ -364,10 +388,11 @@ impl ApiAdapter for RecordingApiAdapter {
 
     async fn generate(
         &self,
-        _request: &PreparedRequest,
+        request: &PreparedRequest,
         _sink: &dyn GenerationSink,
         _cancel: CancellationToken,
     ) -> Result<GenerationOutcome> {
+        self.requests.lock().unwrap().push(request.clone());
         self.responses
             .lock()
             .unwrap()
@@ -736,5 +761,671 @@ fn bug19_close_session_drops_writer_and_releases_lock_while_handle_is_still_held
         drop(resumed);
         drop(resumed_after_err);
         drop(forked);
+    });
+}
+
+struct SimpleApprovalTool {
+    name: String,
+    requires_approval: bool,
+}
+
+#[async_trait]
+impl Tool for SimpleApprovalTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name.clone(),
+            description: "test tool".into(),
+            parameters: json!({"type": "object"}),
+            strict: None,
+            read_only: false,
+        }
+    }
+
+    async fn prepare(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<PreparedToolCall> {
+        Ok(PreparedToolCall {
+            call: call.clone(),
+            read_only: false,
+            requires_approval: self.requires_approval,
+            preview: ToolApprovalPreview::default(),
+            locks: Vec::new(),
+            validated_input: call.arguments.clone(),
+        })
+    }
+
+    async fn execute(
+        &self,
+        _prepared: PreparedToolCall,
+        _ctx: &ToolContext,
+        _sink: &dyn ToolOutputSink,
+        _cancel: CancellationToken,
+    ) -> Result<ToolExecutionOutput> {
+        Ok(ToolExecutionOutput {
+            status: ToolStatus::Succeeded,
+            content: vec![ContentPart::Text { text: "ok".into() }],
+            metadata: None,
+        })
+    }
+}
+
+struct StaticToolProvider {
+    tools: Vec<Arc<dyn Tool>>,
+}
+
+#[async_trait]
+impl ToolProvider for StaticToolProvider {
+    fn name(&self) -> &str {
+        "wave2-provider"
+    }
+
+    async fn definitions(&self, _ctx: &ToolContext) -> Result<Vec<ToolDefinition>> {
+        Ok(self.tools.iter().map(|t| t.definition()).collect())
+    }
+
+    async fn instructions(&self, _ctx: &ToolContext) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn resolve(&self, tool_name: &str, _ctx: &ToolContext) -> Result<Option<Arc<dyn Tool>>> {
+        Ok(self
+            .tools
+            .iter()
+            .find(|t| t.definition().name == tool_name)
+            .cloned())
+    }
+}
+
+#[test]
+fn sec2_approval_context_shares_single_history_and_instructions_allocation_across_batch() {
+    block_on(async {
+        const BATCH_SIZE: usize = 16;
+
+        struct PointerCheckingPolicy {
+            barrier: Arc<Barrier>,
+            observed_history_ptrs: Mutex<Vec<usize>>,
+            observed_instr_ptrs: Mutex<Vec<usize>>,
+            observed_history_lens: Mutex<Vec<usize>>,
+        }
+
+        #[async_trait]
+        impl ApprovalPolicy for PointerCheckingPolicy {
+            fn name(&self) -> &str {
+                "ptr-check"
+            }
+
+            async fn evaluate(
+                &self,
+                ctx: &ApprovalContext,
+                _cancel: CancellationToken,
+            ) -> Result<ApprovalDecision> {
+                self.observed_history_ptrs
+                    .lock()
+                    .unwrap()
+                    .push(ctx.history.as_ptr() as usize);
+                self.observed_instr_ptrs
+                    .lock()
+                    .unwrap()
+                    .push(ctx.project_instructions.as_ptr() as usize);
+                self.observed_history_lens
+                    .lock()
+                    .unwrap()
+                    .push(ctx.history.len());
+                self.barrier.wait().await;
+                Ok(ApprovalDecision::Allow {
+                    reason: None,
+                    evidence: Map::new(),
+                })
+            }
+        }
+
+        let store = Arc::new(ExclusiveLockStore::default());
+        let calls: Vec<AssistantPart> = (0..BATCH_SIZE)
+            .map(|i| {
+                AssistantPart::ToolCall(ToolCall {
+                    id: CallId::parse(format!("call-{i}")).unwrap(),
+                    name: "guarded".into(),
+                    arguments: json!({"idx": i}),
+                    provider_state: None,
+                })
+            })
+            .collect();
+        let adapter = Arc::new(RecordingApiAdapter::new(vec![
+            Ok(GenerationOutcome {
+                parts: calls,
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "all approved".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+        ]));
+        let policy = Arc::new(PointerCheckingPolicy {
+            barrier: Arc::new(Barrier::new(BATCH_SIZE)),
+            observed_history_ptrs: Mutex::new(Vec::new()),
+            observed_instr_ptrs: Mutex::new(Vec::new()),
+            observed_history_lens: Mutex::new(Vec::new()),
+        });
+        let tool = Arc::new(SimpleApprovalTool {
+            name: "guarded".into(),
+            requires_approval: true,
+        });
+
+        let engine = EngineBuilder::new(store)
+            .with_clock(Arc::new(StepClock::new(1_000)))
+            .with_connection(sample_connection("conn-a"))
+            .with_api_adapter(adapter)
+            .with_instruction_provider(Arc::new(StaticInstructionProvider(PathBuf::from(
+                "/workspace",
+            ))))
+            .with_tool_provider(Arc::new(StaticToolProvider { tools: vec![tool] }))
+            .with_approval_policy(Arc::clone(&policy) as _)
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let turn_id = session
+            .submit_turn(TurnInput::text("run 16"))
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_turn_finished(&session, turn_id).await,
+            TurnFinishReason::Completed
+        );
+
+        let history_ptrs: HashSet<usize> = policy
+            .observed_history_ptrs
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        let instr_ptrs: HashSet<usize> = policy
+            .observed_instr_ptrs
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(
+            policy.observed_history_ptrs.lock().unwrap().len(),
+            BATCH_SIZE
+        );
+        assert_eq!(history_ptrs.len(), 1);
+        assert_eq!(instr_ptrs.len(), 1);
+        assert!(
+            policy
+                .observed_history_lens
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&len| len >= 3)
+        );
+    });
+}
+
+#[test]
+fn sec1_denial_isolates_policy_evidence_and_eval_error_from_model_fork_and_compaction() {
+    block_on(async {
+        struct MixedDenyPolicy;
+
+        #[async_trait]
+        impl ApprovalPolicy for MixedDenyPolicy {
+            fn name(&self) -> &str {
+                "strict-policy"
+            }
+
+            async fn evaluate(
+                &self,
+                ctx: &ApprovalContext,
+                _cancel: CancellationToken,
+            ) -> Result<ApprovalDecision> {
+                match ctx.prepared.call.id.as_str() {
+                    "call-policy-deny" => {
+                        let mut evidence = Map::new();
+                        evidence.insert("rule_id".into(), json!("secret-internal-rule"));
+                        evidence.insert("internal_host".into(), json!("10.0.0.9"));
+                        Ok(ApprovalDecision::Deny {
+                            reason: "blocked by policy".into(),
+                            evidence,
+                        })
+                    }
+                    "call-blank-deny" => Ok(ApprovalDecision::Deny {
+                        reason: "   ".into(),
+                        evidence: Map::new(),
+                    }),
+                    _ => Err(EngineError::new(
+                        ErrorCode::ProviderUnavailable,
+                        "http://10.0.0.5:8080/jev connection refused",
+                    )
+                    .retryable(true)
+                    .with_detail("endpoint", "jev-internal")),
+                }
+            }
+        }
+
+        struct CapturingCompactionStrategy {
+            armed: AtomicBool,
+            captured_records: Mutex<Vec<Record>>,
+        }
+
+        #[async_trait]
+        impl CompactionStrategy for CapturingCompactionStrategy {
+            fn name(&self) -> &str {
+                "capture"
+            }
+
+            fn plan(
+                &self,
+                records: &[Record],
+                _estimated_tokens: u64,
+                _context_limit: Option<u64>,
+            ) -> CompactionPlan {
+                if !self.armed.load(Ordering::SeqCst) {
+                    return CompactionPlan::None;
+                }
+                CompactionPlan::CompactNow {
+                    boundary: mewmal_core::CompactionBoundary {
+                        covered_record_count: records.len(),
+                        fingerprint: Some("fp-sec1".into()),
+                    },
+                }
+            }
+
+            async fn compact(
+                &self,
+                input: CompactionInput,
+                _cancel: CancellationToken,
+            ) -> Result<CompactionResult> {
+                *self.captured_records.lock().unwrap() = input.records;
+                Ok(CompactionResult {
+                    boundary: input.boundary,
+                    summary: "compacted summary".into(),
+                    usage: None,
+                    wait_duration_ms: 0,
+                    completed_in_background: false,
+                })
+            }
+        }
+
+        let store = Arc::new(ExclusiveLockStore::default());
+        let adapter = Arc::new(RecordingApiAdapter::new(vec![
+            Ok(GenerationOutcome {
+                parts: vec![
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("call-policy-deny").unwrap(),
+                        name: "guarded".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("call-blank-deny").unwrap(),
+                        name: "guarded".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                    AssistantPart::ToolCall(ToolCall {
+                        id: CallId::parse("call-eval-err").unwrap(),
+                        name: "guarded".into(),
+                        arguments: json!({}),
+                        provider_state: None,
+                    }),
+                ],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "acknowledged".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "child reply".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+        ]));
+        let compaction = Arc::new(CapturingCompactionStrategy {
+            armed: AtomicBool::new(false),
+            captured_records: Mutex::new(Vec::new()),
+        });
+        let tool = Arc::new(SimpleApprovalTool {
+            name: "guarded".into(),
+            requires_approval: true,
+        });
+
+        let engine = EngineBuilder::new(store)
+            .with_clock(Arc::new(StepClock::new(1_000)))
+            .with_connection(sample_connection("conn-a"))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(StaticToolProvider { tools: vec![tool] }))
+            .with_approval_policy(Arc::new(MixedDenyPolicy))
+            .with_compaction_strategy(Arc::clone(&compaction) as _)
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let turn_id = session
+            .submit_turn(TurnInput::text("deny all"))
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_turn_finished(&session, turn_id).await,
+            TurnFinishReason::Completed
+        );
+
+        let snap = session.snapshot().await.unwrap();
+        let eval_audit = snap
+            .records
+            .iter()
+            .find_map(|r| match r {
+                Record::Approval(a) if a.call_id.as_str() == "call-eval-err" => Some(a),
+                _ => None,
+            })
+            .expect("eval error audit present");
+        assert_eq!(
+            eval_audit.reason.as_deref(),
+            Some("approval policy evaluation failed")
+        );
+        assert_eq!(
+            eval_audit.evidence["evaluation_error"]["message"],
+            json!("http://10.0.0.5:8080/jev connection refused")
+        );
+        assert_eq!(
+            eval_audit.evidence["evaluation_error"]["details"],
+            json!({"endpoint": "jev-internal"})
+        );
+
+        let requests = adapter.take_requests();
+        assert_eq!(requests.len(), 2);
+        let second_req_json = serde_json::to_string(&requests[1].messages).unwrap();
+        assert!(!second_req_json.contains("secret-internal-rule"));
+        assert!(!second_req_json.contains("10.0.0.9"));
+        assert!(!second_req_json.contains("10.0.0.5"));
+        assert!(!second_req_json.contains("jev-internal"));
+
+        let tool_results: Vec<_> = requests[1]
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                InputPart::ToolResult(tr) => Some(tr),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_results.len(), 3);
+        for tr in &tool_results {
+            assert_eq!(tr.status, ToolStatus::Denied);
+            assert_eq!(tr.metadata, None);
+        }
+        assert_eq!(
+            tool_results[0].content,
+            vec![ContentPart::Text {
+                text: "blocked by policy".into(),
+            }]
+        );
+        assert_eq!(
+            tool_results[1].content,
+            vec![ContentPart::Text {
+                text: "tool execution denied".into(),
+            }]
+        );
+        assert_eq!(
+            tool_results[2].content,
+            vec![ContentPart::Text {
+                text: "approval policy evaluation failed".into(),
+            }]
+        );
+
+        let child = engine
+            .fork_session(session.id(), None, SessionConfig::default())
+            .await
+            .unwrap();
+        let child_turn = child
+            .submit_turn(TurnInput::text("follow up"))
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_turn_finished(&child, child_turn).await,
+            TurnFinishReason::Completed
+        );
+        let child_reqs = adapter.take_requests();
+        let child_req_json = serde_json::to_string(&child_reqs[0].messages).unwrap();
+        assert!(!child_req_json.contains("secret-internal-rule"));
+        assert!(!child_req_json.contains("10.0.0.5"));
+        assert!(!child_req_json.contains("jev-internal"));
+
+        compaction.armed.store(true, Ordering::SeqCst);
+        session.compact().await.unwrap();
+        let captured = compaction.captured_records.lock().unwrap();
+        assert!(captured.iter().any(|r| matches!(r, Record::Tool(_))));
+        let compact_json = serde_json::to_string(&*captured).unwrap();
+        assert!(!compact_json.contains("secret-internal-rule"));
+        assert!(!compact_json.contains("10.0.0.5"));
+        assert!(!compact_json.contains("jev-internal"));
+    });
+}
+
+#[test]
+fn sec1_normal_and_orphan_and_fork_user_denial_with_blank_reason_match_exactly() {
+    block_on(async {
+        let store = Arc::new(ExclusiveLockStore::default());
+        let adapter = Arc::new(RecordingApiAdapter::new(vec![
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(ToolCall {
+                    id: CallId::parse("call-live-deny").unwrap(),
+                    name: "guarded".into(),
+                    arguments: json!({}),
+                    provider_state: None,
+                })],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "live ok".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::ToolCall(ToolCall {
+                    id: CallId::parse("call-orphan-deny").unwrap(),
+                    name: "guarded".into(),
+                    arguments: json!({}),
+                    provider_state: None,
+                })],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+            Ok(GenerationOutcome {
+                parts: vec![AssistantPart::Text {
+                    text: "after orphan".into(),
+                    provider_state: None,
+                }],
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+            }),
+        ]));
+        let tool = Arc::new(SimpleApprovalTool {
+            name: "guarded".into(),
+            requires_approval: true,
+        });
+
+        let engine = EngineBuilder::new(Arc::clone(&store) as _)
+            .with_clock(Arc::new(StepClock::new(1_000)))
+            .with_connection(sample_connection("conn-a"))
+            .with_api_adapter(Arc::clone(&adapter) as _)
+            .with_tool_provider(Arc::new(StaticToolProvider { tools: vec![tool] }))
+            .build()
+            .unwrap();
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                cwd: PathBuf::from("/workspace"),
+                config: SessionConfig {
+                    selection: Some(sample_selection("conn-a", "model-a")),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut stream = session.subscribe(None).await.unwrap();
+        let turn1 = session
+            .submit_turn(TurnInput::text("turn 1"))
+            .await
+            .unwrap();
+        loop {
+            let env = next_event(&mut stream).await.unwrap();
+            if let EngineEvent::InteractionRequested { request } = env.event
+                && matches!(request.kind, InteractionKind::ToolApproval { .. })
+            {
+                session
+                    .reply_interaction(
+                        request.id,
+                        InteractionResponse::ToolApproval(ToolApprovalDecision::Deny {
+                            reason: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        assert_eq!(
+            wait_turn_finished(&session, turn1).await,
+            TurnFinishReason::Completed
+        );
+
+        store.fail_tool_append.store(true, Ordering::SeqCst);
+        let turn2 = session
+            .submit_turn(TurnInput::text("turn 2"))
+            .await
+            .unwrap();
+        loop {
+            let env = next_event(&mut stream).await.unwrap();
+            if let EngineEvent::InteractionRequested { request } = env.event
+                && matches!(request.kind, InteractionKind::ToolApproval { .. })
+            {
+                session
+                    .reply_interaction(
+                        request.id,
+                        InteractionResponse::ToolApproval(ToolApprovalDecision::Deny {
+                            reason: Some("   ".into()),
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        assert_eq!(
+            wait_turn_finished(&session, turn2).await,
+            TurnFinishReason::Failed
+        );
+
+        store.fail_tool_append.store(false, Ordering::SeqCst);
+        let turn3 = session
+            .submit_turn(TurnInput::text("turn 3"))
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_turn_finished(&session, turn3).await,
+            TurnFinishReason::Completed
+        );
+
+        let requests = adapter.take_requests();
+        let final_tool_results: Vec<_> = requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                InputPart::ToolResult(tr) => Some(tr),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(final_tool_results.len(), 2);
+        assert_eq!(final_tool_results[0].call_id.as_str(), "call-live-deny");
+        assert_eq!(final_tool_results[1].call_id.as_str(), "call-orphan-deny");
+        assert_eq!(final_tool_results[0].status, ToolStatus::Denied);
+        assert_eq!(final_tool_results[1].status, ToolStatus::Denied);
+        assert_eq!(final_tool_results[0].metadata, None);
+        assert_eq!(final_tool_results[1].metadata, None);
+        assert_eq!(
+            final_tool_results[0].content,
+            vec![ContentPart::Text {
+                text: "tool execution denied by user".into(),
+            }]
+        );
+        assert_eq!(final_tool_results[1].content, final_tool_results[0].content);
+
+        let child = engine
+            .fork_session(session.id(), None, SessionConfig::default())
+            .await
+            .unwrap();
+        let child_snap = child.snapshot().await.unwrap();
+        let forked_tools: Vec<_> = child_snap
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Tool(t) => Some(&t.result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forked_tools.len(), 2);
+        assert_eq!(forked_tools[0].metadata, None);
+        assert_eq!(forked_tools[1].metadata, None);
+        assert_eq!(forked_tools[0].content, forked_tools[1].content);
     });
 }

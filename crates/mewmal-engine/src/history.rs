@@ -2,11 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use mewmal_core::{
-    ApprovalAudit, AssistantPart, CallId, CompactionBoundary, ConnectionId, ContentPart,
-    EngineError, ErrorCode, ModelCost, ModelId, ModelSelection, Record, ResponseStatus, Result,
-    RewindRecord, RewindTarget, SelectionChange, SelectionPatch, SessionConfig,
-    SessionConfigChange, ToolCall, ToolExecution, ToolResult, ToolStatus, TurnId, Usage,
-    UsageArchive, ports::CompactionResult, record::InstructionDiscovery,
+    ApprovalAudit, AssistantPart, CallId, CompactionBoundary, ConnectionId, EngineError, ErrorCode,
+    ModelCost, ModelId, ModelSelection, Record, ResponseStatus, Result, RewindRecord, RewindTarget,
+    SelectionChange, SelectionPatch, SessionConfig, SessionConfigChange, ToolCall, ToolExecution,
+    TurnId, Usage, UsageArchive, ports::CompactionResult, record::InstructionDiscovery,
 };
 
 use crate::projection;
@@ -576,7 +575,6 @@ fn materialize_orphan_denied_tool_records(
                 continue;
             }
             let call = expected_calls[call_id];
-            let reason = projection::denied_approval_reason(audit);
             materialized.insert(
                 slot_idx,
                 (
@@ -584,15 +582,7 @@ fn materialize_orphan_denied_tool_records(
                     Record::Tool(ToolExecution {
                         turn_id: assistant.turn_id,
                         call: call.clone(),
-                        result: ToolResult {
-                            call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            status: ToolStatus::Denied,
-                            content: vec![ContentPart::Text {
-                                text: reason.to_string(),
-                            }],
-                            metadata: None,
-                        },
+                        result: projection::build_denied_tool_result(call, audit),
                         created_at_ms: audit.created_at_ms,
                     }),
                 ),

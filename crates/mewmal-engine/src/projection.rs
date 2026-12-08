@@ -26,7 +26,23 @@ pub(crate) fn denied_approval_reason(audit: &ApprovalAudit) -> &str {
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .unwrap_or("tool execution denied")
+        .unwrap_or(if audit.policy_name == "interaction" {
+            "tool execution denied by user"
+        } else {
+            "tool execution denied"
+        })
+}
+
+pub(crate) fn build_denied_tool_result(call: &ToolCall, audit: &ApprovalAudit) -> ToolResult {
+    ToolResult {
+        call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        status: ToolStatus::Denied,
+        content: vec![ContentPart::Text {
+            text: denied_approval_reason(audit).to_string(),
+        }],
+        metadata: None,
+    }
 }
 
 pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
@@ -144,16 +160,8 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                         if let Some(actual) = matched.get(&call.id) {
                             result_parts.push(InputPart::ToolResult((*actual).clone()));
                         } else if let Some(audit) = denied_approvals.get(&call.id) {
-                            let reason = denied_approval_reason(audit);
-                            result_parts.push(InputPart::ToolResult(ToolResult {
-                                call_id: call.id.clone(),
-                                tool_name: call.name.clone(),
-                                status: ToolStatus::Denied,
-                                content: vec![ContentPart::Text {
-                                    text: reason.to_string(),
-                                }],
-                                metadata: None,
-                            }));
+                            result_parts
+                                .push(InputPart::ToolResult(build_denied_tool_result(call, audit)));
                         } else {
                             result_parts.push(InputPart::ToolResult(ToolResult {
                                 call_id: call.id.clone(),
