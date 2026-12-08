@@ -26,6 +26,28 @@ pub(crate) fn current_observer_context() -> Option<(SessionId, u64)> {
     OBSERVER_CONTEXT.try_with(|ctx| *ctx).ok()
 }
 
+async fn notify_observer_isolated(observer: &Arc<dyn SessionObserver>, envelope: &EventEnvelope) {
+    let Ok(mut fut) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.on_event(envelope)))
+    else {
+        return;
+    };
+    let _ = std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(())) | Err(_) => Poll::Ready(()),
+        }
+    })
+    .await;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(fut)));
+}
+
+async fn dispatch_to_observers(observers: &[Arc<dyn SessionObserver>], envelope: &EventEnvelope) {
+    for observer in observers {
+        notify_observer_isolated(observer, envelope).await;
+    }
+}
+
 pub(crate) struct EventHub {
     next_seq: u64,
     capacity: usize,
@@ -53,9 +75,7 @@ impl EventHub {
                 (session_id, instance_id),
                 async move {
                     while let Some(envelope) = rx.recv().await {
-                        for observer in &observers {
-                            observer.on_event(&envelope).await;
-                        }
+                        dispatch_to_observers(&observers, &envelope).await;
                     }
                 },
             ));
@@ -107,9 +127,7 @@ impl EventHub {
             let (tx, mut rx) = mpsc::channel::<EventEnvelope>(self.capacity);
             handle.spawn(async move {
                 while let Some(envelope) = rx.recv().await {
-                    for observer in &observers {
-                        observer.on_event(&envelope).await;
-                    }
+                    dispatch_to_observers(&observers, &envelope).await;
                 }
             });
             self.observer_tx = Some(tx);
@@ -306,5 +324,184 @@ mod tests {
         let active = hub.subscribe(None).unwrap();
         assert_eq!(hub.subscribers.len(), 1);
         drop(active);
+    }
+
+    #[test]
+    fn panicking_observer_does_not_drop_sibling_or_subsequent_events() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+
+        struct AlwaysPanicObserver {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl SessionObserver for AlwaysPanicObserver {
+            fn name(&self) -> &str {
+                "always-panic"
+            }
+
+            async fn on_event(&self, envelope: &EventEnvelope) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                panic!("observer boom at seq {}", envelope.seq);
+            }
+        }
+
+        struct PendingThenPollAndDropPanicFuture {
+            yielded: bool,
+            panic_on_poll: bool,
+        }
+
+        impl std::future::Future for PendingThenPollAndDropPanicFuture {
+            type Output = ();
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if !self.yielded {
+                    self.yielded = true;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                if self.panic_on_poll {
+                    panic!("poll panic after pending");
+                }
+                Poll::Ready(())
+            }
+        }
+
+        impl Drop for PendingThenPollAndDropPanicFuture {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    panic!("drop panic");
+                }
+            }
+        }
+
+        struct PendingPanicObserver {
+            panic_on_poll: bool,
+        }
+
+        impl SessionObserver for PendingPanicObserver {
+            fn name(&self) -> &str {
+                if self.panic_on_poll {
+                    "pending-poll-panic"
+                } else {
+                    "pending-drop-panic"
+                }
+            }
+
+            fn on_event<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _envelope: &'life1 EventEnvelope,
+            ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(PendingThenPollAndDropPanicFuture {
+                    yielded: false,
+                    panic_on_poll: self.panic_on_poll,
+                })
+            }
+        }
+
+        struct CollectingObserver {
+            seen: Mutex<Vec<u64>>,
+        }
+
+        #[async_trait]
+        impl SessionObserver for CollectingObserver {
+            fn name(&self) -> &str {
+                "collector"
+            }
+
+            async fn on_event(&self, envelope: &EventEnvelope) {
+                self.seen.lock().unwrap().push(envelope.seq);
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let session_id = SessionId::new();
+            let always_panic = Arc::new(AlwaysPanicObserver {
+                calls: AtomicUsize::new(0),
+            });
+            let poll_panicker = Arc::new(PendingPanicObserver {
+                panic_on_poll: true,
+            });
+            let drop_panicker = Arc::new(PendingPanicObserver {
+                panic_on_poll: false,
+            });
+            let collector = Arc::new(CollectingObserver {
+                seen: Mutex::new(Vec::new()),
+            });
+            let (mut hub, task) = EventHub::new(
+                session_id,
+                1,
+                16,
+                vec![
+                    Arc::clone(&always_panic) as Arc<dyn SessionObserver>,
+                    Arc::clone(&poll_panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&drop_panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&collector) as Arc<dyn SessionObserver>,
+                ],
+            );
+            for seq in 1..=3 {
+                hub.emit(
+                    Some(session_id),
+                    seq,
+                    EngineEvent::TurnStarted {
+                        turn_id: TurnId::new(),
+                    },
+                );
+            }
+            hub.close_channels();
+            task.unwrap().await.unwrap();
+            assert_eq!(always_panic.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(*collector.seen.lock().unwrap(), vec![1, 2, 3]);
+
+            let global_always_panic = Arc::new(AlwaysPanicObserver {
+                calls: AtomicUsize::new(0),
+            });
+            let global_poll_panicker = Arc::new(PendingPanicObserver {
+                panic_on_poll: true,
+            });
+            let global_drop_panicker = Arc::new(PendingPanicObserver {
+                panic_on_poll: false,
+            });
+            let global_collector = Arc::new(CollectingObserver {
+                seen: Mutex::new(Vec::new()),
+            });
+            let mut global_hub = EventHub::new_global(
+                16,
+                vec![
+                    Arc::clone(&global_always_panic) as Arc<dyn SessionObserver>,
+                    Arc::clone(&global_poll_panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&global_drop_panicker) as Arc<dyn SessionObserver>,
+                    Arc::clone(&global_collector) as Arc<dyn SessionObserver>,
+                ],
+            );
+            for seq in 1..=3 {
+                global_hub.emit(
+                    None,
+                    seq,
+                    EngineEvent::TurnStarted {
+                        turn_id: TurnId::new(),
+                    },
+                );
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while global_collector.seen.lock().unwrap().len() < 3 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(global_always_panic.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(*global_collector.seen.lock().unwrap(), vec![1, 2, 3]);
+        });
     }
 }

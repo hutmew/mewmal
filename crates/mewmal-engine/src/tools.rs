@@ -166,50 +166,92 @@ enum BatchEvent {
     AllTasksDone,
 }
 
-async fn drain_ready_completed_outcomes(
+struct BatchCancelGuard(Option<CancellationToken>);
+
+impl BatchCancelGuard {
+    fn new(cancel: CancellationToken) -> Self {
+        Self(Some(cancel))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for BatchCancelGuard {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+async fn catch_unwind_future<F, T>(fut: F) -> std::result::Result<T, ()>
+where
+    F: Future<Output = T>,
+{
+    let mut fut = Box::pin(fut);
+    let outcome = std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+            Err(_) => Poll::Ready(Err(())),
+        }
+    })
+    .await;
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(fut))).is_err() {
+        return Err(());
+    }
+    outcome
+}
+
+async fn abort_and_drain_batch(
+    batch_cancel: &CancellationToken,
+    join_set: &mut JoinSet<SingleCallOutcome>,
+) {
+    batch_cancel.cancel();
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
+}
+
+async fn abort_and_drain_batch_on_failure(
+    batch_cancel: &CancellationToken,
     join_set: &mut JoinSet<SingleCallOutcome>,
     ctx: &ToolBatchContext,
+    turn_cancel: &CancellationToken,
 ) -> bool {
-    while let Some(res) = join_set.try_join_next() {
-        if ctx.cancel.is_cancelled() {
-            return false;
-        }
-        if let Ok(SingleCallOutcome::Completed(item)) = res {
-            match ctx
-                .bridge
-                .persist_tool_outcome(item.audit, item.execution)
+    batch_cancel.cancel();
+    join_set.abort_all();
+    let mut not_cancelled = true;
+    while let Some(res) = join_set.join_next().await {
+        if not_cancelled
+            && !turn_cancel.is_cancelled()
+            && let Ok(SingleCallOutcome::Completed(item)) = res
+        {
+            match catch_unwind_future(ctx.bridge.persist_tool_outcome(item.audit, item.execution))
                 .await
             {
-                Ok(true) => {}
-                Ok(false) => return false,
-                Err(_) => {}
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => not_cancelled = false,
+                Ok(Err(_)) | Err(()) => {}
             }
         }
     }
-    true
+    not_cancelled && !turn_cancel.is_cancelled()
 }
 
-pub(crate) async fn execute_tool_batch(
-    calls: Vec<ToolCall>,
-    ctx: ToolBatchContext,
+async fn drive_tool_batch(
+    turn_cancel: &CancellationToken,
+    batch_cancel: &CancellationToken,
+    ctx: &Arc<ToolBatchContext>,
+    approval_rx: &mut mpsc::Receiver<ApprovalPersistRequest>,
+    join_set: &mut JoinSet<SingleCallOutcome>,
 ) -> BatchOutcome {
-    let ctx = Arc::new(ctx);
-    let (approval_tx, mut approval_rx) =
-        mpsc::channel::<ApprovalPersistRequest>(calls.len().max(1));
-    let mut join_set = JoinSet::new();
-
-    for call in calls {
-        let shared = Arc::clone(&ctx);
-        let tx = approval_tx.clone();
-        join_set.spawn(async move { execute_single_call(call, shared, tx).await });
-    }
-    drop(approval_tx);
-
     loop {
         let next_event = {
-            let mut cancelled = pin!(ctx.cancel.cancelled());
+            let mut cancelled = pin!(turn_cancel.cancelled());
             std::future::poll_fn(|cx| {
-                if ctx.cancel.is_cancelled() || cancelled.as_mut().poll(cx).is_ready() {
+                if turn_cancel.is_cancelled() || cancelled.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(BatchEvent::Cancelled);
                 }
                 match join_set.poll_join_next(cx) {
@@ -229,7 +271,7 @@ pub(crate) async fn execute_tool_batch(
 
         match next_event {
             BatchEvent::Cancelled => {
-                join_set.abort_all();
+                abort_and_drain_batch(batch_cancel, join_set).await;
                 return BatchOutcome::Cancelled;
             }
             BatchEvent::AllTasksDone => break,
@@ -238,14 +280,14 @@ pub(crate) async fn execute_tool_batch(
                     let _ = req.reply.send(());
                 }
                 Ok(false) => {
-                    join_set.abort_all();
+                    abort_and_drain_batch(batch_cancel, join_set).await;
                     return BatchOutcome::Cancelled;
                 }
                 Err(err) => {
                     drop(req.reply);
-                    let not_cancelled = drain_ready_completed_outcomes(&mut join_set, &ctx).await;
-                    join_set.abort_all();
-                    if !not_cancelled || ctx.cancel.is_cancelled() {
+                    if !abort_and_drain_batch_on_failure(batch_cancel, join_set, ctx, turn_cancel)
+                        .await
+                    {
                         return BatchOutcome::Cancelled;
                     }
                     return BatchOutcome::Failed(err);
@@ -259,14 +301,18 @@ pub(crate) async fn execute_tool_batch(
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        join_set.abort_all();
+                        abort_and_drain_batch(batch_cancel, join_set).await;
                         return BatchOutcome::Cancelled;
                     }
                     Err(err) => {
-                        let not_cancelled =
-                            drain_ready_completed_outcomes(&mut join_set, &ctx).await;
-                        join_set.abort_all();
-                        if !not_cancelled || ctx.cancel.is_cancelled() {
+                        if !abort_and_drain_batch_on_failure(
+                            batch_cancel,
+                            join_set,
+                            ctx,
+                            turn_cancel,
+                        )
+                        .await
+                        {
                             return BatchOutcome::Cancelled;
                         }
                         return BatchOutcome::Failed(err);
@@ -274,12 +320,12 @@ pub(crate) async fn execute_tool_batch(
                 }
             }
             BatchEvent::TaskFinished(Ok(SingleCallOutcome::Cancelled)) => {
-                join_set.abort_all();
+                abort_and_drain_batch(batch_cancel, join_set).await;
                 return BatchOutcome::Cancelled;
             }
             BatchEvent::TaskFinished(Err(join_err)) => {
-                join_set.abort_all();
-                if ctx.cancel.is_cancelled() {
+                if !abort_and_drain_batch_on_failure(batch_cancel, join_set, ctx, turn_cancel).await
+                {
                     return BatchOutcome::Cancelled;
                 }
                 return BatchOutcome::Failed(EngineError::new(
@@ -290,11 +336,62 @@ pub(crate) async fn execute_tool_batch(
         }
     }
 
-    if ctx.cancel.is_cancelled() {
+    if turn_cancel.is_cancelled() {
         return BatchOutcome::Cancelled;
     }
 
     BatchOutcome::Completed
+}
+
+pub(crate) async fn execute_tool_batch(
+    calls: Vec<ToolCall>,
+    mut ctx: ToolBatchContext,
+) -> BatchOutcome {
+    let turn_cancel = ctx.cancel.clone();
+    let batch_cancel = turn_cancel.child_token();
+    ctx.cancel = batch_cancel.clone();
+    let ctx = Arc::new(ctx);
+    let (approval_tx, mut approval_rx) =
+        mpsc::channel::<ApprovalPersistRequest>(calls.len().max(1));
+    let mut join_set = JoinSet::new();
+    let mut batch_guard = BatchCancelGuard::new(batch_cancel.clone());
+
+    for call in calls {
+        let shared = Arc::clone(&ctx);
+        let tx = approval_tx.clone();
+        join_set.spawn(async move { execute_single_call(call, shared, tx).await });
+    }
+    drop(approval_tx);
+
+    let outcome = catch_unwind_future(drive_tool_batch(
+        &turn_cancel,
+        &batch_cancel,
+        &ctx,
+        &mut approval_rx,
+        &mut join_set,
+    ))
+    .await;
+
+    match outcome {
+        Ok(BatchOutcome::Completed) => {
+            batch_guard.disarm();
+            BatchOutcome::Completed
+        }
+        Ok(other) => other,
+        Err(()) => {
+            let not_cancelled =
+                abort_and_drain_batch_on_failure(&batch_cancel, &mut join_set, &ctx, &turn_cancel)
+                    .await;
+            if !not_cancelled {
+                BatchOutcome::Cancelled
+            } else {
+                BatchOutcome::Failed(EngineError::new(
+                    ErrorCode::Internal,
+                    "tool batch driver failed unexpectedly",
+                ))
+            }
+        }
+    }
 }
 
 async fn execute_single_call(
@@ -339,6 +436,18 @@ async fn execute_single_call(
             return completed_error(&ctx, call, None, status, err);
         }
     };
+
+    if prepared.call.id != call.id || prepared.call.name != call.name {
+        let err = EngineError::new(
+            ErrorCode::ProtocolError,
+            "tool prepare returned mismatched call id or name",
+        )
+        .with_detail("expected_call_id", call.id.as_str())
+        .with_detail("actual_call_id", prepared.call.id.as_str())
+        .with_detail("expected_tool_name", call.name.clone())
+        .with_detail("actual_tool_name", prepared.call.name.clone());
+        return completed_error(&ctx, call, None, ToolStatus::Failed, err);
+    }
 
     if ctx.tool_ctx.read_only && !prepared.read_only {
         let err = EngineError::new(

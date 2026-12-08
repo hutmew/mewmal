@@ -198,12 +198,24 @@ struct TurnExitGuard {
 
 impl Drop for TurnExitGuard {
     fn drop(&mut self) {
-        self.inner.finish_turn_if_active(
-            self.turn_id,
-            self.generation,
-            TurnFinishReason::Interrupted,
-            None,
-        );
+        if std::thread::panicking() {
+            self.inner.finish_turn_if_active(
+                self.turn_id,
+                self.generation,
+                TurnFinishReason::Failed,
+                Some(EngineError::new(
+                    ErrorCode::Internal,
+                    "turn task terminated unexpectedly",
+                )),
+            );
+        } else {
+            self.inner.finish_turn_if_active(
+                self.turn_id,
+                self.generation,
+                TurnFinishReason::Interrupted,
+                None,
+            );
+        }
     }
 }
 
@@ -295,6 +307,11 @@ struct SessionCore {
 }
 
 impl SessionCore {
+    fn is_turn_active(&self, expected_generation: u64) -> bool {
+        self.generation == expected_generation
+            && matches!(&self.lifecycle, TurnLifecycle::Running(_))
+    }
+
     fn is_turn_active_uncancelled(&self, expected_generation: u64) -> bool {
         self.generation == expected_generation
             && matches!(
@@ -355,6 +372,21 @@ struct SessionInner {
     core: Mutex<SessionCore>,
 }
 
+pub(crate) fn reconcile_metadata(
+    header: &SessionHeader,
+    stored: &SessionMetadata,
+    records: &[Record],
+) -> SessionMetadata {
+    let mut metadata = stored.clone();
+    metadata.message_count = projection::count_messages(records);
+    let latest_record_ts = records
+        .iter()
+        .map(Record::created_at_ms)
+        .fold(header.created_at_ms, u64::max);
+    metadata.updated_at_ms = metadata.updated_at_ms.max(latest_record_ts);
+    metadata
+}
+
 pub(crate) struct SessionRuntime {
     inner: Arc<SessionInner>,
 }
@@ -367,9 +399,8 @@ impl SessionRuntime {
         deps: Arc<EngineDeps>,
     ) -> Self {
         let header = writer.header().clone();
-        let mut metadata = writer.metadata().clone();
         let records = writer.records().to_vec();
-        metadata.message_count = projection::count_messages(&records);
+        let metadata = reconcile_metadata(&header, writer.metadata(), &records);
         let generation = records
             .iter()
             .rev()
@@ -421,6 +452,21 @@ impl SessionRuntime {
         self.inner.instance_id
     }
 
+    pub(crate) fn emit_warning(&self, error: EngineError) {
+        let mut core = self
+            .inner
+            .core
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+            core.events.emit(
+                Some(self.inner.id),
+                self.inner.deps.clock.now_ms(),
+                EngineEvent::Warning { error },
+            );
+        }
+    }
+
     pub(crate) fn fork_source_snapshot(&self) -> (SessionHeader, SessionConfig, Vec<Record>) {
         let core = self
             .inner
@@ -456,19 +502,7 @@ impl SessionRuntime {
             if let Some(rx) = core.close_completion.clone() {
                 Err(rx)
             } else {
-                match &core.lifecycle {
-                    TurnLifecycle::Running(active) => {
-                        active.cancel.cancel();
-                        core.interactions.cancel_all();
-                    }
-                    TurnLifecycle::Mutating(SessionMutation::Compacting { cancel }) => {
-                        cancel.cancel();
-                    }
-                    TurnLifecycle::Idle | TurnLifecycle::Mutating(_) | TurnLifecycle::Closed => {}
-                }
-                core.background_compaction = None;
                 core.closing_waiters = core.closing_waiters.saturating_add(1);
-                core.cancel_pending_spawns();
                 Ok(CloseWaitGuard::new(Arc::clone(&self.inner)))
             }
         };
@@ -634,10 +668,12 @@ impl SessionInner {
         );
     }
 
-    fn drain_steer_or_finish_completed(
+    fn drain_steer_or_finish(
         &self,
         turn_id: TurnId,
         expected_generation: u64,
+        reason: TurnFinishReason,
+        error: Option<EngineError>,
     ) -> PostStepAction {
         let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
         if core.generation != expected_generation {
@@ -672,8 +708,8 @@ impl SessionInner {
                     self.deps.clock.now_ms(),
                     EngineEvent::TurnFinished {
                         turn_id,
-                        reason: TurnFinishReason::Completed,
-                        error: None,
+                        reason,
+                        error,
                     },
                 );
                 PostStepAction::Finished
@@ -977,6 +1013,7 @@ impl SessionHandle for SessionRuntime {
 
         let turn_id = TurnId::new();
         let generation = core.generation;
+        let now = self.inner.deps.clock.now_ms();
         let cancel = CancellationToken::new();
         let inner = Arc::clone(&self.inner);
         let task_cancel = cancel.clone();
@@ -993,6 +1030,11 @@ impl SessionHandle for SessionRuntime {
             steer_queue: VecDeque::new(),
             task: Some(task),
         });
+        core.events.emit(
+            Some(self.inner.id),
+            now,
+            EngineEvent::TurnStarted { turn_id },
+        );
 
         Ok(turn_id)
     }
@@ -1059,9 +1101,7 @@ impl SessionHandle for SessionRuntime {
                 TurnLifecycle::Running(active) => {
                     active.cancel.cancel();
                     let turn_id = active.turn_id;
-                    let generation = active.generation;
                     core.background_compaction = None;
-                    core.interactions.cancel_generation(generation);
                     turn_id
                 }
             }
@@ -1117,6 +1157,13 @@ impl SessionHandle for SessionRuntime {
             return Err(EngineError::new(
                 ErrorCode::InvalidState,
                 "session is closed",
+            ));
+        }
+        if matches!(&core.lifecycle, TurnLifecycle::Running(active) if active.cancel.is_cancelled())
+        {
+            return Err(EngineError::new(
+                ErrorCode::InvalidState,
+                "turn is being interrupted",
             ));
         }
         let generation = core.generation;

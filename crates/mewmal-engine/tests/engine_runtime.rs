@@ -3075,7 +3075,7 @@ fn unknown_tool_prepare_failure_and_max_turn_steps_are_handled_cleanly() {
 
         let engine = EngineBuilder::new(store)
             .with_config(EngineConfig {
-                max_turn_steps: 2,
+                max_turn_steps: Some(2),
                 ..Default::default()
             })
             .with_connection(sample_connection("conn-a", ApiFormat::Responses, false))

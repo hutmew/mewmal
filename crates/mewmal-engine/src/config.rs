@@ -117,7 +117,8 @@ fn default_max_summary_tokens() -> u64 {
 pub struct EngineConfig {
     #[serde(default)]
     pub retry: RetryPolicy,
-    pub max_turn_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turn_steps: Option<usize>,
     pub event_buffer_capacity: usize,
     #[serde(default = "default_max_summary_tokens")]
     pub max_summary_tokens: u64,
@@ -129,7 +130,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             retry: RetryPolicy::default(),
-            max_turn_steps: 64,
+            max_turn_steps: None,
             event_buffer_capacity: 1_024,
             max_summary_tokens: DEFAULT_MAX_SUMMARY_TOKENS,
             default_selection: None,
@@ -140,7 +141,7 @@ impl Default for EngineConfig {
 impl EngineConfig {
     pub fn validate(&self) -> Result<()> {
         self.retry.validate()?;
-        if self.max_turn_steps == 0 {
+        if self.max_turn_steps == Some(0) {
             return Err(EngineError::new(
                 ErrorCode::InvalidConfiguration,
                 "max_turn_steps must be positive",
@@ -153,6 +154,14 @@ impl EngineConfig {
                 "event_buffer_capacity must be positive",
             )
             .with_detail("field", "event_buffer_capacity"));
+        }
+        if self.event_buffer_capacity > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(EngineError::new(
+                ErrorCode::InvalidConfiguration,
+                "event_buffer_capacity exceeds supported maximum",
+            )
+            .with_detail("field", "event_buffer_capacity")
+            .with_detail("max", tokio::sync::Semaphore::MAX_PERMITS));
         }
         if self.max_summary_tokens == 0 {
             return Err(EngineError::new(
@@ -292,8 +301,12 @@ mod tests {
 
     #[test]
     fn engine_config_rejects_zero_limits_and_inverted_backoff() {
+        let default_cfg = EngineConfig::default();
+        assert_eq!(default_cfg.max_turn_steps, None);
+        assert!(default_cfg.validate().is_ok());
+
         let zero_steps = EngineConfig {
-            max_turn_steps: 0,
+            max_turn_steps: Some(0),
             ..Default::default()
         };
         assert_eq!(
@@ -324,7 +337,16 @@ mod tests {
             "event_buffer_capacity": 64
         }))
         .unwrap();
+        assert_eq!(deserialized.max_turn_steps, Some(16));
         assert_eq!(deserialized.max_summary_tokens, DEFAULT_MAX_SUMMARY_TOKENS);
+        assert!(deserialized.validate().is_ok());
+
+        let deserialized_unlimited: EngineConfig = serde_json::from_value(serde_json::json!({
+            "event_buffer_capacity": 64
+        }))
+        .unwrap();
+        assert_eq!(deserialized_unlimited.max_turn_steps, None);
+        assert!(deserialized_unlimited.validate().is_ok());
 
         let inverted_backoff = EngineConfig {
             retry: RetryPolicy {
@@ -338,5 +360,27 @@ mod tests {
             inverted_backoff.validate().unwrap_err().code,
             ErrorCode::InvalidConfiguration
         );
+    }
+
+    #[test]
+    fn engine_config_enforces_event_buffer_capacity_upper_bound() {
+        let max_supported = EngineConfig {
+            event_buffer_capacity: tokio::sync::Semaphore::MAX_PERMITS,
+            ..Default::default()
+        };
+        assert!(max_supported.validate().is_ok());
+
+        for oversized in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+            let cfg = EngineConfig {
+                event_buffer_capacity: oversized,
+                ..Default::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidConfiguration);
+            assert_eq!(
+                err.details.get("field"),
+                Some(&serde_json::json!("event_buffer_capacity"))
+            );
+        }
     }
 }

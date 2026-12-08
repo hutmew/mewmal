@@ -416,7 +416,30 @@ impl Drop for ProcessExitGuard {
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            let _ = core.processes.remove(&self.execution_id);
+            if let Some(active) = core.processes.remove(&self.execution_id)
+                && !matches!(core.lifecycle, TurnLifecycle::Closed)
+            {
+                let now = self.inner.deps.clock.now_ms();
+                let mut snapshot = active.snapshot;
+                snapshot.status = ProcessStatus::Unknown;
+                snapshot.finished_at_ms = Some(now);
+                core.events.emit(
+                    Some(self.inner.id),
+                    now,
+                    EngineEvent::ProcessUpdated { snapshot },
+                );
+                core.events.emit(
+                    Some(self.inner.id),
+                    now,
+                    EngineEvent::Warning {
+                        error: EngineError::new(
+                            ErrorCode::Internal,
+                            "shell process monitor terminated unexpectedly",
+                        )
+                        .with_detail("execution_id", self.execution_id.as_str()),
+                    },
+                );
+            }
         }
     }
 }
@@ -535,6 +558,17 @@ fn handle_decoded_output(
 
 fn is_session_closing(close_rx: &mut watch::Receiver<bool>) -> bool {
     *close_rx.borrow_and_update()
+}
+
+async fn wait_for_session_close(close_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *close_rx.borrow_and_update() {
+            return;
+        }
+        if close_rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 fn drain_pending_stop_waiters(
@@ -921,7 +955,7 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
     let finished_at_ms = inner.deps.clock.now_ms();
     let duration_ms = finished_at_ms.saturating_sub(started_at_ms);
     let final_preview = preview.render();
-    let terminal_snapshot = ProcessSnapshot {
+    let mut terminal_snapshot = Some(ProcessSnapshot {
         execution_id: execution_id.clone(),
         origin: ProcessOrigin::User,
         command: command.clone(),
@@ -932,31 +966,37 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
         finished_at_ms: Some(finished_at_ms),
         output_preview: final_preview.clone(),
         full_log_path: None,
-    };
+    });
 
-    let should_persist = {
+    let need_writer = {
         let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-        let _ = core.processes.remove(&execution_id);
-        exit_guard.disarm();
         if matches!(core.lifecycle, TurnLifecycle::Closed) {
+            let _ = core.processes.remove(&execution_id);
+            exit_guard.disarm();
             drop(core);
             drain_pending_stop_waiters(&mut stop_rx, &mut stop_waiters);
             notify_stop_waiters(&mut stop_waiters, &Ok(()));
             return Ok(());
         }
-        core.events.emit(
-            Some(inner.id),
-            finished_at_ms,
-            EngineEvent::ProcessUpdated {
-                snapshot: terminal_snapshot,
-            },
-        );
-        core.history_epoch == started_epoch
+        if core.history_epoch != started_epoch {
+            let _ = core.processes.remove(&execution_id);
+            exit_guard.disarm();
+            core.events.emit(
+                Some(inner.id),
+                finished_at_ms,
+                EngineEvent::ProcessUpdated {
+                    snapshot: terminal_snapshot.take().expect("terminal snapshot present"),
+                },
+            );
+            false
+        } else {
+            true
+        }
     };
 
-    if should_persist {
+    if need_writer {
         let execution = ShellExecution {
-            execution_id,
+            execution_id: execution_id.clone(),
             command,
             cwd,
             include_in_context,
@@ -968,20 +1008,72 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
             created_at_ms: finished_at_ms,
         };
 
-        let mut writer = inner.writer.lock().await;
-        let still_valid = {
-            let core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-            !matches!(core.lifecycle, TurnLifecycle::Closed) && core.history_epoch == started_epoch
+        let writer_guard = {
+            let mut lock_fut = pin!(inner.writer.lock());
+            let mut close_fut = pin!(wait_for_session_close(&mut close_rx));
+            poll_fn(|cx| {
+                if close_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                if let Poll::Ready(guard) = lock_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Some(guard));
+                }
+                Poll::Pending
+            })
+            .await
         };
 
-        if still_valid {
-            match writer.append(Record::Shell(execution.clone())).await {
-                Ok(()) => {
-                    let updated_metadata = {
-                        let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                        if matches!(core.lifecycle, TurnLifecycle::Closed) {
-                            None
-                        } else {
+        let Some(mut writer) = writer_guard else {
+            return finish_closing(
+                &inner,
+                &execution_id,
+                &mut exit_guard,
+                &mut stop_rx,
+                &mut stop_waiters,
+                Ok(()),
+            );
+        };
+
+        let should_append = {
+            let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+            if matches!(core.lifecycle, TurnLifecycle::Closed) {
+                let _ = core.processes.remove(&execution_id);
+                exit_guard.disarm();
+                false
+            } else if core.history_epoch != started_epoch {
+                let _ = core.processes.remove(&execution_id);
+                exit_guard.disarm();
+                core.events.emit(
+                    Some(inner.id),
+                    finished_at_ms,
+                    EngineEvent::ProcessUpdated {
+                        snapshot: terminal_snapshot.take().expect("terminal snapshot present"),
+                    },
+                );
+                false
+            } else {
+                true
+            }
+        };
+
+        if should_append {
+            let append_result = writer.append(Record::Shell(execution.clone())).await;
+            let updated_metadata = {
+                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+                let _ = core.processes.remove(&execution_id);
+                exit_guard.disarm();
+                if matches!(core.lifecycle, TurnLifecycle::Closed) {
+                    None
+                } else {
+                    core.events.emit(
+                        Some(inner.id),
+                        finished_at_ms,
+                        EngineEvent::ProcessUpdated {
+                            snapshot: terminal_snapshot.take().expect("terminal snapshot present"),
+                        },
+                    );
+                    match append_result {
+                        Ok(()) => {
                             inner.commit_appended_record_locked(
                                 &mut core,
                                 Record::Shell(execution.clone()),
@@ -989,29 +1081,27 @@ async fn run_shell_process(params: ShellTaskParams) -> Result<()> {
                             );
                             Some(core.metadata.clone())
                         }
-                    };
-                    if let Some(updated_metadata) = updated_metadata
-                        && let Err(error) = writer.update_metadata(updated_metadata).await
-                    {
-                        let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                        if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                        Err(error) => {
                             core.events.emit(
                                 Some(inner.id),
                                 inner.deps.clock.now_ms(),
                                 EngineEvent::Warning { error },
                             );
+                            None
                         }
                     }
                 }
-                Err(error) => {
-                    let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
-                    if !matches!(core.lifecycle, TurnLifecycle::Closed) {
-                        core.events.emit(
-                            Some(inner.id),
-                            inner.deps.clock.now_ms(),
-                            EngineEvent::Warning { error },
-                        );
-                    }
+            };
+            if let Some(updated_metadata) = updated_metadata
+                && let Err(error) = writer.update_metadata(updated_metadata).await
+            {
+                let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
+                if !matches!(core.lifecycle, TurnLifecycle::Closed) {
+                    core.events.emit(
+                        Some(inner.id),
+                        inner.deps.clock.now_ms(),
+                        EngineEvent::Warning { error },
+                    );
                 }
             }
         }
@@ -1079,10 +1169,7 @@ impl SessionRuntime {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             spawn_guard.disarm(&mut core);
-            if matches!(core.lifecycle, TurnLifecycle::Closed)
-                || core.closing_waiters > 0
-                || cancel.is_cancelled()
-            {
+            if matches!(core.lifecycle, TurnLifecycle::Closed) || cancel.is_cancelled() {
                 Some(PostSpawnReject::Closed(handle))
             } else if core.config.read_only {
                 Some(PostSpawnReject::ReadOnly(handle))
