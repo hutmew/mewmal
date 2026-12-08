@@ -97,7 +97,7 @@ impl ToolRuntimeBridge for FencedToolBridge {
     }
 
     fn cancel_batch(&self, cancel: &CancellationToken) {
-        self.inner.cancel_batch_fenced(cancel);
+        self.inner.cancel_batch_fenced(self.generation, cancel);
     }
 
     async fn request_interaction(

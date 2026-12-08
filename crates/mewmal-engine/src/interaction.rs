@@ -154,6 +154,32 @@ impl InteractionBroker {
             .retain(|_, entry| entry.generation != generation);
     }
 
+    pub(crate) fn cancel_generation_with_events(
+        &mut self,
+        generation: u64,
+        session_id: SessionId,
+        events: &mut EventHub,
+        clock: &dyn Clock,
+    ) {
+        let mut removed: Vec<(u64, InteractionId)> = self
+            .pending
+            .iter()
+            .filter_map(|(&id, entry)| {
+                (entry.generation == generation).then_some((entry.order, id))
+            })
+            .collect();
+        removed.sort_by_key(|(order, _)| *order);
+        for (_, id) in removed {
+            if self.pending.remove(&id).is_some() {
+                events.emit(
+                    Some(session_id),
+                    clock.now_ms(),
+                    EngineEvent::InteractionCancelled { id },
+                );
+            }
+        }
+    }
+
     pub(crate) fn cancel_all(&mut self) {
         self.pending.clear();
     }
@@ -310,5 +336,42 @@ mod tests {
             assert_eq!(events.current_seq(), seq_before);
             assert_eq!(broker.lock().unwrap().pending_requests().len(), 1);
         });
+    }
+
+    #[test]
+    fn cancel_generation_with_events_removes_entries_in_order_and_rejects_subsequent_reply() {
+        let mut broker = InteractionBroker::default();
+        let session_id = SessionId::new();
+        let (mut events, _) = EventHub::new(session_id, 1, 16, Vec::new());
+        let clock = FixedClock(30);
+
+        let (id1, _rx1) = broker.register(approval_kind(), 1, session_id, &mut events, &clock);
+        let (id2, _rx2) = broker.register(approval_kind(), 1, session_id, &mut events, &clock);
+        let (id_other, _rx_other) =
+            broker.register(approval_kind(), 2, session_id, &mut events, &clock);
+
+        let before = events.current_seq();
+        broker.cancel_generation_with_events(1, session_id, &mut events, &clock);
+        let after = events.current_seq();
+        assert_eq!(after, before + 2);
+
+        let err = broker
+            .reply(
+                id1,
+                InteractionResponse::ToolApproval(ToolApprovalDecision::Approve),
+                1,
+                session_id,
+                &mut events,
+                &clock,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        assert!(!broker.cancel_interaction(id2, session_id, &mut events, &clock));
+        assert_eq!(events.current_seq(), after);
+
+        let remaining = broker.pending_requests();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, id_other);
     }
 }

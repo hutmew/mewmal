@@ -651,9 +651,22 @@ impl SessionInner {
         true
     }
 
-    fn cancel_batch_fenced(&self, cancel: &CancellationToken) {
-        let _core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+    fn cancel_batch_fenced(&self, expected_generation: u64, cancel: &CancellationToken) {
+        let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
         cancel.cancel();
+        if core.is_turn_active_uncancelled(expected_generation) {
+            let SessionCore {
+                interactions,
+                events,
+                ..
+            } = &mut *core;
+            interactions.cancel_generation_with_events(
+                expected_generation,
+                self.id,
+                events,
+                self.deps.clock.as_ref(),
+            );
+        }
     }
 
     fn finish_turn_if_active(

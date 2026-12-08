@@ -20,7 +20,17 @@ fn active_slice(records: &[Record]) -> (Option<&str>, &[Record]) {
     }
 }
 
+fn is_blank_tool_content(content: &[ContentPart]) -> bool {
+    content.is_empty()
+        || content
+            .iter()
+            .all(|part| matches!(part, ContentPart::Text { text } if text.trim().is_empty()))
+}
+
 pub(crate) fn denied_approval_reason(audit: &ApprovalAudit) -> &str {
+    if audit.evidence.contains_key("evaluation_error") {
+        return "approval policy evaluation failed";
+    }
     audit
         .reason
         .as_deref()
@@ -43,6 +53,62 @@ pub(crate) fn build_denied_tool_result(call: &ToolCall, audit: &ApprovalAudit) -
         }],
         metadata: None,
     }
+}
+
+pub(crate) fn sanitize_tool_result_for_model(
+    result: &ToolResult,
+    denied_audit: Option<&ApprovalAudit>,
+) -> ToolResult {
+    if result.status == ToolStatus::Denied {
+        if let Some(audit) = denied_audit {
+            let content = if audit.evidence.contains_key("evaluation_error") {
+                vec![ContentPart::Text {
+                    text: "approval policy evaluation failed".into(),
+                }]
+            } else if is_blank_tool_content(&result.content) {
+                vec![ContentPart::Text {
+                    text: denied_approval_reason(audit).to_string(),
+                }]
+            } else {
+                result.content.clone()
+            };
+            return ToolResult {
+                call_id: result.call_id.clone(),
+                tool_name: result.tool_name.clone(),
+                status: ToolStatus::Denied,
+                content,
+                metadata: None,
+            };
+        }
+        if let Some(meta) = result.metadata.as_ref().and_then(|value| value.as_object())
+            && !meta.contains_key("code")
+            && (meta.contains_key("evidence") || meta.contains_key("reason"))
+        {
+            let is_eval_error = meta
+                .get("evidence")
+                .and_then(|value| value.as_object())
+                .is_some_and(|evidence| evidence.contains_key("evaluation_error"));
+            let content = if is_eval_error {
+                vec![ContentPart::Text {
+                    text: "approval policy evaluation failed".into(),
+                }]
+            } else if is_blank_tool_content(&result.content) {
+                vec![ContentPart::Text {
+                    text: "tool execution denied".into(),
+                }]
+            } else {
+                result.content.clone()
+            };
+            return ToolResult {
+                call_id: result.call_id.clone(),
+                tool_name: result.tool_name.clone(),
+                status: ToolStatus::Denied,
+                content,
+                metadata: None,
+            };
+        }
+    }
+    result.clone()
 }
 
 pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
@@ -158,7 +224,11 @@ pub(crate) fn project_messages(records: &[Record]) -> Vec<InputMessage> {
                     let mut result_parts = Vec::with_capacity(expected_calls.len());
                     for call in expected_calls {
                         if let Some(actual) = matched.get(&call.id) {
-                            result_parts.push(InputPart::ToolResult((*actual).clone()));
+                            let sanitized = sanitize_tool_result_for_model(
+                                actual,
+                                denied_approvals.get(&call.id).copied(),
+                            );
+                            result_parts.push(InputPart::ToolResult(sanitized));
                         } else if let Some(audit) = denied_approvals.get(&call.id) {
                             result_parts
                                 .push(InputPart::ToolResult(build_denied_tool_result(call, audit)));
@@ -312,7 +382,7 @@ pub(crate) fn estimate_context_tokens(records: &[Record], system_prompt: &str) -
                     continue;
                 }
                 let expected_ids: HashSet<&CallId> = expected_calls.iter().copied().collect();
-                let mut seen: HashSet<&CallId> = HashSet::new();
+                let mut matched: HashMap<&CallId, &ToolResult> = HashMap::new();
                 let mut denied_approvals: HashMap<&CallId, &ApprovalAudit> = HashMap::new();
                 while index < slice.len() {
                     let next = &slice[index];
@@ -330,23 +400,19 @@ pub(crate) fn estimate_context_tokens(records: &[Record], system_prompt: &str) -
                     match next {
                         Record::Tool(tool) => {
                             index += 1;
-                            if expected_ids.contains(&tool.result.call_id)
-                                && seen.insert(&tool.result.call_id)
-                            {
-                                bytes =
-                                    bytes.saturating_add(estimate_tool_result_bytes(&tool.result));
+                            if expected_ids.contains(&tool.result.call_id) {
+                                matched.entry(&tool.result.call_id).or_insert(&tool.result);
                             }
                         }
                         Record::Process(process) => {
                             index += 1;
-                            if expected_ids.contains(&process.result.call_id)
-                                && seen.insert(&process.result.call_id)
-                            {
-                                bytes = bytes
-                                    .saturating_add(estimate_tool_result_bytes(&process.result));
+                            if expected_ids.contains(&process.result.call_id) {
+                                matched
+                                    .entry(&process.result.call_id)
+                                    .or_insert(&process.result);
                             }
                         }
-                        Record::Shell(_) if seen.len() < expected_ids.len() => {
+                        Record::Shell(_) if matched.len() < expected_ids.len() => {
                             index += 1;
                             bytes = bytes.saturating_add(estimate_record_bytes(next));
                         }
@@ -354,9 +420,13 @@ pub(crate) fn estimate_context_tokens(records: &[Record], system_prompt: &str) -
                     }
                 }
                 for call_id in expected_calls {
-                    if !seen.contains(call_id)
-                        && let Some(audit) = denied_approvals.get(call_id)
-                    {
+                    if let Some(actual) = matched.get(call_id) {
+                        let sanitized = sanitize_tool_result_for_model(
+                            actual,
+                            denied_approvals.get(call_id).copied(),
+                        );
+                        bytes = bytes.saturating_add(estimate_tool_result_bytes(&sanitized));
+                    } else if let Some(audit) = denied_approvals.get(call_id) {
                         bytes = bytes.saturating_add(denied_approval_reason(audit).len() as u64);
                     }
                 }
