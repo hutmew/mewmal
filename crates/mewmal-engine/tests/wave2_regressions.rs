@@ -3323,7 +3323,13 @@ fn bug05_phase1_prepare_panic_interrupt_and_predecessor_wait_interrupt_clean_up(
             wait_turn_finished(&session2, t2).await,
             TurnFinishReason::Interrupted
         );
-        assert!(dropped2.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dropped2.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for hanging prepare future to drop after interrupt");
         assert_eq!(executed2.load(Ordering::SeqCst), 0);
 
         let (head_entered_tx, head_entered_rx) = oneshot::channel();

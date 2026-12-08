@@ -350,7 +350,7 @@ impl DefaultEngine {
             {
                 Ok(writer) => writer,
                 Err(err) => {
-                    let _ = tx.send(Err(err));
+                    let _ = tx.send((Err(err), op_guard));
                     return;
                 }
             };
@@ -367,25 +367,36 @@ impl DefaultEngine {
                 deps,
             ));
             let handle = Arc::clone(&runtime) as Arc<dyn SessionHandle>;
-            let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
-            if tx.send(Ok(handle)).is_ok() {
-                active.insert_active(header.id, runtime);
-                return;
+            let abandoned_guard = {
+                let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
+                active.insert_active(header.id, Arc::clone(&runtime));
+                match tx.send((Ok(handle), op_guard)) {
+                    Ok(()) => None,
+                    Err((_, op_guard)) => {
+                        active.active.remove(&header.id);
+                        Some(op_guard)
+                    }
+                }
+            };
+            if let Some(op_guard) = abandoned_guard {
+                let (_, observer_task) = runtime.close_state_and_writer(|_| {}).await;
+                drop(runtime);
+                cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
+                drop(op_guard);
+                SessionRuntime::finish_close_observers(observer_task).await;
             }
-            drop(active);
-            let (_, observer_task) = runtime.close_state_and_writer(|_| {}).await;
-            drop(runtime);
-            cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
-            drop(op_guard);
-            SessionRuntime::finish_close_observers(observer_task).await;
         });
 
-        rx.await.unwrap_or_else(|_| {
-            Err(EngineError::new(
+        match rx.await {
+            Ok((result, op_guard)) => {
+                drop(op_guard);
+                result
+            }
+            Err(_) => Err(EngineError::new(
                 ErrorCode::Internal,
                 "session creation task terminated unexpectedly",
-            ))
-        })
+            )),
+        }
     }
 }
 
