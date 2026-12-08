@@ -5567,6 +5567,12 @@ fn sec1_restored_legacy_denials_strip_metadata_and_raw_eval_error_across_resume_
             arguments: json!({}),
             provider_state: None,
         };
+        let call_no_audit_no_meta = ToolCall {
+            id: CallId::parse("legacy-no-audit-no-meta").unwrap(),
+            name: "guarded".into(),
+            arguments: json!({}),
+            provider_state: None,
+        };
 
         let mut eval_evidence = Map::new();
         eval_evidence.insert(
@@ -5614,6 +5620,7 @@ fn sec1_restored_legacy_denials_strip_metadata_and_raw_eval_error_across_resume_
                     AssistantPart::ToolCall(call_eval_orphan.clone()),
                     AssistantPart::ToolCall(call_preforked_eval.clone()),
                     AssistantPart::ToolCall(call_readonly.clone()),
+                    AssistantPart::ToolCall(call_no_audit_no_meta.clone()),
                 ],
                 status: ResponseStatus::Completed,
                 reason: None,
@@ -5719,6 +5726,20 @@ fn sec1_restored_legacy_denials_strip_metadata_and_raw_eval_error_across_resume_
                 },
                 created_at_ms: 110,
             }),
+            Record::Tool(mewmal_core::ToolExecution {
+                turn_id,
+                call: call_no_audit_no_meta.clone(),
+                result: mewmal_core::ToolResult {
+                    call_id: call_no_audit_no_meta.id.clone(),
+                    tool_name: call_no_audit_no_meta.name.clone(),
+                    status: ToolStatus::Denied,
+                    content: vec![ContentPart::Text {
+                        text: "preserved denial without audit or metadata".into(),
+                    }],
+                    metadata: None,
+                },
+                created_at_ms: 111,
+            }),
         ];
 
         let store = Arc::new(ExclusiveLockStore::default());
@@ -5816,6 +5837,13 @@ fn sec1_restored_legacy_denials_strip_metadata_and_raw_eval_error_across_resume_
             }]
         );
         assert!(projected["legacy-readonly"].metadata.is_some());
+        assert_eq!(projected["legacy-no-audit-no-meta"].metadata, None);
+        assert_eq!(
+            projected["legacy-no-audit-no-meta"].content,
+            vec![ContentPart::Text {
+                text: "preserved denial without audit or metadata".into(),
+            }]
+        );
 
         let child = engine
             .fork_session(session.id(), None, SessionConfig::default())
@@ -5860,6 +5888,13 @@ fn sec1_restored_legacy_denials_strip_metadata_and_raw_eval_error_across_resume_
         }
         assert_eq!(child_tools["legacy-policy-stored"].metadata, None);
         assert!(child_tools["legacy-readonly"].metadata.is_some());
+        assert_eq!(child_tools["legacy-no-audit-no-meta"].metadata, None);
+        assert_eq!(
+            child_tools["legacy-no-audit-no-meta"].content,
+            vec![ContentPart::Text {
+                text: "preserved denial without audit or metadata".into(),
+            }]
+        );
 
         compaction.armed.store(true, Ordering::SeqCst);
         session.compact().await.unwrap();
@@ -5901,6 +5936,13 @@ fn sec1_restored_legacy_denials_strip_metadata_and_raw_eval_error_across_resume_
         }
         assert_eq!(compact_tools["legacy-policy-stored"].metadata, None);
         assert!(compact_tools["legacy-readonly"].metadata.is_some());
+        assert_eq!(compact_tools["legacy-no-audit-no-meta"].metadata, None);
+        assert_eq!(
+            compact_tools["legacy-no-audit-no-meta"].content,
+            vec![ContentPart::Text {
+                text: "preserved denial without audit or metadata".into(),
+            }]
+        );
 
         let source_snap = session.snapshot().await.unwrap();
         let source_audit = source_snap
