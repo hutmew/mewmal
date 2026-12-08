@@ -64,6 +64,7 @@ pub(crate) struct ToolBatchContext {
 struct CompletedToolCall {
     audit: Option<ApprovalAudit>,
     execution: ToolExecution,
+    completion: Option<CompletionSignal>,
 }
 
 pub(crate) enum BatchOutcome {
@@ -281,9 +282,13 @@ async fn abort_and_drain_batch_on_failure(
             && !turn_cancel.is_cancelled()
             && let Ok(SingleCallOutcome::Completed(item)) = res
         {
-            match catch_unwind_future(ctx.bridge.persist_tool_outcome(item.audit, item.execution))
-                .await
-            {
+            let CompletedToolCall {
+                audit,
+                execution,
+                completion,
+            } = *item;
+            drop(completion);
+            match catch_unwind_future(ctx.bridge.persist_tool_outcome(audit, execution)).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => not_cancelled = false,
                 Ok(Err(_)) | Err(()) => {}
@@ -469,11 +474,10 @@ async fn drive_tool_batch(
     for slot in slots {
         match slot {
             PreparedSlot::EarlyCompleted(item) => {
-                match ctx
-                    .bridge
-                    .persist_tool_outcome(item.audit, item.execution)
-                    .await
-                {
+                let CompletedToolCall {
+                    audit, execution, ..
+                } = *item;
+                match ctx.bridge.persist_tool_outcome(audit, execution).await {
                     Ok(true) => {}
                     Ok(false) => return BatchOutcome::Cancelled,
                     Err(err) => {
@@ -565,17 +569,24 @@ async fn drive_tool_batch(
                 }
             },
             BatchEvent::TaskFinished(Ok(SingleCallOutcome::Completed(item))) => {
-                match ctx
-                    .bridge
-                    .persist_tool_outcome(item.audit, item.execution)
-                    .await
-                {
-                    Ok(true) => {}
+                let CompletedToolCall {
+                    audit,
+                    execution,
+                    completion,
+                } = *item;
+                match ctx.bridge.persist_tool_outcome(audit, execution).await {
+                    Ok(true) => {
+                        if let Some(completion) = completion {
+                            completion.complete();
+                        }
+                    }
                     Ok(false) => {
+                        drop(completion);
                         abort_and_drain_batch(batch_cancel, join_set).await;
                         return BatchOutcome::Cancelled;
                     }
                     Err(err) => {
+                        drop(completion);
                         if !abort_and_drain_batch_on_failure(
                             batch_cancel,
                             join_set,
@@ -816,16 +827,19 @@ async fn execute_prepared_call(
                 }
             }
             ApprovalStep::Denied(audit) => {
+                if !wait_for_predecessors(&mut gate.predecessors, &ctx.cancel).await {
+                    return SingleCallOutcome::Cancelled;
+                }
                 let execution = build_denied_execution(
                     ctx.tool_ctx.turn_id,
                     prepared.call,
                     &audit,
                     ctx.clock.now_ms(),
                 );
-                gate.completion.complete();
                 return SingleCallOutcome::Completed(Box::new(CompletedToolCall {
                     audit: Some(audit),
                     execution,
+                    completion: Some(gate.completion),
                 }));
             }
             ApprovalStep::Cancelled => return SingleCallOutcome::Cancelled,
@@ -862,7 +876,6 @@ async fn execute_prepared_call(
             if ctx.cancel.is_cancelled() {
                 return SingleCallOutcome::Cancelled;
             }
-            gate.completion.complete();
             let execution = ToolExecution {
                 turn_id: ctx.tool_ctx.turn_id,
                 result: ToolResult {
@@ -878,15 +891,15 @@ async fn execute_prepared_call(
             SingleCallOutcome::Completed(Box::new(CompletedToolCall {
                 audit: None,
                 execution,
+                completion: Some(gate.completion),
             }))
         }
         Some(Err(err)) => {
             if ctx.cancel.is_cancelled() {
                 return SingleCallOutcome::Cancelled;
             }
-            gate.completion.complete();
             let status = map_tool_error_status(err.code);
-            completed_error(&ctx, call_for_record, None, status, err)
+            completed_error(&ctx, call_for_record, None, status, err, gate.completion)
         }
     }
 }
@@ -1051,7 +1064,11 @@ fn completed_error_call(
         call,
         created_at_ms: ctx.clock.now_ms(),
     };
-    CompletedToolCall { audit, execution }
+    CompletedToolCall {
+        audit,
+        execution,
+        completion: None,
+    }
 }
 
 fn completed_error(
@@ -1060,10 +1077,11 @@ fn completed_error(
     audit: Option<ApprovalAudit>,
     status: ToolStatus,
     err: EngineError,
+    completion: CompletionSignal,
 ) -> SingleCallOutcome {
-    SingleCallOutcome::Completed(Box::new(completed_error_call(
-        ctx, call, audit, status, err,
-    )))
+    let mut item = completed_error_call(ctx, call, audit, status, err);
+    item.completion = Some(completion);
+    SingleCallOutcome::Completed(Box::new(item))
 }
 
 fn build_denied_execution(

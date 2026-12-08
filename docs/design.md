@@ -121,7 +121,7 @@ EngineError {
 - `AskUser`: 構造化された設問（単一選択・複数選択・自由記述）を提示し、設問 ID・候補 ID に紐づいた回答・タイムアウト・キャンセルを受け取る。
 - `Custom`: 拡張モジュールや将来のクライアント連携向けの汎用対話枠。
 
-双方向トランスポート（In-process / WebSocket / gRPC / ACP）は同一接続内で往復させ、HTTP+SSE では `InteractionRequested` イベント通知と `POST` による `reply_interaction` で完結させます。ツール実行中（`Tool::execute`）は `ToolExecutionSink` の型付きメソッド（`ask_user` / `request_custom`）経由でのみ `AskUser` / `Custom` を発行でき（`ToolApproval` は公開しない）、入力検証（`AskUserPrompt::validate`、非空 `name`）を通過した要求だけを登録します。ターン継続中にツール側が待機を中断・破棄した場合は、保留中エントリを削除して `EngineEvent::InteractionCancelled { id }` を発行し、`snapshot().pending_interactions` とイベントストリームの整合を保ちます。
+双方向トランスポート（In-process / WebSocket / gRPC / ACP）は同一接続内で往復させ、HTTP+SSE では `InteractionRequested` イベント通知と `POST` による `reply_interaction` で完結させます。ツール実行中（`Tool::execute`）は `ToolExecutionSink` の型付きメソッド（`ask_user` / `request_custom`）経由でのみ `AskUser` / `Custom` を発行でき（`ToolApproval` は公開しない）、入力検証（`AskUserPrompt::validate`、非空 `name`）を通過した要求だけを登録します。ターン継続中にツール側の待機破棄やバッチ失敗に伴う中断が発生した場合は、保留中エントリを削除して `EngineEvent::InteractionCancelled { id }` を発行し、`snapshot().pending_interactions` とイベントストリームの整合を保ちます。
 
 ### 5.3 セッション操作（`Engine` / `SessionHandle`）
 
@@ -158,7 +158,7 @@ EngineError {
 
 実装とテストは、以下の不変条件を常に維持することを保証します。
 
-1. **ツール実行の安全性**: モデル応答が完了するまで副作用を伴うツールを実行しない。同一バッチ内で `prepare` が確定した `ResourceLock`（例: 正規化済み絶対ファイルパス）が重複する呼び出しは、承認評価自体は並列に進めつつ、ロック取得と `Tool::execute` はモデルの呼び出し順に厳密に直列化する（先行呼び出しが終了・拒否・失敗してロックを解放してから後続を実行する）。複数セッションを跨ぐ同一 `ResourceLock` も直列化し、無関係な呼び出しは並列実行できる。複数 `ToolProvider` 間でツール名が衝突した場合は先勝ちとし、`EngineEvent::Warning` で通知する。
+1. **ツール実行の安全性**: モデル応答が完了するまで副作用を伴うツールを実行しない。同一バッチ内で `prepare` が確定した `ResourceLock`（例: 正規化済み絶対ファイルパス）が重複する呼び出しは、承認評価自体は並列に進めつつ、ロック取得と `Tool::execute` はモデルの呼び出し順に厳密に直列化する（先行呼び出しが終了・拒否・失敗して永続化を完了してから後続を実行する）。複数セッションを跨ぐ同一 `ResourceLock` も直列化し、無関係な呼び出しは並列実行できる。複数 `ToolProvider` 間でツール名が衝突した場合は先勝ちとし、`EngineEvent::Warning` で通知する。
 2. **承認と隔離の独立**: 実行環境がホストかサンドボックスかに応じて承認ポリシーを暗黙に変更しない。承認拒否はエラーツール結果としてモデルへ返し、ターン中断（`interrupt`）と区別する。承認済みの `ApprovalAudit` はツール実行開始前に永続化し、承認ポリシーの評価エラー時はフェイルクローズで拒否しつつエラー情報（`code` / `retryable` / `message`、および空でない場合は `details`）を `Record::Approval.evidence` のみに記録する。ポリシーの監査証拠および評価エラー詳細はモデル向け `ToolResult.metadata` へコピーしない（承認拒否の `ToolResult` は常に `metadata: None` とし、評価エラー時のモデル向け本文は固定文言 `"approval policy evaluation failed"` とする）。通常の拒否・孤立拒否監査からの合成投影・`fork` 時の実体化は同一の拒否 `ToolResult` 形式を生成し、理由が空または空白のみの場合は `"interaction"` 由来を `"tool execution denied by user"`、それ以外を `"tool execution denied"` へ正規化する。
 3. **履歴の非破壊と整合性**: 圧縮（Compaction）は元レコードを削除せず境界レコードを追記する。巻き戻し（Rewind）確定時のみ原子的置換を行い、削除区間の消費量は `UsageArchive` として保全する。不透明な `ProviderState` は保存時に改変しない。
 4. **コンテキスト投影の厳格さ**: `include_in_context == false` の手動 Shell 記録、失敗した生成試行、監査レコードおよびその `evidence`・評価エラー詳細を、通常会話のモデル入力・圧縮入力・子セッション引き継ぎへ混入させない。
