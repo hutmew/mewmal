@@ -1384,12 +1384,20 @@ fn bug02_approval_audit_append_failure_cancels_sibling_before_releasing_lock() {
         dropped: Arc<AtomicBool>,
         cancelled_on_drop: Arc<AtomicBool>,
         cancel: CancellationToken,
+        drop_entered: Option<oneshot::Sender<()>>,
+        drop_release: Option<std::sync::mpsc::Receiver<()>>,
     }
 
     impl Drop for DropMarker {
         fn drop(&mut self) {
             self.cancelled_on_drop
                 .store(self.cancel.is_cancelled(), Ordering::SeqCst);
+            if let Some(tx) = self.drop_entered.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.drop_release.take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
             self.dropped.store(true, Ordering::SeqCst);
         }
     }
@@ -1464,6 +1472,10 @@ fn bug02_approval_audit_append_failure_cancels_sibling_before_releasing_lock() {
         let slow_token: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
         let slow_dropped = Arc::new(AtomicBool::new(false));
         let slow_cancelled_on_drop = Arc::new(AtomicBool::new(false));
+        let (drop_entered_tx, drop_entered_rx) = oneshot::channel::<()>();
+        let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel::<()>();
+        let drop_entered_slot = Arc::new(Mutex::new(Some(drop_entered_tx)));
+        let drop_release_slot = Arc::new(Mutex::new(Some(drop_release_rx)));
         let gated_executed = Arc::new(AtomicUsize::new(0));
         let probe_saw: Arc<Mutex<Option<(bool, bool)>>> = Arc::new(Mutex::new(None));
 
@@ -1472,16 +1484,22 @@ fn bug02_approval_audit_append_failure_cancels_sibling_before_releasing_lock() {
             let slow_token = Arc::clone(&slow_token);
             let slow_dropped = Arc::clone(&slow_dropped);
             let slow_cancelled_on_drop = Arc::clone(&slow_cancelled_on_drop);
+            let drop_entered_slot = Arc::clone(&drop_entered_slot);
+            let drop_release_slot = Arc::clone(&drop_release_slot);
             move |_prepared, cancel| {
                 let slow_started = Arc::clone(&slow_started);
                 let slow_token = Arc::clone(&slow_token);
                 let slow_dropped = Arc::clone(&slow_dropped);
                 let slow_cancelled_on_drop = Arc::clone(&slow_cancelled_on_drop);
+                let drop_entered = drop_entered_slot.lock().unwrap().take();
+                let drop_release = drop_release_slot.lock().unwrap().take();
                 Box::pin(async move {
                     let _marker = DropMarker {
                         dropped: slow_dropped,
                         cancelled_on_drop: slow_cancelled_on_drop,
                         cancel: cancel.clone(),
+                        drop_entered,
+                        drop_release,
                     };
                     *slow_token.lock().unwrap() = Some(cancel.clone());
                     slow_started.notify_one();
@@ -1542,11 +1560,30 @@ fn bug02_approval_audit_append_failure_cancels_sibling_before_releasing_lock() {
         let mut stream = session.subscribe(None).await.unwrap();
 
         let t1 = session.submit_turn(TurnInput::text("t1")).await.unwrap();
+        wait_signal("slow_write drop entered", drop_entered_rx).await;
+        tokio::task::yield_now().await;
+        while let Some(env) = std::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
+            Poll::Ready(item) => Poll::Ready(item),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await
+        {
+            assert!(
+                !matches!(
+                    env.event,
+                    EngineEvent::TurnFinished { turn_id, .. } if turn_id == t1
+                ),
+                "TurnFinished emitted while sibling still dropping"
+            );
+        }
+        assert!(slow_cancelled_on_drop.load(Ordering::SeqCst));
+        assert_eq!(session.snapshot().await.unwrap().active_turn, Some(t1));
+
+        drop_release_tx.send(()).unwrap();
         let (_, reason1, err1) = collect_until_turn_finished(&mut stream, t1).await;
         assert_eq!(reason1, TurnFinishReason::Failed);
         assert_eq!(err1.unwrap().code, ErrorCode::StorageFailure);
         assert!(slow_dropped.load(Ordering::SeqCst));
-        assert!(slow_cancelled_on_drop.load(Ordering::SeqCst));
         assert_eq!(gated_executed.load(Ordering::SeqCst), 0);
 
         fail_approval.store(false, Ordering::SeqCst);
@@ -2913,6 +2950,192 @@ fn bug09_dropped_close_while_writer_busy_preserves_running_turn_and_pending_shel
             let _ = collect_until_shell_finished(&mut stream, &pending_id).await;
         }
 
+        engine.close_session(session_id).await.unwrap();
+    });
+}
+
+#[test]
+fn bug09_dropped_close_while_writer_busy_preserves_manual_compaction() {
+    struct GatedManualCompaction {
+        entered: Mutex<Option<oneshot::Sender<CancellationToken>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl CompactionStrategy for GatedManualCompaction {
+        fn name(&self) -> &str {
+            "gated-manual"
+        }
+
+        fn plan(&self, _records: &[Record], _tokens: u64, _limit: Option<u64>) -> CompactionPlan {
+            CompactionPlan::None
+        }
+
+        async fn compact(
+            &self,
+            input: CompactionInput,
+            cancel: CancellationToken,
+        ) -> Result<CompactionResult> {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(cancel.clone());
+            }
+            let rx = self.release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let mut rel = std::pin::pin!(rx);
+                let mut can = std::pin::pin!(cancel.cancelled());
+                let cancelled = std::future::poll_fn(|cx| {
+                    if can.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(true);
+                    }
+                    if rel.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(false);
+                    }
+                    Poll::Pending
+                })
+                .await;
+                if cancelled {
+                    return Err(EngineError::new(
+                        ErrorCode::Cancelled,
+                        "manual compaction cancelled",
+                    ));
+                }
+            }
+            Ok(CompactionResult {
+                summary: "manual-survived".into(),
+                boundary: input.boundary,
+                usage: None,
+                wait_duration_ms: 0,
+                completed_in_background: false,
+            })
+        }
+    }
+
+    block_on(async {
+        let backing = Arc::new(InMemoryStore::default());
+        let (store, gate_entered, gate_release) = HookedStore::new(Arc::clone(&backing)).with_gate(
+            false,
+            |r| matches!(r, Record::Shell(s) if s.command == "writer-holder"),
+        );
+        let env = Arc::new(ScriptedEnv::new());
+        let adapter = Arc::new(ScriptedAdapter::new());
+        adapter.push_outcome(Ok(text_outcome("first")));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let strategy = Arc::new(GatedManualCompaction {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let engine = Arc::new(
+            EngineBuilder::new(Arc::new(store) as Arc<dyn SessionStore>)
+                .with_clock(Arc::new(StepClock::new(1_000)))
+                .with_execution_environment(Arc::clone(&env) as _)
+                .with_connection(sample_connection("conn-a", None))
+                .with_api_adapter(Arc::clone(&adapter) as _)
+                .with_compaction_strategy(Arc::clone(&strategy) as _)
+                .build()
+                .unwrap(),
+        );
+        let session = engine.create_session(create_req()).await.unwrap();
+        let session_id = session.id();
+        let mut stream = session.subscribe(None).await.unwrap();
+        let t1 = session.submit_turn(TurnInput::text("hello")).await.unwrap();
+        let (_, reason, _) = collect_until_turn_finished(&mut stream, t1).await;
+        assert_eq!(reason, TurnFinishReason::Completed);
+
+        let compact_task = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.compact().await }
+        });
+        let compact_cancel = wait_signal("manual compaction entered", entered_rx).await;
+
+        let mut holder = env.push_ready();
+        let _holder_id = session
+            .exec_shell(shell_req("writer-holder"))
+            .await
+            .unwrap();
+        holder.close_output();
+        holder.finish_ok();
+        wait_signal("holder append entered", gate_entered).await;
+
+        {
+            let mut close_fut = Box::pin(engine.close_session(session_id));
+            let first_poll =
+                std::future::poll_fn(|cx| Poll::Ready(close_fut.as_mut().poll(cx))).await;
+            assert!(first_poll.is_pending());
+        }
+        assert!(!compact_cancel.is_cancelled());
+
+        let _ = gate_release.send(());
+        let _ = release_tx.send(());
+        wait_join("manual compaction", compact_task)
+            .await
+            .expect("manual compaction must survive a dropped close");
+        let snap = session.snapshot().await.unwrap();
+        assert!(snap.records.iter().any(|r| matches!(
+            r,
+            Record::Compaction(c) if c.summary == "manual-survived"
+        )));
+        assert!(backing.stored_records(session_id).iter().any(|r| matches!(
+            r,
+            Record::Compaction(c) if c.summary == "manual-survived"
+        )));
+        engine.close_session(session_id).await.unwrap();
+    });
+}
+
+#[test]
+fn bug09_spawn_completing_while_close_pending_then_dropped_is_accepted() {
+    block_on(async {
+        let backing = Arc::new(InMemoryStore::default());
+        let (store, gate_entered, gate_release) = HookedStore::new(Arc::clone(&backing)).with_gate(
+            false,
+            |r| matches!(r, Record::Shell(s) if s.command == "writer-holder"),
+        );
+        let env = Arc::new(ScriptedEnv::new());
+        let engine = Arc::new(
+            EngineBuilder::new(Arc::new(store) as Arc<dyn SessionStore>)
+                .with_clock(Arc::new(StepClock::new(1_000)))
+                .with_execution_environment(Arc::clone(&env) as _)
+                .with_connection(sample_connection("conn-a", None))
+                .with_api_adapter(Arc::new(ScriptedAdapter::new()) as _)
+                .build()
+                .unwrap(),
+        );
+        let session = engine.create_session(create_req()).await.unwrap();
+        let session_id = session.id();
+        let mut stream = session.subscribe(None).await.unwrap();
+
+        let mut holder = env.push_ready();
+        let _holder_id = session
+            .exec_shell(shell_req("writer-holder"))
+            .await
+            .unwrap();
+        holder.close_output();
+        holder.finish_ok();
+        wait_signal("holder append entered", gate_entered).await;
+
+        let (spawn_entered, spawn_release, mut spawn_ctrl) = env.push_gated();
+        let spawn_task = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.exec_shell(shell_req("pending-spawn")).await }
+        });
+        let spawn_cancel = wait_signal("spawn entered", spawn_entered).await;
+
+        let mut close_fut = Box::pin(engine.close_session(session_id));
+        let first_poll = std::future::poll_fn(|cx| Poll::Ready(close_fut.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending());
+
+        let _ = spawn_release.send(());
+        let spawn_result = wait_join("pending spawn", spawn_task).await;
+        drop(close_fut);
+
+        assert!(!spawn_cancel.is_cancelled());
+        let pending_id =
+            spawn_result.expect("spawn completing during a pending close must be accepted");
+        spawn_ctrl.close_output();
+        spawn_ctrl.finish_ok();
+        let _ = gate_release.send(());
+        let _ = collect_until_shell_finished(&mut stream, &pending_id).await;
         engine.close_session(session_id).await.unwrap();
     });
 }

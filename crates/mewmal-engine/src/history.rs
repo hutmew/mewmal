@@ -277,8 +277,8 @@ pub(crate) fn project_compaction_records(
     projected
 }
 
-fn boundary_splits_tool_exchange(records: &[Record], boundary: usize) -> bool {
-    let mut index = 0;
+fn boundary_splits_tool_exchange(records: &[Record], start: usize, boundary: usize) -> bool {
+    let mut index = start;
     while index < records.len() {
         let assistant_idx = index;
         let record = &records[index];
@@ -372,7 +372,7 @@ pub(crate) fn validate_planned_boundary(
         .with_detail("previous_covered_record_count", prev_covered)
         .with_detail("record_count", records.len()));
     }
-    if boundary_splits_tool_exchange(records, boundary.covered_record_count) {
+    if boundary_splits_tool_exchange(records, prev_covered, boundary.covered_record_count) {
         return Err(EngineError::new(
             ErrorCode::InvalidState,
             "compaction boundary splits a tool call from its result",
@@ -412,7 +412,7 @@ pub(crate) fn validate_compaction_result(
         .with_detail("max_allowed_record_count", max_allowed));
     }
 
-    if boundary_splits_tool_exchange(records, result.boundary.covered_record_count) {
+    if boundary_splits_tool_exchange(records, prev_covered, result.boundary.covered_record_count) {
         return Err(EngineError::new(
             ErrorCode::ProtocolError,
             "compaction result boundary splits a tool call from its result",
@@ -1681,5 +1681,230 @@ mod tests {
             projection::project_messages(&post_child),
             projection::project_messages(&records_with_post_denial)
         );
+    }
+
+    #[test]
+    fn compaction_boundary_validation_ignores_pre_compaction_split_denials() {
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let t3 = TurnId::new();
+        let c1 = CallId::parse("call-1").unwrap();
+        let c2 = CallId::parse("call-2").unwrap();
+        let c_post = CallId::parse("call-post").unwrap();
+
+        let tool_calls_assistant = |turn_id: TurnId, calls: &[&CallId], ts: u64| {
+            Record::Assistant(AssistantResponse {
+                turn_id,
+                attempt: 1,
+                selection: sample_selection("model-a"),
+                api_format: ApiFormat::Responses,
+                parts: calls
+                    .iter()
+                    .map(|id| {
+                        AssistantPart::ToolCall(ToolCall {
+                            id: (*id).clone(),
+                            name: "guarded".into(),
+                            arguments: serde_json::json!({}),
+                            provider_state: None,
+                        })
+                    })
+                    .collect(),
+                status: ResponseStatus::Completed,
+                reason: None,
+                usage: None,
+                effective_service_tier: None,
+                created_at_ms: ts,
+            })
+        };
+        let denied_approval = |turn_id: TurnId, call_id: &CallId, reason: &str, ts: u64| {
+            Record::Approval(ApprovalAudit {
+                turn_id,
+                call_id: call_id.clone(),
+                tool_name: "guarded".into(),
+                policy_name: "policy".into(),
+                approved: false,
+                reason: Some(reason.into()),
+                evidence: Map::new(),
+                created_at_ms: ts,
+            })
+        };
+        let executed_tool = |turn_id: TurnId, call_id: &CallId, ts: u64| {
+            Record::Tool(ToolExecution {
+                turn_id,
+                call: ToolCall {
+                    id: call_id.clone(),
+                    name: "guarded".into(),
+                    arguments: serde_json::json!({}),
+                    provider_state: None,
+                },
+                result: ToolResult {
+                    call_id: call_id.clone(),
+                    tool_name: "guarded".into(),
+                    status: ToolStatus::Succeeded,
+                    content: vec![ContentPart::Text { text: "ok".into() }],
+                    metadata: None,
+                },
+                created_at_ms: ts,
+            })
+        };
+        let compaction = |covered_record_count: usize, ts: u64| {
+            Record::Compaction(CompactionRecord {
+                id: CompactionId::new(),
+                summary: "prior summary".into(),
+                boundary: CompactionBoundary {
+                    covered_record_count,
+                    fingerprint: None,
+                },
+                wait_duration_ms: 0,
+                completed_in_background: false,
+                created_at_ms: ts,
+            })
+        };
+        let assert_accepted = |records: &[Record], boundary: usize| {
+            let planned = CompactionBoundary {
+                covered_record_count: boundary,
+                fingerprint: None,
+            };
+            assert!(
+                validate_planned_boundary(records, &planned).is_ok(),
+                "expected planned boundary {boundary} to be accepted"
+            );
+            let max_planned = CompactionBoundary {
+                covered_record_count: records.len(),
+                fingerprint: None,
+            };
+            let result = CompactionResult {
+                summary: "next summary".into(),
+                boundary: planned,
+                usage: None,
+                wait_duration_ms: 0,
+                completed_in_background: false,
+            };
+            assert!(
+                validate_compaction_result(records, records.len(), &max_planned, &result).is_ok(),
+                "expected compaction result boundary {boundary} to be accepted"
+            );
+        };
+        let assert_split_rejected = |records: &[Record], boundary: usize| {
+            let planned = CompactionBoundary {
+                covered_record_count: boundary,
+                fingerprint: None,
+            };
+            let plan_err = validate_planned_boundary(records, &planned).unwrap_err();
+            assert_eq!(plan_err.code, ErrorCode::InvalidState);
+
+            let max_planned = CompactionBoundary {
+                covered_record_count: records.len(),
+                fingerprint: None,
+            };
+            let result = CompactionResult {
+                summary: "next summary".into(),
+                boundary: planned,
+                usage: None,
+                wait_duration_ms: 0,
+                completed_in_background: false,
+            };
+            let res_err = validate_compaction_result(records, records.len(), &max_planned, &result)
+                .unwrap_err();
+            assert_eq!(res_err.code, ErrorCode::ProtocolError);
+        };
+
+        let assistant_idx = 2usize;
+
+        let shape1 = vec![
+            header(1),
+            user(t1, "two denials", 2),
+            tool_calls_assistant(t1, &[&c1, &c2], 3),
+            denied_approval(t1, &c1, "denied 1", 4),
+            denied_approval(t1, &c2, "denied 2", 5),
+            user(t2, "after", 6),
+        ];
+        assert_accepted(&shape1, assistant_idx);
+        assert_split_rejected(&shape1, assistant_idx + 1);
+        assert_split_rejected(&shape1, assistant_idx + 2);
+        for boundary in (assistant_idx + 3)..=shape1.len() {
+            assert_accepted(&shape1, boundary);
+        }
+
+        let shape2 = vec![
+            header(1),
+            user(t1, "two denials", 2),
+            tool_calls_assistant(t1, &[&c1, &c2], 3),
+            denied_approval(t1, &c1, "denied 1", 4),
+            denied_approval(t1, &c2, "denied 2", 5),
+            compaction(assistant_idx + 1, 6),
+            user(t2, "after", 7),
+        ];
+        for boundary in (assistant_idx + 2)..=shape2.len() {
+            assert_accepted(&shape2, boundary);
+        }
+
+        let shape3 = vec![
+            header(1),
+            user(t1, "two denials", 2),
+            tool_calls_assistant(t1, &[&c1, &c2], 3),
+            denied_approval(t1, &c1, "denied 1", 4),
+            denied_approval(t1, &c2, "denied 2", 5),
+            compaction(assistant_idx + 2, 6),
+            user(t2, "after", 7),
+        ];
+        for boundary in (assistant_idx + 3)..=shape3.len() {
+            assert_accepted(&shape3, boundary);
+        }
+
+        let shape4 = vec![
+            header(1),
+            user(t1, "single denial", 2),
+            tool_calls_assistant(t1, &[&c1], 3),
+            denied_approval(t1, &c1, "denied 1", 4),
+            compaction(assistant_idx + 1, 5),
+            user(t2, "after", 6),
+        ];
+        for boundary in (assistant_idx + 2)..=shape4.len() {
+            assert_accepted(&shape4, boundary);
+        }
+
+        for prev_covered in [assistant_idx + 1, assistant_idx + 2] {
+            let shape5 = vec![
+                header(1),
+                user(t1, "executed then denied", 2),
+                tool_calls_assistant(t1, &[&c1, &c2], 3),
+                executed_tool(t1, &c1, 4),
+                denied_approval(t1, &c2, "denied 2", 5),
+                compaction(prev_covered, 6),
+                user(t2, "after", 7),
+            ];
+            for boundary in (prev_covered + 1)..=shape5.len() {
+                assert_accepted(&shape5, boundary);
+            }
+        }
+
+        let mut with_post_denial = shape2;
+        let post_assistant_idx = with_post_denial.len();
+        with_post_denial.push(tool_calls_assistant(t2, &[&c_post], 8));
+        with_post_denial.push(denied_approval(t2, &c_post, "post denial", 9));
+        with_post_denial.push(user(t3, "final", 10));
+        for boundary in (assistant_idx + 2)..=post_assistant_idx {
+            assert_accepted(&with_post_denial, boundary);
+        }
+        assert_split_rejected(&with_post_denial, post_assistant_idx + 1);
+        for boundary in (post_assistant_idx + 2)..=with_post_denial.len() {
+            assert_accepted(&with_post_denial, boundary);
+        }
+
+        let post_at_start = vec![
+            header(1),
+            user(t1, "pre", 2),
+            tool_calls_assistant(t1, &[&c1], 3),
+            denied_approval(t1, &c1, "pre denial", 4),
+            tool_calls_assistant(t2, &[&c_post], 5),
+            denied_approval(t2, &c_post, "post denial at boundary", 6),
+            compaction(4, 7),
+            user(t3, "final", 8),
+        ];
+        assert_split_rejected(&post_at_start, 5);
+        for boundary in 6..=post_at_start.len() {
+            assert_accepted(&post_at_start, boundary);
+        }
     }
 }
