@@ -262,19 +262,15 @@ pub(crate) fn project_compaction_records(
     };
 
     let slice = &prefix[start..];
-    let (mut materialized_denials, mut sanitized_tools) = prepare_model_visible_denials(slice);
+    let mut materialized_denials = materialize_orphan_denied_tool_records(slice);
     for (idx, record) in slice.iter().enumerate() {
         if let Some((_, synthesized)) = materialized_denials.remove(&idx) {
             projected.push(synthesized);
             continue;
         }
-        if let Some(sanitized) = sanitized_tools.remove(&idx) {
-            projected.push(sanitized);
-            continue;
-        }
         if record.is_model_visible() && !matches!(record, Record::Compaction(_) | Record::Rewind(_))
         {
-            projected.push(sanitize_standalone_tool_record(record));
+            projected.push(record.clone());
         }
     }
     projected
@@ -509,23 +505,10 @@ pub(crate) fn build_initial_session_records(
     records
 }
 
-fn sanitize_standalone_tool_record(record: &Record) -> Record {
-    match record {
-        Record::Tool(tool) => {
-            let mut cloned = tool.clone();
-            cloned.result =
-                projection::sanitize_tool_result_for_model(&tool.result, None).into_owned();
-            Record::Tool(cloned)
-        }
-        other => other.clone(),
-    }
-}
-
-fn prepare_model_visible_denials(
+fn materialize_orphan_denied_tool_records(
     source_records: &[Record],
-) -> (HashMap<usize, (usize, Record)>, HashMap<usize, Record>) {
+) -> HashMap<usize, (usize, Record)> {
     let mut materialized = HashMap::new();
-    let mut sanitized_tools = HashMap::new();
     let mut index = 0;
     while index < source_records.len() {
         let record = &source_records[index];
@@ -550,7 +533,6 @@ fn prepare_model_visible_denials(
         }
 
         let mut matched: HashSet<&CallId> = HashSet::new();
-        let mut matched_tool_slots: HashMap<&CallId, (usize, &ToolExecution)> = HashMap::new();
         let mut denied_slots: HashMap<&CallId, (usize, &ApprovalAudit)> = HashMap::new();
         while index < source_records.len() {
             let next_idx = index;
@@ -573,9 +555,6 @@ fn prepare_model_visible_denials(
                     index += 1;
                     if expected_calls.contains_key(&tool.result.call_id) {
                         matched.insert(&tool.result.call_id);
-                        matched_tool_slots
-                            .entry(&tool.result.call_id)
-                            .or_insert((next_idx, tool));
                     }
                 }
                 Record::Process(process) => {
@@ -592,14 +571,6 @@ fn prepare_model_visible_denials(
         }
 
         for (call_id, (slot_idx, audit)) in denied_slots {
-            if let Some(&(tool_idx, tool)) = matched_tool_slots.get(call_id) {
-                let mut cloned = tool.clone();
-                cloned.result =
-                    projection::sanitize_tool_result_for_model(&tool.result, Some(audit))
-                        .into_owned();
-                sanitized_tools.insert(tool_idx, Record::Tool(cloned));
-                continue;
-            }
             if matched.contains(call_id) {
                 continue;
             }
@@ -618,7 +589,7 @@ fn prepare_model_visible_denials(
             );
         }
     }
-    (materialized, sanitized_tools)
+    materialized
 }
 
 pub(crate) fn build_forked_records(
@@ -647,8 +618,7 @@ pub(crate) fn build_forked_records(
             _ => None,
         })
         .collect();
-    let (mut materialized_denials, mut sanitized_tools) =
-        prepare_model_visible_denials(source_records);
+    let mut materialized_denials = materialize_orphan_denied_tool_records(source_records);
     materialized_denials.retain(|&slot_idx, (assistant_idx, _)| {
         !compaction_boundaries
             .iter()
@@ -682,10 +652,6 @@ pub(crate) fn build_forked_records(
             records.push(synthesized);
             continue;
         }
-        if let Some(sanitized) = sanitized_tools.remove(&idx) {
-            records.push(sanitized);
-            continue;
-        }
         match record {
             Record::Compaction(compaction) => {
                 let mut cloned = compaction.clone();
@@ -696,7 +662,7 @@ pub(crate) fn build_forked_records(
                 cloned.boundary.covered_record_count = index_map[old_covered];
                 records.push(Record::Compaction(cloned));
             }
-            other => records.push(sanitize_standalone_tool_record(other)),
+            other => records.push(other.clone()),
         }
     }
 
