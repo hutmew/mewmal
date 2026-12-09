@@ -121,7 +121,7 @@ EngineError {
 - `AskUser`: 構造化された設問（単一選択・複数選択・自由記述）を提示し、設問 ID・候補 ID に紐づいた回答・タイムアウト・キャンセルを受け取る。
 - `Custom`: 拡張モジュールや将来のクライアント連携向けの汎用対話枠。
 
-双方向トランスポート（In-process / WebSocket / gRPC / ACP）は同一接続内で往復させ、HTTP+SSE では `InteractionRequested` イベント通知と `POST` による `reply_interaction` で完結させます。
+双方向トランスポート（In-process / WebSocket / gRPC / ACP）は同一接続内で往復させ、HTTP+SSE では `InteractionRequested` イベント通知と `POST` による `reply_interaction` で完結させます。ツール実行中（`Tool::execute`）は `ToolExecutionSink` の型付きメソッド（`ask_user` / `request_custom`）経由でのみ `AskUser` / `Custom` を発行でき（`ToolApproval` は公開しない）、入力検証（`AskUserPrompt::validate`、非空 `name`）を通過した要求だけを登録します。ターン継続中にツール側の待機破棄やバッチ失敗に伴う中断が発生した場合は、保留中エントリを削除して `EngineEvent::InteractionCancelled { id }` を発行し、`snapshot().pending_interactions` とイベントストリームの整合を保ちます。
 
 ### 5.3 セッション操作（`Engine` / `SessionHandle`）
 
@@ -141,12 +141,12 @@ EngineError {
 | Port Trait | 責務 | 設計上のポイント |
 | --- | --- | --- |
 | `ExecutionEnvironment` | FS 操作（読取・書込・一覧・メタデータ）とコマンド実行・出力ストリーム・プロセス停止 | エンジン本体（認証・セッション永続化）とワークスペース実行を分離。既定はホスト実行とし、将来のサンドボックス・コンテナ・リモート実行へ差し替え可能にする。`CommandHandle::kill` はプロセスの終了を確認するまで待機して `Ok(())` を返す（終了を確認できない場合はエラーを返す）契約とし、`CommandHandle::wait` は `kill` 失敗を跨いで再呼び出ししても同一プロセスの終了を観測できるキャンセル安全な契約とする。`wait` がエラーを返した場合は（セッションクローズ中を除き）プロセス状態を `Unknown` として `Warning` を通知しつつ監視を継続し、`retryable: true` のエラーは指数バックオフ付きで再観測して終了を確定させる（非リトライエラー時は `wait` 再呼び出しを止め、設定済みタイムアウト・`stop_process`・`close_session` による終了を待つ）。手動 Shell の監視タスクがパニック等で異常終了した場合は（セッションクローズ中を除き）アクティブプロセスから除外し、`finished_at_ms: Some(_)` を伴う終端の `ProcessStatus::Unknown` と `EngineEvent::Warning`（`ErrorCode::Internal`）を通知して、`wait` エラー監視継続中（`finished_at_ms: None`）と区別する |
-| `Tool` / `ToolProvider` | スキーマ定義、動的 `instructions`、引数検証と承認プレビュー生成（`prepare`）、排他ロックキー返却、実行（`execute`） | Built-in（FS / Bash / Web / AskUser）、MCP、Subagent、クライアント側カスタムツールを同一配列で扱う。`Tool::prepare` は渡された `ToolCall.id` と `ToolCall.name` を保持する契約とし、いずれかを改変した場合は実行せず元の識別子で失敗ツール結果（`ProtocolError`）を返す |
-| `ApprovalPolicy` | ツール呼び出しに対する `Allow` / `Deny` / `AskInteraction` 判定 | Manual・AlwaysApprove・AlwaysDeny・ルールベース・Jev 自動判定を差し替え可能にする |
+| `Tool` / `ToolProvider` | スキーマ定義、動的 `instructions`、引数検証と承認プレビュー生成（`prepare`）、排他ロックキー返却、実行（`execute`） | Built-in（FS / Bash / Web / AskUser）、MCP、Subagent、クライアント側カスタムツールを同一配列で扱う。`Tool::prepare` は渡された `ToolCall.id` と `ToolCall.name` を保持する契約とし、いずれかを改変した場合は実行せず元の識別子で失敗ツール結果（`ProtocolError`）を返す。`Tool::execute` には `ToolExecutionSink` を渡し、出力チャンク配信（`emit_output`）に加えて `ask_user` / `request_custom` のみを世代・バッチキャンセルに紐づけて提供する（`ToolContext` には対話口を持たせず `prepare` 以前からの発行を型で防ぐ） |
+| `ApprovalPolicy` | ツール呼び出しに対する `Allow` / `Deny` / `AskInteraction` 判定 | Manual・AlwaysApprove・AlwaysDeny・ルールベース・Jev 自動判定を差し替え可能にする。`ApprovalContext` はバッチ単位で不変共有された `history: Arc<[Record]>` と `project_instructions: Arc<str>` を渡し、呼び出し件数に応じた履歴の深い複製を行わない |
 | `ApiAdapter` | `PreparedRequest` から各 LLM API へのリクエスト変換、SSE 復元、usage 正規化、不透明 `ProviderState` の再送判定 | API 形式追加時にコアの会話ループ・永続化・UI アダプタを変更しない。1 つの完了応答（`ResponseStatus::Completed`）に含まれる `ToolCall.id` は応答内で一意である契約とし、重複 ID はエンジンが `ProtocolError` の失敗試行として拒否する |
 | `OAuthProvider` | OAuth フロー開始・交換・ポーリング・更新・HTTP 認証適用・任意のモデル一覧/アカウント情報取得 | コアに特定ベンダー型を持たせない。認証レコードは共通トークン＋不透明 `metadata` とする。エンジン本体はクライアント起点の OAuth フロー開始・中断・ログアウトと資格情報保存／削除を担い、LLM 呼び出し時の自動 `refresh`（single-flight 直列化）と `auth_headers` 解決は `mewmal-auth` の共有認証ランタイム層へ分離する |
 | `CredentialStore` | API キー・OAuth 資格情報の永続化と更新ロック | 既定は `0600` ファイル（パス注入可）とし、Keychain や外部シークレット管理へ差し替え可能。OAuth 資格情報の既定キーは 1 パス単射エスケープ（`%` → `%25`、`:` → `%3A`）を用いた `oauth:{encoded_provider_id}` とする |
-| `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能。`SessionWriter::append` が成功（`Ok(())`）を返した時点でレコードは再起動後も復元可能（永続化済み）である契約とし、エラーを返したときは可視レコードを残さない原子契約（エンジンはエラーを未コミット扱い）とする。`flush` はクローズ時の最終同期用 |
+| `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能。`SessionStore::create(header, initial_records, metadata)` は先頭の `Record::Session(header)`・後続の初期レコード列・初期メタデータを原子的に永続化して排他ロック付き `SessionWriter` を返す契約とし、エラー時は `open` / `list` から見える未完了セッションを残さない。`SessionWriter::append` が成功（`Ok(())`）を返した時点でレコードは再起動後も復元可能（永続化済み）である契約とし、エラーを返したときは可視レコードを残さない原子契約（エンジンはエラーを未コミット扱い）とする。`SessionWriter` は生存期間中セッションの排他ロックを保持し `Drop` で解放する契約とし、`Engine::close_session` は `flush()` 後に `SessionWriter` を破棄してから完了する（呼び出し側に `SessionHandle` クローンが残っていても排他ロックを持ち越さない） |
 | `ModelCatalogSource` | モデル定義・能力・料金メタデータの供給 | 同梱・リモート配信・ユーザー上書き・ローカル実行時取得を合成可能にする |
 | `InstructionProvider` | グローバル／ワークスペース／パス発見時の指示テキスト供給 | `AGENTS.md` / `CLAUDE.md` や `@path` 展開を差し替え可能にする |
 | `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | `plan` は履歴・推定トークン数・モデル上限 `context_limit: Option<u64>`（能力不明または 0 のときは `None`）から `CompactionBoundary` を返し、`compact` には全履歴から直前の有効要約を引き継いだ `..boundary.covered_record_count` のモデル可視投影（`include_in_context == false` の Shell・監査・失敗試行を除外し、`Record::Tool`・`Record::Process` 欠落時の拒否 `Approval` は `ToolStatus::Denied` の `Record::Tool` として実体化）と `EngineConfig.max_summary_tokens`（既定 30,000）を渡す。非空要約・境界単調増加・範囲内・ツール呼び出し/結果（欠落時の拒否 `Approval` を含む）の分断禁止・`fingerprint`・世代一致の検証と採用（`CompactionAttempt` / `Compaction` 追記）、および `CompactNow` 待機中の背景失敗時の同期一回要約フォールバックはコアが担う |
@@ -158,9 +158,9 @@ EngineError {
 
 実装とテストは、以下の不変条件を常に維持することを保証します。
 
-1. **ツール実行の安全性**: モデル応答が完了するまで副作用を伴うツールを実行しない。同一 `Engine` 内の複数呼び出しおよび複数セッションを跨いで、同一 `ResourceLock`（例: 正規化済み絶対ファイルパス）を持つ変更系ツールは直列化し、無関係な呼び出しは並列実行できる。複数 `ToolProvider` 間でツール名が衝突した場合は先勝ちとし、`EngineEvent::Warning` で通知する。
-2. **承認と隔離の独立**: 実行環境がホストかサンドボックスかに応じて承認ポリシーを暗黙に変更しない。承認拒否はエラーツール結果としてモデルへ返し、ターン中断（`interrupt`）と区別する。承認済みの `ApprovalAudit` はツール実行開始前に永続化し、承認ポリシーの評価エラー時はフェイルクローズで拒否しつつエラー情報（`code` / `retryable`、および空でない場合は `details`）を監査証拠に記録する。
+1. **ツール実行の安全性**: モデル応答が完了するまで副作用を伴うツールを実行しない。同一バッチ内で `prepare` が確定した `ResourceLock`（例: 正規化済み絶対ファイルパス）が重複する呼び出しは、承認評価自体は並列に進めつつ、ロック取得と `Tool::execute` はモデルの呼び出し順に厳密に直列化する（先行呼び出しが終了・拒否・失敗して永続化を完了してから後続を実行する）。複数セッションを跨ぐ同一 `ResourceLock` も直列化し、無関係な呼び出しは並列実行できる。複数 `ToolProvider` 間でツール名が衝突した場合は先勝ちとし、`EngineEvent::Warning` で通知する。
+2. **承認と隔離の独立**: 実行環境がホストかサンドボックスかに応じて承認ポリシーを暗黙に変更しない。承認拒否はエラーツール結果としてモデルへ返し、ターン中断（`interrupt`）と区別する。承認済みの `ApprovalAudit` はツール実行開始前に永続化し、承認ポリシーの評価エラー時はフェイルクローズで拒否しつつエラー情報（`code` / `retryable` / `message`、および空でない場合は `details`）を `Record::Approval.evidence` のみに記録する。ポリシーの監査証拠および評価エラー詳細はモデル向け `ToolResult.metadata` へコピーしない（承認拒否の `ToolResult` は常に `metadata: None` とし、評価エラー時のモデル向け本文は固定文言 `"approval policy evaluation failed"` とする）。通常の拒否・孤立拒否監査からの合成投影・`fork` 時の実体化は同一の拒否 `ToolResult` 形式を生成し、ポリシー拒否時の空・空白理由は監査記録時点で `"tool execution denied"` へ正規化することで、ポリシー名が `"interaction"` の場合もユーザー対話拒否の既定文言 `"tool execution denied by user"` と混同しない。
 3. **履歴の非破壊と整合性**: 圧縮（Compaction）は元レコードを削除せず境界レコードを追記する。巻き戻し（Rewind）確定時のみ原子的置換を行い、削除区間の消費量は `UsageArchive` として保全する。不透明な `ProviderState` は保存時に改変しない。
-4. **コンテキスト投影の厳格さ**: `include_in_context == false` の手動 Shell 記録、失敗した生成試行、監査レコードを通常会話のモデル入力へ混入させない。
+4. **コンテキスト投影の厳格さ**: `include_in_context == false` の手動 Shell 記録、失敗した生成試行、監査レコードおよびその `evidence`・評価エラー詳細を、通常会話のモデル入力・圧縮入力・子セッション引き継ぎへ混入させない。
 5. **世代整合性**: 中断・巻き戻し・セッション切替前の世代に属する非同期結果（ストリーム差分・タイトル・背景圧縮・遅延ツール結果）を新しい状態へ適用しない。
 6. **データ非依存の検証**: コアの正当性は特定のモデル名・料金表・プロバイダー一覧に依存しない。

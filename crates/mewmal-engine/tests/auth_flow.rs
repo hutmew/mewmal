@@ -9,7 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mewmal_core::{
     ApiFormat, AuthFlowEvent, AuthFlowStart, BoxEventStream, ConnectionId, EngineError,
-    EngineEvent, ErrorCode, EventEnvelope, ProviderId, Result, SessionHeader, SessionId,
+    EngineEvent, ErrorCode, EventEnvelope, ProviderId, Record, Result, SessionHeader, SessionId,
+    SessionMetadata,
     ports::{
         AuthHeader, AuthIdentity, CatalogModel, Credential, CredentialStore, Engine,
         OAuthCredentials, OAuthFlowHandle, OAuthMethod, OAuthProvider, SessionFilter,
@@ -95,7 +96,12 @@ struct StubSessionStore;
 
 #[async_trait]
 impl SessionStore for StubSessionStore {
-    async fn create(&self, _header: SessionHeader) -> Result<Box<dyn SessionWriter>> {
+    async fn create(
+        &self,
+        _header: SessionHeader,
+        _initial_records: Vec<Record>,
+        _metadata: SessionMetadata,
+    ) -> Result<Box<dyn SessionWriter>> {
         Err(EngineError::new(
             ErrorCode::UnsupportedCapability,
             "not used in auth flow tests",

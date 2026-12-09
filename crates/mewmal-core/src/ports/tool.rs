@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::content::ContentPart;
 use crate::error::Result;
 use crate::id::{CallId, SessionId, TurnId};
-use crate::interaction::ToolApprovalPreview;
+use crate::interaction::{AskUserOutcome, AskUserPrompt, ToolApprovalPreview};
 use crate::ports::execution::ExecutionEnvironment;
 use crate::record::{ToolCall, ToolStatus};
 
@@ -66,8 +66,13 @@ pub struct ToolExecutionOutput {
     pub metadata: Option<Value>,
 }
 
-pub trait ToolOutputSink: Send + Sync {
+#[async_trait]
+pub trait ToolExecutionSink: Send + Sync {
     fn emit_output(&self, call_id: &CallId, chunk: String);
+
+    async fn ask_user(&self, prompt: AskUserPrompt) -> Result<AskUserOutcome>;
+
+    async fn request_custom(&self, name: String, payload: Value) -> Result<Value>;
 }
 
 #[async_trait]
@@ -80,7 +85,7 @@ pub trait Tool: Send + Sync {
         &self,
         prepared: PreparedToolCall,
         ctx: &ToolContext,
-        sink: &dyn ToolOutputSink,
+        sink: &dyn ToolExecutionSink,
         cancel: CancellationToken,
     ) -> Result<ToolExecutionOutput>;
 }

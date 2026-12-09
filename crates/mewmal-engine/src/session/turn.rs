@@ -91,8 +91,13 @@ struct FencedToolBridge {
 
 #[async_trait]
 impl ToolRuntimeBridge for FencedToolBridge {
-    fn emit_event(&self, event: EngineEvent) -> bool {
-        self.inner.emit_fenced(self.generation, event)
+    fn emit_event(&self, event: EngineEvent, cancel: &CancellationToken) -> bool {
+        self.inner
+            .emit_fenced_with_cancel(self.generation, event, cancel)
+    }
+
+    fn cancel_batch(&self, cancel: &CancellationToken) {
+        self.inner.cancel_batch_fenced(self.generation, cancel);
     }
 
     async fn request_interaction(
@@ -106,7 +111,7 @@ impl ToolRuntimeBridge for FencedToolBridge {
                 .core
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if !core.is_turn_active_uncancelled(self.generation) {
+            if cancel.is_cancelled() || !core.is_turn_active_uncancelled(self.generation) {
                 return Err(EngineError::new(
                     ErrorCode::Cancelled,
                     "turn generation superseded",
@@ -132,6 +137,13 @@ impl ToolRuntimeBridge for FencedToolBridge {
             let mut core = inner.core.lock().unwrap_or_else(|err| err.into_inner());
             if !core.is_turn_active(generation) {
                 core.interactions.remove(id);
+            } else if core.is_turn_active_uncancelled(generation) {
+                let SessionCore {
+                    interactions,
+                    events,
+                    ..
+                } = &mut *core;
+                interactions.cancel_interaction(id, inner.id, events, inner.deps.clock.as_ref());
             }
         })
         .await
@@ -490,19 +502,19 @@ impl SessionInner {
                 Vec::new()
             };
             if !tool_calls.is_empty() {
-                let history_snapshot = {
+                let history_snapshot: Arc<[Record]> = {
                     let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
                     if !core.is_turn_active_uncancelled(generation) {
                         return;
                     }
-                    core.records.clone()
+                    Arc::from(core.records.as_slice())
                 };
                 let batch_ctx = ToolBatchContext {
                     advertised_tools: collected_tools.owners,
                     approval_policy: Arc::clone(&self.deps.approval_policy),
                     locks: Arc::clone(&self.deps.locks),
                     tool_ctx,
-                    project_instructions,
+                    project_instructions: Arc::from(project_instructions),
                     history_snapshot,
                     clock: Arc::clone(&self.deps.clock),
                     bridge: Arc::new(FencedToolBridge {

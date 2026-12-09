@@ -1,9 +1,9 @@
 # AGENTS.md
 
-このリポジトリで作業する AI エージェント向けの指針です。
+Guidelines for AI agents working in this repository.
 
-- 開発原則、コメント規約、テスト設計方針、検証手順は [CONTRIBUTING.md](CONTRIBUTING.md) に従うこと。
-- 設計は [docs/design.md](docs/design.md) を参照すること。
-- 新しいドキュメントファイルを勝手に作らないこと。設計の更新が必要な場合は `docs/design.md` を現在の仕様として直接更新する。
-- アーキテクチャ境界、公開契約、永続化形式、セキュリティ・権限境界に影響する未合意の判断が生じた場合は、独断で進めず選択肢と影響を整理してユーザーへ確認すること。
-- ワークツリー上に存在するユーザーの未コミット変更を上書き・破棄・混入しないこと。
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for development principles, comment guidelines, testing policy, and verification steps.
+- Refer to [docs/design.md](docs/design.md) for the system design.
+- Do not create new documentation files on your own. When design updates are needed, update `docs/design.md` directly to reflect the current specification.
+- When an unagreed decision arises that affects architectural boundaries, public contracts, persistence formats, or security/permission boundaries, do not proceed unilaterally; lay out the options and their impact and confirm with the user.
+- Do not overwrite, discard, or mix in uncommitted user changes already present in the worktree.

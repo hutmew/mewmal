@@ -33,7 +33,7 @@ pub use store::{
 };
 pub use tool::{
     PreparedToolCall, ResourceLock, Tool, ToolContext, ToolDefinition, ToolExecutionOutput,
-    ToolOutputSink, ToolProvider,
+    ToolExecutionSink, ToolProvider,
 };
 
 #[cfg(test)]
@@ -54,7 +54,7 @@ mod tests {
         assert_dyn_port::<dyn CommandHandle>();
         assert_dyn_port::<dyn Tool>();
         assert_dyn_port::<dyn ToolProvider>();
-        assert_dyn_port::<dyn ToolOutputSink>();
+        assert_dyn_port::<dyn ToolExecutionSink>();
         assert_dyn_port::<dyn ApprovalPolicy>();
         assert_dyn_port::<dyn ApiAdapter>();
         assert_dyn_port::<dyn GenerationSink>();

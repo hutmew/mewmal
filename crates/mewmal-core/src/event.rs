@@ -166,6 +166,9 @@ pub enum EngineEvent {
         id: InteractionId,
         response: InteractionResponse,
     },
+    InteractionCancelled {
+        id: InteractionId,
+    },
     SteerQueued {
         turn_id: TurnId,
         queued_count: usize,
@@ -281,6 +284,14 @@ mod tests {
             EventEnvelope {
                 seq: 3,
                 timestamp_ms: 102,
+                session_id: Some(SessionId::new()),
+                event: EngineEvent::InteractionCancelled {
+                    id: InteractionId::new(),
+                },
+            },
+            EventEnvelope {
+                seq: 4,
+                timestamp_ms: 103,
                 session_id: Some(SessionId::new()),
                 event: EngineEvent::TurnFinished {
                     turn_id: TurnId::new(),

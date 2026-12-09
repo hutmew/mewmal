@@ -2,11 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use mewmal_core::{
-    ApprovalAudit, AssistantPart, CallId, CompactionBoundary, ConnectionId, ContentPart,
-    EngineError, ErrorCode, ModelCost, ModelId, ModelSelection, Record, ResponseStatus, Result,
-    RewindRecord, RewindTarget, SelectionChange, SelectionPatch, SessionConfig,
-    SessionConfigChange, ToolCall, ToolExecution, ToolResult, ToolStatus, TurnId, Usage,
-    UsageArchive, ports::CompactionResult, record::InstructionDiscovery,
+    ApprovalAudit, AssistantPart, CallId, CompactionBoundary, ConnectionId, EngineError, ErrorCode,
+    ModelCost, ModelId, ModelSelection, Record, ResponseStatus, Result, RewindRecord, RewindTarget,
+    SelectionChange, SelectionPatch, SessionConfig, SessionConfigChange, ToolCall, ToolExecution,
+    TurnId, Usage, UsageArchive, ports::CompactionResult, record::InstructionDiscovery,
 };
 
 use crate::projection;
@@ -576,7 +575,6 @@ fn materialize_orphan_denied_tool_records(
                 continue;
             }
             let call = expected_calls[call_id];
-            let reason = projection::denied_approval_reason(audit);
             materialized.insert(
                 slot_idx,
                 (
@@ -584,15 +582,7 @@ fn materialize_orphan_denied_tool_records(
                     Record::Tool(ToolExecution {
                         turn_id: assistant.turn_id,
                         call: call.clone(),
-                        result: ToolResult {
-                            call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            status: ToolStatus::Denied,
-                            content: vec![ContentPart::Text {
-                                text: reason.to_string(),
-                            }],
-                            metadata: None,
-                        },
+                        result: projection::build_denied_tool_result(call, audit),
                         created_at_ms: audit.created_at_ms,
                     }),
                 ),
@@ -607,7 +597,6 @@ pub(crate) fn build_forked_records(
     child_config: &SessionConfig,
     selection_cleared: bool,
     instruction_directories: Vec<PathBuf>,
-    initial_store_len: usize,
     now: u64,
 ) -> Vec<Record> {
     let mut records = build_initial_session_records(
@@ -616,7 +605,7 @@ pub(crate) fn build_forked_records(
         instruction_directories,
         now,
     );
-    let base_offset = initial_store_len + records.len();
+    let base_offset = 1 + records.len();
     let compaction_boundaries: Vec<usize> = source_records
         .iter()
         .filter_map(|record| match record {
@@ -921,7 +910,7 @@ mod tests {
             selection: Some(sample_selection("model-a")),
             read_only: true,
         };
-        let appended = build_forked_records(&source_records, &child_config, false, vec![], 1, 10);
+        let appended = build_forked_records(&source_records, &child_config, false, vec![], 10);
         let mut child_records = vec![header(10)];
         child_records.extend(appended);
 
@@ -1549,8 +1538,7 @@ mod tests {
                 .any(|record| matches!(record, Record::Tool(_) | Record::Approval(_)))
         );
 
-        let appended =
-            build_forked_records(&records, &SessionConfig::default(), false, vec![], 1, 10);
+        let appended = build_forked_records(&records, &SessionConfig::default(), false, vec![], 10);
         let mut child = vec![header(10)];
         child.extend(appended);
 
@@ -1644,7 +1632,6 @@ mod tests {
             &SessionConfig::default(),
             false,
             vec![],
-            1,
             20,
         );
         let mut post_child = vec![header(20)];

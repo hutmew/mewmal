@@ -74,7 +74,12 @@ pub trait SessionWriter: Send + Sync {
 
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    async fn create(&self, header: SessionHeader) -> Result<Box<dyn SessionWriter>>;
+    async fn create(
+        &self,
+        header: SessionHeader,
+        initial_records: Vec<Record>,
+        metadata: SessionMetadata,
+    ) -> Result<Box<dyn SessionWriter>>;
 
     async fn open(&self, session_id: SessionId) -> Result<Box<dyn SessionWriter>>;
 

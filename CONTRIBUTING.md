@@ -1,60 +1,59 @@
 # Contributing to Mewmal
 
-Mewmal は、ツール実行・セッション管理・マルチ API 通信を備えたヘッドレス AI エージェントエンジンです。アーキテクチャと公開契約は [docs/design.md](docs/design.md) を正本とします。
+Mewmal is a headless AI agent engine with tool execution, session management, and multi-API communication. The authoritative specification for its architecture and public contracts is [docs/design.md](docs/design.md).
 
-## 設計・実装の基本原則
+## Core Design and Implementation Principles
 
-- **コアの独立性を保つ**: コアエンジンは UI・表示言語（i18n）・特定トランスポートに依存しません。エラーは型付きエラーコードと構造化データとして返し、表示整形と翻訳はクライアント側で行います。
-- **外部注入できる境界にする**: 保存先ディレクトリ（既定 `~/.mewmal`）、ストレージ実装、API アダプタ、OAuth プロバイダー、ツール、承認ポリシー、実行環境は Trait と設定で外部注入できるようにし、ロジックへ固定値をハードコードしません。
-- **特定ベンダー固有の仕様をコアへ漏らさない**: ベンダー固有のプラン名、速度ティア、ヘッダー、認証クレームはコア型へ埋め込まず、汎用オプションまたはプロバイダー実装側へ閉じ込めます。
-- **暗黙のフォールバックを避ける**: 不正な設定・検証失敗・認証失敗を黙って別値や別経路へ切り替えず、構造化エラーとして明示的に返します。
+- **Keep the core independent**: The core engine does not depend on any UI, display language (i18n), or specific transport. Return typed error codes and structured data from the engine, and leave presentation formatting and translation to clients.
+- **Keep external boundaries injectable**: Inject the storage directory (default `~/.mewmal`), storage backend, API adapters, OAuth providers, tools, approval policies, and execution environments through traits and configuration rather than hardcoding fixed values into core logic.
+- **Do not leak vendor-specific details into the core**: Keep vendor-specific plan names, speed tiers, headers, and authentication claims out of core types; encapsulate them in generic options or provider implementations.
+- **Avoid silent fallbacks**: Do not silently switch invalid configuration, validation failures, or authentication failures to alternate values or code paths; return explicit structured errors.
+- **Avoid complex backward-compatibility logic in core flows**: Handle old-format conversion, data migration, and configuration migration in dedicated migration or boundary layers rather than accumulating fallbacks, version branches, or dual-read/dual-write paths in normal logic. If omitting compatibility could affect existing environments, data, or users, confirm with the maintainer before implementing. Before release, when no affected users or persisted data exist, do not speculatively add compatibility for non-existent legacy formats or data.
 
-## コメント規約
+## Comment Guidelines
 
-コードの意図は命名・型・構造で表現することを基本とし、読めば自明なコメントは書きません。
+Express intent through naming, types, and structure. Do not write comments that merely restate what is obvious from the code.
 
-書かないコメントの例:
+Examples of comments not to write:
 
 ```rust
-// 消費税: 8%
+// Tax rate: 8%
 const TAX: f64 = 1.08;
 
-// 元の料金に消費税をかけた金額を value にする
+// Multiply base price by tax rate to get value
 let value = raw_value * TAX;
 ```
 
-コメントを書いてよいのは、コード単体からは読み取れない以下の情報に限ります。
+Write comments only for information that cannot be read directly from the code:
 
-- 安全性やドメイン上の非自明な不変条件
-- 外部プロトコル・OS・並行処理上の制約やライフサイクルの注意点
-- 意図的なトレードオフや将来判断が必要な具体的な TODO（根拠付き）
+- Non-obvious safety constraints or domain invariants
+- External protocol, OS, or concurrency constraints and lifecycle caveats
+- Intentional trade-offs or concrete TODOs requiring a future decision (with rationale)
 
-## テスト設計方針
+## Testing Policy
 
-**テストは「現在のデータや状態のスナップショット」ではなく、「条件・不変条件・状態遷移・境界エラー」を評価します。**
+**Tests must verify rules, invariants, state transitions, and boundary errors rather than snapshots of current data or static state.**
 
-### 禁止事項
+### Prohibited
 
-- 同梱カタログやプロバイダー定義など、時間とともに変化する静的データを絶対ルールのように検証しない。
-  - 例: カタログ一覧の先頭モデル ID、特定モデル名の存在、現行の料金単価や速度倍率、組み込みプロバイダー総数、説明文の完全一致アサート。
-- 通常のユニットテストで `$HOME`、実ネットワーク、実外部 API に依存しない。
+- Asserting time-varying static data (such as bundled catalogs or provider definitions) as absolute rules (for example, the first model ID in a catalog, presence of a specific model name, current unit prices or speed multipliers, bundled provider counts, or exact description strings).
+- Depending on `$HOME`, live network access, or live external APIs in ordinary unit tests.
 
-### 推奨事項
+### Recommended
 
-- Trait 境界（`SessionStore`, `ApiAdapter`, `ToolProvider`, `ApprovalPolicy`, `ExecutionEnvironment`, `ModelCatalogSource`, `OAuthProvider` 等）に対して最小限の合成フィクスチャ・インメモリ実装を注入し、ルールそのものを検証する。
-  - 例: 設定優先順位、排他制御・同一リソース直列化、中断・再試行境界、シリアライズ往復での不透明データ保持、バリデーションエラー条件。
-- バグ修正時は、原因となった条件を再現する回帰テストを追加する。
+- Inject minimal synthetic fixtures or in-memory implementations across trait boundaries (`SessionStore`, `ApiAdapter`, `ToolProvider`, `ApprovalPolicy`, `ExecutionEnvironment`, `ModelCatalogSource`, `OAuthProvider`, and similar ports) and verify the rules directly (for example, configuration precedence, mutual exclusion and per-resource serialization, interruption and retry boundaries, round-trip preservation of opaque data, and validation error conditions).
+- Add a regression test reproducing the triggering condition whenever fixing a bug.
 
-## ドキュメント運用
+## Documentation Practices
 
-- システムの設計書は [docs/design.md](docs/design.md) の 1 ファイルで管理します。
-- 設計が変わった場合は、常に「現在のアーキテクチャと契約」へ直接書き換えます。会話経緯、検討日記、過去の変更履歴、テスト件数ログは書き溜めず、履歴は Git コミットと PR に委ねます。
-- エンドユーザー向けの公開ドキュメント（利用ガイド・HTML サイト等）は設計書と分離して整備します。
+- Maintain the system design specification in a single file: [docs/design.md](docs/design.md).
+- When the design changes, update [docs/design.md](docs/design.md) directly to describe the current architecture and contracts. Do not accumulate conversation notes, design diaries, historical changelogs, or test-count logs in design docs; leave history to Git commits and pull requests.
+- Keep end-user documentation (usage guides, HTML sites, and similar artifacts) separate from the design specification.
 
-## コミット・PR と検証
+## Commits, Pull Requests, and Verification
 
-- 1 PR は 1 つの明確な目的・レビュー境界に収めます。無関係な整形やリファクタリングを混ぜません。
-- PR 作成前にワークスペース全体で以下が通ることを確認します。
+- Keep each pull request focused on one clear purpose and review boundary. Do not mix unrelated formatting or refactoring into the same diff.
+- Before opening or updating a pull request, verify that all of the following pass across the workspace:
 
 ```sh
 cargo fmt --all -- --check

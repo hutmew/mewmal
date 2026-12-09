@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use mewmal_core::{
     ApiFormat, AuthFlowStart, BoxEventStream, ConnectionId, CreateSessionRequest, EngineError,
     ErrorCode, ProviderId, Record, Result, SessionConfig, SessionHeader, SessionId,
+    SessionMetadata,
     ports::{
         ApiAdapter, ApprovalPolicy, CompactionStrategy, CredentialStore, Engine,
         ExecutionEnvironment, InstructionEntry, InstructionProvider, InstructionScope,
@@ -327,17 +328,14 @@ impl DefaultEngine {
         }
     }
 
-    async fn initialize_session<F>(
+    async fn initialize_session(
         &self,
         header: SessionHeader,
         config: SessionConfig,
         instructions: Vec<InstructionEntry>,
-        build_records: F,
-        sync_metadata: bool,
-    ) -> Result<Arc<dyn SessionHandle>>
-    where
-        F: FnOnce(usize) -> Vec<Record> + Send + 'static,
-    {
+        initial_records: Vec<Record>,
+        metadata: SessionMetadata,
+    ) -> Result<Arc<dyn SessionHandle>> {
         let op_guard = self.session_ops.lock(header.id).await;
         let store = Arc::clone(&self.store);
         let deps = Arc::clone(&self.deps);
@@ -346,10 +344,13 @@ impl DefaultEngine {
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         tokio::spawn(async move {
-            let mut writer = match store.create(header.clone()).await {
+            let writer = match store
+                .create(header.clone(), initial_records, metadata)
+                .await
+            {
                 Ok(writer) => writer,
                 Err(err) => {
-                    let _ = tx.send(Err(err));
+                    let _ = tx.send((Err(err), op_guard));
                     return;
                 }
             };
@@ -359,40 +360,6 @@ impl DefaultEngine {
                 return;
             }
 
-            let initial_records = build_records(writer.records().len());
-            let init_result: Result<()> = async {
-                for record in initial_records {
-                    writer.append(record).await?;
-                }
-                if sync_metadata {
-                    let mut metadata = writer.metadata().clone();
-                    metadata.message_count = projection::count_messages(writer.records());
-                    metadata.updated_at_ms = metadata.updated_at_ms.max(header.created_at_ms);
-                    writer.update_metadata(metadata).await?;
-                }
-                Ok(())
-            }
-            .await;
-
-            match init_result {
-                Ok(()) if !tx.is_closed() => {}
-                Ok(()) => {
-                    drop(writer);
-                    cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
-                    return;
-                }
-                Err(mut err) => {
-                    drop(writer);
-                    if let Some(cleanup_err) =
-                        cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await
-                    {
-                        err = err.with_detail("cleanup_error", cleanup_err.to_string());
-                    }
-                    let _ = tx.send(Err(err));
-                    return;
-                }
-            }
-
             let runtime = Arc::new(SessionRuntime::from_writer(
                 writer,
                 config,
@@ -400,25 +367,49 @@ impl DefaultEngine {
                 deps,
             ));
             let handle = Arc::clone(&runtime) as Arc<dyn SessionHandle>;
-            let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
-            if tx.send(Ok(handle)).is_ok() {
-                active.insert_active(header.id, runtime);
-                return;
+            let abandoned_guard = {
+                let mut active = sessions.lock().unwrap_or_else(|err| err.into_inner());
+                active.insert_active(header.id, Arc::clone(&runtime));
+                match tx.send((Ok(handle), op_guard)) {
+                    Ok(()) => None,
+                    Err((_, op_guard)) => {
+                        active.active.remove(&header.id);
+                        Some(op_guard)
+                    }
+                }
+            };
+            if let Some(op_guard) = abandoned_guard {
+                let (_, observer_task) = runtime.close_state_and_writer(|_| {}).await;
+                drop(runtime);
+                cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
+                drop(op_guard);
+                SessionRuntime::finish_close_observers(observer_task).await;
             }
-            drop(active);
-            let (_, observer_task) = runtime.close_state_and_writer(|_| {}).await;
-            drop(runtime);
-            cleanup_incomplete_session(&store, &incomplete_cleanups, header.id).await;
-            drop(op_guard);
-            SessionRuntime::finish_close_observers(observer_task).await;
         });
 
-        rx.await.unwrap_or_else(|_| {
-            Err(EngineError::new(
+        match rx.await {
+            Ok((result, op_guard)) => {
+                drop(op_guard);
+                result
+            }
+            Err(_) => Err(EngineError::new(
                 ErrorCode::Internal,
                 "session creation task terminated unexpectedly",
-            ))
-        })
+            )),
+        }
+    }
+}
+
+fn build_initial_metadata(header: &SessionHeader, initial_records: &[Record]) -> SessionMetadata {
+    let updated_at_ms = initial_records
+        .iter()
+        .map(Record::created_at_ms)
+        .fold(header.created_at_ms, u64::max);
+    SessionMetadata {
+        title: None,
+        updated_at_ms,
+        message_count: projection::count_messages(initial_records),
+        extra: serde_json::Map::new(),
     }
 }
 
@@ -462,15 +453,10 @@ impl Engine for DefaultEngine {
         }
         let initial_records =
             history::build_initial_session_records(&config, false, directories, now);
+        let metadata = build_initial_metadata(&header, &initial_records);
 
-        self.initialize_session(
-            header,
-            config,
-            instructions,
-            move |_| initial_records,
-            false,
-        )
-        .await
+        self.initialize_session(header, config, instructions, initial_records, metadata)
+            .await
     }
 
     async fn resume_session(&self, session_id: SessionId) -> Result<Arc<dyn SessionHandle>> {
@@ -606,22 +592,20 @@ impl Engine for DefaultEngine {
         );
         let child_config = resolved_fork.config;
         let selection_cleared = resolved_fork.selection_cleared;
-        let child_config_for_records = child_config.clone();
+        let initial_records = history::build_forked_records(
+            &source_records,
+            &child_config,
+            selection_cleared,
+            directories,
+            now,
+        );
+        let metadata = build_initial_metadata(&child_header, &initial_records);
         self.initialize_session(
             child_header,
             child_config,
             instructions,
-            move |initial_store_len| {
-                history::build_forked_records(
-                    &source_records,
-                    &child_config_for_records,
-                    selection_cleared,
-                    directories,
-                    initial_store_len,
-                    now,
-                )
-            },
-            true,
+            initial_records,
+            metadata,
         )
         .await
     }

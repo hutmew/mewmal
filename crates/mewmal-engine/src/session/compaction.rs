@@ -447,9 +447,12 @@ impl SessionInner {
         result: CompactionResult,
     ) -> Result<Option<Vec<mewmal_core::ports::InputMessage>>> {
         let mut writer = self.writer.lock().await;
+        let Some(writer_ref) = writer.as_deref_mut() else {
+            return Ok(None);
+        };
         match self
             .persist_compaction_records(
-                writer.as_mut(),
+                writer_ref,
                 CompactionCommitMode::Automatic {
                     generation: expected_generation,
                 },
@@ -809,20 +812,28 @@ impl SessionRuntime {
         let inner = Arc::clone(&self.inner);
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let outcome = inner
-                .persist_compaction_records(
-                    writer.as_mut(),
-                    CompactionCommitMode::Manual { generation, guard },
-                    CompactionCommitParams {
-                        snapshot_len: records_snapshot.len(),
-                        planned: &planned_boundary,
-                        selection: &selection,
-                        api_format,
-                        result,
-                    },
-                )
-                .await
-                .map(|_| ());
+            let outcome = if let Some(writer_ref) = writer.as_deref_mut() {
+                inner
+                    .persist_compaction_records(
+                        writer_ref,
+                        CompactionCommitMode::Manual { generation, guard },
+                        CompactionCommitParams {
+                            snapshot_len: records_snapshot.len(),
+                            planned: &planned_boundary,
+                            selection: &selection,
+                            api_format,
+                            result,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                drop(guard);
+                Err(EngineError::new(
+                    ErrorCode::InvalidState,
+                    "session is closed",
+                ))
+            };
             drop(writer);
             let _ = tx.send(outcome);
         });

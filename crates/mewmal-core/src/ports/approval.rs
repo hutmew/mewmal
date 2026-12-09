@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -22,8 +24,8 @@ pub struct ApprovalContext {
     pub session_id: SessionId,
     pub turn_id: TurnId,
     pub prepared: PreparedToolCall,
-    pub project_instructions: String,
-    pub history: Vec<Record>,
+    pub project_instructions: Arc<str>,
+    pub history: Arc<[Record]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

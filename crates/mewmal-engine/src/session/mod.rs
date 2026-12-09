@@ -367,7 +367,7 @@ struct SessionInner {
     id: SessionId,
     instance_id: u64,
     deps: Arc<EngineDeps>,
-    writer: Arc<tokio::sync::Mutex<Box<dyn SessionWriter>>>,
+    writer: Arc<tokio::sync::Mutex<Option<Box<dyn SessionWriter>>>>,
     shell_launch_gate: Arc<tokio::sync::RwLock<()>>,
     core: Mutex<SessionCore>,
 }
@@ -423,7 +423,7 @@ impl SessionRuntime {
                 id,
                 instance_id,
                 deps,
-                writer: Arc::new(tokio::sync::Mutex::new(writer)),
+                writer: Arc::new(tokio::sync::Mutex::new(Some(writer))),
                 shell_launch_gate: Arc::new(tokio::sync::RwLock::new(())),
                 core: Mutex::new(SessionCore {
                     header,
@@ -592,7 +592,14 @@ impl SessionRuntime {
         }
         tokio::spawn(async move {
             let mut on_closed_guard = CloseCallbackGuard::new(on_closed);
-            let flush_result = writer.flush().await;
+            let flush_result = match writer.take() {
+                Some(mut owned_writer) => {
+                    let result = owned_writer.flush().await;
+                    drop(owned_writer);
+                    result
+                }
+                None => Ok(()),
+            };
             drop(writer);
             let process_close_result = shell::await_closed_processes(process_tasks).await;
             let result = flush_result.and(process_close_result);
@@ -627,6 +634,39 @@ impl SessionInner {
         core.events
             .emit(Some(self.id), self.deps.clock.now_ms(), event);
         true
+    }
+
+    fn emit_fenced_with_cancel(
+        &self,
+        expected_generation: u64,
+        event: EngineEvent,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+        if cancel.is_cancelled() || !core.is_turn_active_uncancelled(expected_generation) {
+            return false;
+        }
+        core.events
+            .emit(Some(self.id), self.deps.clock.now_ms(), event);
+        true
+    }
+
+    fn cancel_batch_fenced(&self, expected_generation: u64, cancel: &CancellationToken) {
+        let mut core = self.core.lock().unwrap_or_else(|err| err.into_inner());
+        cancel.cancel();
+        if core.is_turn_active_uncancelled(expected_generation) {
+            let SessionCore {
+                interactions,
+                events,
+                ..
+            } = &mut *core;
+            interactions.cancel_generation_with_events(
+                expected_generation,
+                self.id,
+                events,
+                self.deps.clock.as_ref(),
+            );
+        }
     }
 
     fn finish_turn_if_active(
@@ -780,13 +820,16 @@ impl SessionInner {
         record: Record,
         extra_event: Option<EngineEvent>,
     ) -> Result<bool> {
-        let mut writer = self.writer.lock().await;
+        let mut writer_guard = self.writer.lock().await;
         {
             let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
             if !core.is_turn_active_uncancelled(expected_generation) {
                 return Ok(false);
             }
         }
+        let Some(writer) = writer_guard.as_deref_mut() else {
+            return Ok(false);
+        };
 
         writer.append(record.clone()).await?;
 
@@ -821,13 +864,16 @@ impl SessionInner {
         audit: Option<ApprovalAudit>,
         execution: ToolExecution,
     ) -> Result<bool> {
-        let mut writer = self.writer.lock().await;
+        let mut writer_guard = self.writer.lock().await;
         {
             let core = self.core.lock().unwrap_or_else(|err| err.into_inner());
             if !core.is_turn_active_uncancelled(expected_generation) {
                 return Ok(false);
             }
         }
+        let Some(writer) = writer_guard.as_deref_mut() else {
+            return Ok(false);
+        };
 
         let mut wrote_approval = false;
         if let Some(audit) = audit {
@@ -1204,5 +1250,238 @@ impl SessionHandle for SessionRuntime {
 
     async fn stop_process(&self, execution_id: &ExecutionId) -> Result<()> {
         self.stop_process_session(execution_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mewmal_core::{
+        AskUserOption, AskUserOutcome, AskUserPrompt, AskUserQuestion, InteractionKind, OptionId,
+        QuestionId, record::RECORD_FORMAT_VERSION,
+    };
+
+    use crate::config::{ManualApprovalPolicy, NoopExecutionEnvironment, SystemClock};
+
+    use super::*;
+
+    fn test_session_inner(generation: u64, turn_cancel: CancellationToken) -> Arc<SessionInner> {
+        let id = SessionId::new();
+        let instance_id = next_runtime_instance_id();
+        let deps = Arc::new(EngineDeps {
+            config: EngineConfig::default(),
+            connections: HashMap::new(),
+            adapters: HashMap::new(),
+            tool_providers: Vec::new(),
+            approval_policy: Arc::new(ManualApprovalPolicy),
+            execution_env: Arc::new(NoopExecutionEnvironment),
+            catalog: None,
+            instruction_provider: None,
+            compaction_strategy: None,
+            observers: Vec::new(),
+            clock: Arc::new(SystemClock),
+            locks: Arc::new(ResourceLockTable::default()),
+        });
+        let (events, observer_task) = EventHub::new(id, instance_id, 64, Vec::new());
+        Arc::new(SessionInner {
+            id,
+            instance_id,
+            deps,
+            writer: Arc::new(tokio::sync::Mutex::new(None)),
+            shell_launch_gate: Arc::new(tokio::sync::RwLock::new(())),
+            core: Mutex::new(SessionCore {
+                header: SessionHeader {
+                    id,
+                    cwd: PathBuf::from("/workspace"),
+                    parent_session_id: None,
+                    created_at_ms: 1,
+                    version: RECORD_FORMAT_VERSION,
+                },
+                metadata: SessionMetadata {
+                    title: None,
+                    message_count: 0,
+                    updated_at_ms: 1,
+                    extra: serde_json::Map::new(),
+                },
+                config: SessionConfig::default(),
+                instructions: Vec::new(),
+                records: Vec::new(),
+                generation,
+                history_epoch: 0,
+                lifecycle: TurnLifecycle::Running(ActiveTurn {
+                    turn_id: TurnId::new(),
+                    generation,
+                    cancel: turn_cancel,
+                    steer_queue: VecDeque::new(),
+                    task: None,
+                }),
+                closing_waiters: 0,
+                next_spawn_id: 0,
+                pending_spawns: Vec::new(),
+                close_completion: None,
+                background_compaction: None,
+                processes: ProcessRegistry::default(),
+                events,
+                interactions: InteractionBroker::default(),
+                observer_task,
+            }),
+        })
+    }
+
+    fn sample_ask_kind() -> InteractionKind {
+        InteractionKind::AskUser(AskUserPrompt {
+            questions: vec![AskUserQuestion {
+                id: QuestionId::parse("q1").unwrap(),
+                question: "proceed?".into(),
+                options: vec![AskUserOption {
+                    id: OptionId::parse("yes").unwrap(),
+                    label: "Yes".into(),
+                    description: String::new(),
+                }],
+                multi_select: false,
+            }],
+        })
+    }
+
+    #[test]
+    fn cancel_batch_fenced_sweeps_pending_interaction_before_waiter_drop_and_preserves_interrupt_semantics()
+     {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let turn_cancel = CancellationToken::new();
+            let inner = test_session_inner(1, turn_cancel.clone());
+            let handle = SessionRuntime {
+                inner: Arc::clone(&inner),
+            };
+            let mut stream = handle.subscribe(None).await.unwrap();
+
+            let (ask_id, _alive_rx) = {
+                let mut core = inner.core.lock().unwrap();
+                let SessionCore {
+                    interactions,
+                    events,
+                    ..
+                } = &mut *core;
+                interactions.register(
+                    sample_ask_kind(),
+                    1,
+                    inner.id,
+                    events,
+                    inner.deps.clock.as_ref(),
+                )
+            };
+
+            let batch_cancel = turn_cancel.child_token();
+            inner.cancel_batch_fenced(1, &batch_cancel);
+
+            let late_err = handle
+                .reply_interaction(
+                    ask_id,
+                    InteractionResponse::AskUser(AskUserOutcome::Cancelled),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(late_err.code, ErrorCode::NotFound);
+            assert!(
+                handle
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .pending_interactions
+                    .is_empty()
+            );
+
+            let mut cancelled_events = 0usize;
+            let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
+            while let std::task::Poll::Ready(Some(env)) =
+                futures_core::Stream::poll_next(stream.as_mut(), &mut poll_cx)
+            {
+                if matches!(env.event, EngineEvent::InteractionCancelled { id } if id == ask_id) {
+                    cancelled_events += 1;
+                }
+            }
+            assert_eq!(cancelled_events, 1);
+
+            let seq_after_sweep = inner.core.lock().unwrap().events.current_seq();
+            {
+                let mut core = inner.core.lock().unwrap();
+                let SessionCore {
+                    interactions,
+                    events,
+                    ..
+                } = &mut *core;
+                assert!(!interactions.cancel_interaction(
+                    ask_id,
+                    inner.id,
+                    events,
+                    inner.deps.clock.as_ref(),
+                ));
+            }
+            assert_eq!(
+                inner.core.lock().unwrap().events.current_seq(),
+                seq_after_sweep
+            );
+
+            let (won_id, won_rx) = {
+                let mut core = inner.core.lock().unwrap();
+                let SessionCore {
+                    interactions,
+                    events,
+                    ..
+                } = &mut *core;
+                interactions.register(
+                    sample_ask_kind(),
+                    1,
+                    inner.id,
+                    events,
+                    inner.deps.clock.as_ref(),
+                )
+            };
+            handle
+                .reply_interaction(
+                    won_id,
+                    InteractionResponse::AskUser(AskUserOutcome::Cancelled),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                won_rx.await.unwrap(),
+                InteractionResponse::AskUser(AskUserOutcome::Cancelled)
+            ));
+            let seq_after_reply = inner.core.lock().unwrap().events.current_seq();
+            inner.cancel_batch_fenced(1, &turn_cancel.child_token());
+            assert_eq!(
+                inner.core.lock().unwrap().events.current_seq(),
+                seq_after_reply
+            );
+
+            let (bug11_id, _bug11_rx) = {
+                let mut core = inner.core.lock().unwrap();
+                let SessionCore {
+                    interactions,
+                    events,
+                    ..
+                } = &mut *core;
+                interactions.register(
+                    sample_ask_kind(),
+                    1,
+                    inner.id,
+                    events,
+                    inner.deps.clock.as_ref(),
+                )
+            };
+            let seq_before_interrupt_sweep = inner.core.lock().unwrap().events.current_seq();
+            turn_cancel.cancel();
+            inner.cancel_batch_fenced(1, &turn_cancel.child_token());
+            assert_eq!(
+                inner.core.lock().unwrap().events.current_seq(),
+                seq_before_interrupt_sweep
+            );
+            let pending = handle.snapshot().await.unwrap().pending_interactions;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, bug11_id);
+        });
     }
 }
