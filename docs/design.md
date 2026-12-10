@@ -192,21 +192,23 @@ Every state change and stream chunk within a session produces an `EventEnvelope`
 
 Because steps 1 through 4 complete before the generation task starts, no delta or terminal event can precede `TurnStarted`, and no concurrent caller can observe a missing user message.
 
-When the generation task finishes, it reacquires the session lock. If the session is still `Running` for the same `turn_id`, the session appends the finalized `AssistantMessage` (or a non-empty partial message on cancel or failure) and adds any reported `Usage` to the cumulative total. It then transitions `SessionLifecycle` back to `Idle` and emits `TurnCompleted`, `TurnCancelled`, or `TurnFailed`. If `close_session` already transitioned the session to `Closed`, the task exits without mutating the closed session.
+When the generation task finishes, it reacquires the session lock. If the session is still `Running` for the same `turn_id`, the session clears the active turn accumulator, appends the finalized `AssistantMessage` (or a non-empty partial message on cancel or failure), and adds any reported `Usage` to the cumulative total. For a provider `CompletionOutput`, `CompletionStatus::Completed` records `TurnStatus::Completed` and `CompletionStatus::Incomplete` records `TurnStatus::Incomplete`. The session then transitions `SessionLifecycle` back to `Idle` and emits `TurnCompleted`, `TurnCancelled`, or `TurnFailed`. If `close_session` already transitioned the session to `Closed`, the task exits without mutating the closed session.
 
 #### Bounded replay and multi-subscriber fan-out
 
 Each session stores recent `EventEnvelope` items in a bounded ring buffer (configurable capacity, default 1,024 events) and delivers live events through independent per-subscriber bounded channels. Multiple in-process callers and external connections can subscribe to one session at the same time.
+
+While a turn is `Running`, every `TextDelta` and `ReasoningDelta` appends to an in-memory `ActiveTurnSnapshot { turn_id, model, text, reasoning }` under the same session lock that increments `seq` and publishes the event. `SessionSnapshot` includes `active_turn: Option<ActiveTurnSnapshot>`, which is `Some` while `Running` and `None` when `Idle` or `Closed`. Calling `snapshot()` therefore captures the exact partial output emitted through `snapshot.seq`, so resuming with `subscribe(Some(snapshot.seq))` restores in-flight assistant output without gaps or duplicate deltas.
 
 `subscribe(after_seq: Option<u64>)` obeys five cursor rules under the session lock:
 
 1. If the session is `Closed`, return `ErrorCode::InvalidState`.
 2. If `after_seq` is `None`, attach the subscriber at the current head and deliver only future events (`seq > current_seq`).
 3. If `after_seq` is `Some(cursor)` and `cursor > current_seq`, return `ErrorCode::InvalidState`.
-4. If `after_seq` is `Some(cursor)` and `cursor + 1 < oldest_available_seq`, return `ErrorCode::InvalidState`. Include `requested_after_seq`, `oldest_available_seq`, and `current_seq` in `details`. The caller recovers by calling `snapshot()` and then calling `subscribe(Some(snapshot.seq))`.
+4. If `after_seq` is `Some(cursor)` and `cursor + 1 < oldest_available_seq`, return `ErrorCode::InvalidState`. Include `requested_after_seq`, `oldest_available_seq`, and `current_seq` in `details`. The caller recovers by calling `snapshot()` (which includes `active_turn` when a turn is running) and then calling `subscribe(Some(snapshot.seq))`.
 5. Otherwise, enqueue all buffered envelopes with `seq > cursor` in strict `seq` order and switch to live delivery with no gaps or duplicates.
 
-If a slow subscriber fills its bounded channel, the engine closes that subscriber's stream without blocking the session or healthy subscribers. The disconnected consumer recovers by calling `snapshot()` and resubscribing.
+If a slow subscriber fills its bounded channel, the engine terminates that subscriber's stream with an explicit `SubscriptionClosedReason::Lagged` signal without blocking the session or healthy subscribers. In-process subscribers observe that lagged termination directly, and external protocol wrappers forward it to the client (such as `session.subscription_closed` in JSON-RPC 2.0) so the consumer can recover by calling `snapshot()` and resubscribing.
 
 ### Outbound port trait (`LlmProvider`)
 
@@ -228,7 +230,7 @@ LlmProvider::complete(request: CompletionRequest, sink: &dyn CompletionSink, can
 | `system_prompt` | `Option<String>` | Session system prompt when configured |
 | `messages` | `Vec<Message>` | Conversation history with incompatible `ProviderState` already stripped |
 
-`CompletionSink` accepts incremental output via `emit_text_delta(String)` and `emit_reasoning_delta(String)`. Each call publishes the matching `TextDelta` or `ReasoningDelta` event immediately. `CompletionOutput` returns the finalized `Vec<AssistantPart>` (including preserved `ProviderState`) and `Option<Usage>`. When `cancel` is triggered, the adapter aborts any active HTTP request or stream read and returns `ErrorCode::Cancelled`.
+`CompletionSink` accepts incremental output via `emit_text_delta(String)` and `emit_reasoning_delta(String)`. Each call appends to the session's active turn accumulator and publishes the matching `TextDelta` or `ReasoningDelta` event immediately. `CompletionOutput` returns `status: CompletionStatus` (`Completed` or `Incomplete`), the finalized `parts: Vec<AssistantPart>` (including preserved `ProviderState`), and `usage: Option<Usage>`. Keeping `CompletionStatus` to two variants ensures cancelled and failed turns always travel through `Err(EngineError)` rather than `Ok(CompletionOutput)`. When `cancel` is triggered, the adapter aborts any active HTTP request or stream read and returns `ErrorCode::Cancelled`.
 
 ### Engine and session handle API
 
@@ -252,7 +254,7 @@ LlmProvider::complete(request: CompletionRequest, sink: &dyn CompletionSink, can
 `SessionHandle` exposes six operations on a single session:
 
 - `id(&self)` returns the `SessionId`.
-- `snapshot(&self)` returns a `SessionSnapshot` with `session_id`, `model`, `system_prompt`, `state`, `seq`, `messages`, and cumulative `usage`.
+- `snapshot(&self)` returns a `SessionSnapshot` with `session_id`, `model`, `system_prompt`, `state`, `seq`, `messages`, `active_turn`, and cumulative `usage`.
 - `subscribe(&self, after_seq)` attaches a new subscriber stream according to the cursor rules above.
 - `send_message(&self, parts)` starts a turn atomically and returns `TurnId`.
 - `cancel_turn(&self)` cancels the active turn and returns `Ok(true)` when `Running`. It returns `Ok(false)` when `Idle` and `ErrorCode::InvalidState` when `Closed`.
@@ -287,21 +289,21 @@ The `mewmal-llm` crate implements `LlmProvider` through `HttpLlmProvider` using 
 - **Request shape.** Sets `model`, `stream: true`, `store: false`, `max_output_tokens`, and `include: ["reasoning.encrypted_content"]`.
 - **System prompt placement.** Sends `system_prompt` as a leading message with role `"developer"` inside `input` instead of top-level `instructions`. For GPT-6.2 and later models, top-level `instructions` is appended after `input` and breaks prompt-cache prefix stability across turns. Placing the system prompt first inside `input` preserves the cached prefix.
 - **History replay.** Replays `AssistantPart::Reasoning` and `AssistantPart::Opaque` items carrying `ProviderState` with `api_format: OpenAiResponses`. Projects plain `AssistantPart::Text` for all other assistant content.
-- **Stream parsing.** Maps text deltas to `CompletionSink::emit_text_delta`, reasoning summary deltas to `CompletionSink::emit_reasoning_delta`, preserves encrypted reasoning items in `ProviderState`, and reads final `Usage` from the completion payload (`input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens`, and `output_tokens_details.reasoning_tokens`).
+- **Stream parsing.** Maps text deltas to `CompletionSink::emit_text_delta`, reasoning summary deltas to `CompletionSink::emit_reasoning_delta`, preserves encrypted reasoning items in `ProviderState`, maps `response.completed` to `CompletionStatus::Completed` and `response.incomplete` to `CompletionStatus::Incomplete`, and reads final `Usage` from the completion payload (`input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens`, and `output_tokens_details.reasoning_tokens`).
 
 #### OpenAI Chat Completions API (`openai_chat_completions`)
 
 - **Endpoint and auth.** Sends `POST {base_url}/chat/completions` with `Authorization: Bearer <api_key>`.
 - **Request shape.** Sets `model`, `messages`, `max_completion_tokens`, `stream: true`, and `stream_options: { "include_usage": true }`.
 - **System prompt placement.** Prepends `system_prompt` as the first `"system"` role message in `messages`.
-- **Stream parsing.** Consumes SSE events until the literal `[DONE]` sentinel or stream EOF. Emits `choices[].delta.content` via `emit_text_delta` and reads the trailing usage chunk (`prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`, and `completion_tokens_details.reasoning_tokens`).
+- **Stream parsing.** Consumes SSE events until the literal `[DONE]` sentinel or stream EOF. Emits `choices[0].delta.content` via `emit_text_delta`, maps `finish_reason: "length"` to `CompletionStatus::Incomplete` (and normal stop reasons to `CompletionStatus::Completed`), and reads the trailing usage chunk (`prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`, and `completion_tokens_details.reasoning_tokens`).
 
 #### Anthropic Messages API (`anthropic_messages`)
 
 - **Endpoint and auth.** Sends `POST {base_url}/messages` with `x-api-key: <api_key>` and `anthropic-version: 2023-06-01`.
 - **Request shape.** Sets `model`, `max_tokens` (always populated from `CompletionRequest.max_output_tokens` because Anthropic requires it), `stream: true`, optional top-level `system`, and `messages`.
 - **Role alternation.** Merges consecutive messages with the same role into one message before sending so the outbound `messages` array strictly alternates between `"user"` and `"assistant"`.
-- **Stream parsing.** Processes `message_start`, `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, and `signature_delta`), `content_block_stop`, `message_delta`, `message_stop`, and `error`. Preserves signed thinking blocks in `ProviderState` for matching `(model, api_format)` replay.
+- **Stream parsing.** Processes `message_start`, `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, and `signature_delta`), `content_block_stop`, `message_delta`, `message_stop`, and `error`. Preserves signed thinking blocks in `ProviderState` for matching `(model, api_format)` replay, and maps `stop_reason: "max_tokens"` or `"model_context_window_exceeded"` to `CompletionStatus::Incomplete` (and normal stop reasons such as `"end_turn"` or `"stop_sequence"` to `CompletionStatus::Completed`).
 - **Usage normalization.** Anthropic reports uncached input tokens separately from cache read and cache creation tokens. The adapter sets `cached_input_tokens = cache_read_input_tokens`, sets `cache_write_tokens = cache_creation_input_tokens`, and computes `input_tokens = raw_input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. This satisfies the core invariant `input_tokens >= cached_input_tokens + cache_write_tokens`.
 
 ### SSE decoder invariants
@@ -361,13 +363,13 @@ The `mewmal-protocol` crate exposes `mewmal-engine` over external protocols sele
 
 ### JSON-RPC 2.0 transport and connection lifecycle
 
-The `jsonrpc` module implements newline-delimited JSON (NDJSON) JSON-RPC 2.0, where each message is one UTF-8 JSON object terminated by `\n`.
+The `jsonrpc` module implements single-message newline-delimited JSON (NDJSON) JSON-RPC 2.0, where each line is one UTF-8 JSON object terminated by `\n`. This is a restricted subset of JSON-RPC 2.0 that intentionally excludes JSON-RPC batch arrays. Incoming JSON array frames are rejected with `-32600` (Invalid Request).
 
 - **Generic transport boundary.** `serve_connection(engine: Arc<Engine>, reader: R, writer: W)` accepts any `R: AsyncBufRead + Unpin + Send` and `W: AsyncWrite + Unpin + Send`. The same server implementation handles stdio, in-memory `tokio::io::duplex` streams in tests, and future Unix Domain Socket connections.
 - **Maximum frame size guard.** The line reader rejects incoming frames larger than a configurable byte limit (default 4 MiB) before unbounded buffering, sends JSON-RPC parse error `-32700`, and closes the connection so framing never desynchronizes.
-- **Serialized outbound writer.** Responses and asynchronous `session.event` notifications flow through a single bounded outbound writer channel per connection so concurrent notifications and RPC replies never interleave bytes on a line.
-- **Per-connection subscription lifecycle.** Each connection owns a map of its active `subscription_id` forwarding tasks. When a client disconnects or closes its stream, `serve_connection` stops and drops only that connection's subscriptions. The shared `Engine`, all sessions, and subscriptions held by other connections stay alive. This design supports future multi-client Unix Domain Socket daemons without protocol changes.
-- **Async client.** `jsonrpc::Client` implements the matching NDJSON framing, correlates RPC replies by request `id`, and routes `session.event` notifications to subscription channels.
+- **Serialized outbound writer.** Responses and asynchronous subscription notifications (`session.event` and `session.subscription_closed`) flow through a single bounded outbound writer channel per connection so concurrent notifications and RPC replies never interleave bytes on a line. If the outbound writer channel itself stays saturated and cannot enqueue a `session.subscription_closed` notification, `serve_connection` closes the connection so the client observes transport EOF rather than silent starvation.
+- **Per-connection subscription lifecycle.** Each connection owns a map of its active `subscription_id` forwarding tasks. When a client disconnects or closes its stream, `serve_connection` stops and drops only that connection's subscriptions. The shared `Engine`, all sessions, and subscriptions held by other connections stay alive. When the engine closes a subscriber stream due to channel lag or session closure while the connection remains open, the forwarding task removes `subscription_id` and emits a `session.subscription_closed` notification. This design supports future multi-client Unix Domain Socket daemons without protocol changes.
+- **Async client.** `jsonrpc::Client` implements the matching NDJSON framing, correlates RPC replies by request `id`, and routes `session.event` and `session.subscription_closed` notifications to subscription channels.
 
 ### JSON-RPC 2.0 method table
 
@@ -386,9 +388,11 @@ Every JSON-RPC method maps one to one to a Rust API call or connection subscript
 | `session.set_model` | `SessionHandle::set_model` | `{ "session_id": SessionId, "model": ModelRef }` | `{ "model": ModelRef }` |
 | `session.close` | `Engine::close_session` | `{ "session_id": SessionId }` | `{ "closed": true }` |
 
-### Event notification format
+### Event and subscription notifications
 
-Active subscriptions push JSON-RPC 2.0 notifications (messages without an `id` field) using method `"session.event"`:
+Active subscriptions push JSON-RPC 2.0 notifications (messages without an `id` field) using two methods.
+
+`"session.event"` delivers each sequenced `EventEnvelope`:
 
 ```json
 {
@@ -410,9 +414,25 @@ Active subscriptions push JSON-RPC 2.0 notifications (messages without an `id` f
 }
 ```
 
+`"session.subscription_closed"` notifies the client when a subscription ends while the transport connection stays open:
+
+```json
+{
+	"jsonrpc": "2.0",
+	"method": "session.subscription_closed",
+	"params": {
+		"subscription_id": "sub_019...",
+		"session_id": "019...",
+		"reason": "lagged"
+	}
+}
+```
+
+Valid `reason` values are `"lagged"` (the bounded subscriber channel overflowed, and the client recovers with `session.snapshot` followed by `session.subscribe` using `after_seq: snapshot.seq`) and `"session_closed"` (the session ended after delivering `SessionEvent::SessionClosed`). Explicit `session.unsubscribe` requests stop forwarding without sending `session.subscription_closed`.
+
 ### Error mapping
 
-JSON-RPC framing errors use `-32700` for parse errors or oversized frames, `-32600` for invalid request shapes, `-32601` for unknown methods, and `-32602` for invalid parameter types.
+JSON-RPC framing errors use `-32700` for parse errors or oversized frames, `-32600` for invalid request shapes (including unsupported JSON-RPC batch arrays), `-32601` for unknown methods, and `-32602` for invalid parameter types.
 
 Every `EngineError` maps deterministically to a JSON-RPC `error` object whose `message` is `EngineError.message` and whose `data` carries the structured fields:
 
