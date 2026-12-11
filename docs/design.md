@@ -1,166 +1,488 @@
-# Mewmal Design
+# Mewmal system design
 
-Mewmal は、ツール実行・セッション永続化・マルチ LLM API 通信を備えた軽量なヘッドレス AI エージェントエンジンです。UI やクライアント形態を固定せず、Rust のインプロセス API を唯一の正本として、JSON-RPC・gRPC・HTTP+SSE・ACP などの薄いアダプタ経由で任意のクライアントから利用できます。
+Mewmal is a vendor-neutral, headless AI agent engine written in Rust. This document is the authoritative specification for its architecture, domain types, provider contracts, and protocol boundaries.
 
----
+Milestone 1 delivers a minimal streaming chat engine that runs end to end across three LLM wire formats. Every external protocol wraps the Rust in-process API without duplicating session or domain logic.
 
-## 1. 設計思想
+## Core design principles
 
-1. **モデルの判断力を活かす**: 役割・ツール仕様・環境情報を明確に伝え、作業計画や手順をハーネス側で過剰に規定しない。
-2. **正本を 1 つに絞る**: エージェントループ・状態機械・データモデルは Rust インプロセス API に集約し、外部プロトコルはすべて薄い変換層とする。
-3. **公式機能も同じ拡張境界で実装する**: 組み込みツール・承認方式・API アダプタ・OAuth プロバイダー・永続化・Subagent などの公式機能も、外部拡張と同一の Trait 境界（Ports）に従って実装する。
-4. **表示と実行を分離する**: コアエンジンは UI 状態や表示言語（i18n）を持たず、型付きイベントと構造化エラーのみを返す。表示・翻訳・入力編集 UI はクライアント責務とする。
-5. **承認と隔離を独立させる**: ツール実行の承認ポリシーと、ファイル・コマンドの実行環境（ホスト直実行／将来のサンドボックス・コンテナ実行）を別々の境界として分離する。
+Five principles govern every crate in the workspace:
 
----
+- **Single Rust in-process API as source of truth.** The `mewmal-engine` crate defines the domain model, session state machine, and runtime operations. External transports convert wire messages to and from this Rust API and hold no independent business logic.
+- **Independence from UI, localization, and transport.** The core engine depends on no terminal UI, translation catalog, or network transport. It returns typed error codes and structured payloads so clients control formatting and display language.
+- **Injectable external boundaries.** The engine interacts with external systems through narrow outbound traits and explicit configuration. Callers can inject production adapters or deterministic in-memory test doubles without host or network dependencies.
+- **Vendor-neutral core.** Provider plan names, speed tiers, routing headers, and wire schemas stay inside provider adapters. Core engine types represent only portable concepts or tagged opaque state.
+- **Explicit structured errors without silent fallbacks.** Invalid configuration, missing credentials, malformed requests, and upstream failures return typed `EngineError` values. Neither the engine nor the server binary switches silently to alternate defaults or fallback paths.
 
-## 2. レイヤー構成とトランスポート
+## Workspace architecture
+
+The Milestone 1 workspace splits core logic, provider network access, protocol framing, and executables into five packages:
 
 ```text
-[クライアント向けアダプタ層（薄い変換層）]
-  ├─ JSON-RPC 2.0   stdio / Unix Domain Socket / WebSocket
-  ├─ gRPC           Protobuf / HTTP2（必要に応じて gRPC-Web）
-  ├─ HTTP + SSE     セッションイベント購読 + POST 操作応答 / ワンショット実行
-  └─ ACP            既存エディタ向け JSON-RPC over stdio
-          │
-          ▼  すべて同一の正本 API を呼び出す
-[正本：Rust In-process コアエンジン]
-  ├─ mewmal-core    ドメイン型・構造化エラー・Event/Interaction 契約・全 Trait（I/O ゼロ）
-  └─ mewmal-engine  エージェントループ・ターン/Steer/中断/Rewind/Compaction・複数セッション基盤
-          │
-          ▼  Ports（Trait 境界）経由で外部注入・公式モジュール接続
-[公式モジュール / 外部実装]
-  ├─ 永続化・認証   SessionStore (JSONL+ロック / InMemory), CredentialStore, OAuthProvider
-  ├─ LLM・カタログ  ApiAdapter (Responses / ChatCompletions / Anthropic / Gemini), ModelCatalogSource
-  ├─ 実行・ツール   ExecutionEnvironment (Host / 将来 Sandbox), ToolProvider (FS / Bash / Web / MCP / AskUser)
-  └─ 協調・補助     ApprovalPolicy (Manual / Always / Rule / Jev 等), CompactionStrategy, InstructionProvider, SessionObserver, Subagents
+apps/mewmal-tui          Verification terminal UI (JSON-RPC 2.0 client only)
+       |  NDJSON over stdio
+       v
+apps/mewmal              Official server binary (env config and protocol server)
+       |
+   +---+--------------------+
+   v                        v
+crates/mewmal-protocol   crates/mewmal-llm
+(feature-gated wrappers: (HTTP and SSE adapters, 3 wire formats,
+ jsonrpc, future grpc,    secret redaction, handwritten models)
+ http, acp)                 |
+   |                        |
+   +-----------+------------+
+               v
+   crates/mewmal-engine  In-process Rust API (source of truth)
 ```
 
----
+Each package has one bounded responsibility:
 
-## 3. ワークスペース構成
+- `crates/mewmal-engine` is a pure Rust library that contains domain types, the session state machine, bounded multi-subscriber event fan-out, the `Engine` and `SessionHandle` APIs, and the `LlmProvider` outbound trait. It has no HTTP client, CLI parser, UI framework, or transport dependency.
+- `crates/mewmal-llm` implements `LlmProvider` over HTTP and Server-Sent Events (SSE) for OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages. It also owns URL validation, secret redaction, retry classification, and the handwritten Milestone 1 model list.
+- `crates/mewmal-protocol` wraps `mewmal-engine` in thin external protocol adapters gated by Cargo features. Milestone 1 ships the `jsonrpc` feature. Planned features in the same crate cover `grpc`, `http`, and `acp` so error mapping and connection-scoped subscription cleanup stay shared while heavy dependencies compile only when enabled.
+- `apps/mewmal` is the composition root for the official `mewmal` server binary. It loads environment variables, builds `HttpLlmProvider` and `Engine`, and serves JSON-RPC 2.0 over stdio.
+- `apps/mewmal-tui` is a verification terminal UI client. It spawns or connects to `apps/mewmal` and communicates exclusively over JSON-RPC 2.0.
 
-依存の最小化と責務境界を保つため、クレートを以下の層で段階的に構成します。
+### Direct Rust embedding
 
-| クレート | 責務 | 主な依存境界 |
+Rust applications can depend directly on `crates/mewmal-engine` to run sessions in-process without pulling in CLI parsing, protocol servers, or terminal dependencies. An embedded caller supplies either `HttpLlmProvider` from `crates/mewmal-llm` or a custom implementation of `LlmProvider`.
+
+## Core domain model (`mewmal-engine`)
+
+All public domain types in `mewmal-engine` use `serde` serialization with explicit tagged representations so protocol wrappers forward them without redefinition.
+
+### Identifiers and model selection
+
+Branded wrapper types prevent mixing identifiers across boundaries:
+
+- `SessionId(Uuid)` uses UUID v7 so identifiers sort by creation time.
+- `TurnId(Uuid)` uses UUID v7 to identify a single user-to-assistant turn within a session.
+- `ProviderId(String)` stores a non-empty, whitespace-trimmed provider identifier. Constructors and deserializers reject empty or whitespace-only values with `ErrorCode::InvalidInput`.
+- `ModelId(String)` stores a non-empty, whitespace-trimmed model identifier. Constructors and deserializers reject empty or whitespace-only values with `ErrorCode::InvalidInput`.
+- `ModelRef { provider_id: ProviderId, model_id: ModelId }` is the composite key that selects a configured model. Using a composite key allows one model identifier to exist under multiple providers or wire formats without collision.
+
+`ApiFormat` enumerates the three wire formats supported in Milestone 1, serialized as lowercase snake_case strings:
+
+- `ApiFormat::OpenAiResponses` serializes as `"openai_responses"`.
+- `ApiFormat::OpenAiChatCompletions` serializes as `"openai_chat_completions"`.
+- `ApiFormat::AnthropicMessages` serializes as `"anthropic_messages"`.
+
+`ModelSpec` describes a registered model available to sessions:
+
+| Field | Type | Constraints |
 | --- | --- | --- |
-| `crates/mewmal-core` | 純粋ドメイン型、構造化エラー、クライアント契約、全拡張 Trait（Ports） | I/O・HTTP・UI・i18n ゼロ |
-| `crates/mewmal-engine` | `Engine` / `SessionHandle` 実装、エージェントループ、状態機械、イベント配信 | `mewmal-core`, `tokio` |
-| `crates/mewmal-store` | JSONL + ファイルロック `SessionStore`（既定 `~/.mewmal`、パス注入可）、0600 `CredentialStore`、`InMemory` 実装 | `mewmal-core` |
-| `crates/mewmal-llm` | 各 LLM API 形式の `ApiAdapter`、SSE パーサ、リトライ・タイムアウト | `mewmal-core`, `reqwest` |
-| `crates/mewmal-auth` | ベンダー非依存 OAuth ランタイム、公式 `OAuthProvider`（OpenAI Codex / xAI Grok 等）、API キー解決 | `mewmal-core`, `reqwest` |
-| `crates/mewmal-catalog` | `ModelCatalogSource`（同梱・リモート・ユーザー上書き・ローカルモデル取得） | `mewmal-core` |
-| `crates/mewmal-tools` | `ExecutionEnvironment`（Host 既定）と公式 `ToolProvider`（Read / Write / Edit / Bash+背景管理 / Web / AskUser） | `mewmal-core` |
-| `crates/mewmal-mcp` | `rmcp` ベースの MCP クライアント `ToolProvider` | `mewmal-core`, `rmcp` |
-| `crates/mewmal-subagents` | `Engine` の複数セッション基盤 + `ToolProvider` による公式 Subagent モジュール | `mewmal-core` |
-| `crates/mewmal-approval-jev` | 任意モジュール：Jev ベースの自動承認 `ApprovalPolicy` | `mewmal-core` |
-| `crates/adapters/mewmal-rpc` | JSON-RPC 2.0 アダプタ（stdio / UDS / WebSocket） | `mewmal-core` |
-| `crates/adapters/mewmal-grpc` | gRPC（Protobuf）アダプタ | `mewmal-core`, `tonic` |
-| `crates/adapters/mewmal-http` | HTTP + SSE アダプタ（イベント購読・ワンショット実行） | `mewmal-core` |
-| `crates/adapters/mewmal-acp` | ACP（Agent Client Protocol）アダプタ | `mewmal-core` |
-| `apps/mewmal` | プリセット組み立て、デーモン／stdio／ワンショット起動バイナリ | 上記各クレート |
+| `provider_id` | `ProviderId` | Must match a configured provider on `Engine` |
+| `model_id` | `ModelId` | Combined with `provider_id`, must be unique across registered models |
+| `display_name` | `String` | Human-readable model label |
+| `api_format` | `ApiFormat` | Wire format used when calling this model |
+| `max_output_tokens` | `u32` | Must be greater than zero |
 
----
+### Token usage normalization
 
-## 4. コアドメインモデル（`mewmal-core`）
+`Usage` uses one normalized accounting convention across all providers so clients and session totals never double-count cached or reasoning tokens:
 
-### 4.1 識別子
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `input_tokens` | `u64` | Total input tokens processed, inclusive of `cached_input_tokens` and `cache_write_tokens` |
+| `output_tokens` | `u64` | Total output tokens generated, inclusive of `reasoning_tokens` |
+| `cached_input_tokens` | `u64` | Subset of `input_tokens` served from prompt cache |
+| `cache_write_tokens` | `u64` | Subset of `input_tokens` written to prompt cache |
+| `reasoning_tokens` | `u64` | Subset of `output_tokens` spent on reasoning |
 
-ID 取り違えをコンパイル時に防ぐため、識別子はすべて独立した newtype とします。
+Every provider adapter enforces two invariants:
 
-- UUID ベース: `SessionId`, `TurnId`, `InteractionId`, `CompactionId`（UUID v7）
-- 文字列ベース（空文字・空白のみを検証で拒否）: `ProviderId`, `ConnectionId`, `ModelId`, `CallId`, `ExecutionId`, `QuestionId`, `OptionId`
+- `input_tokens >= cached_input_tokens + cache_write_tokens`
+- `output_tokens >= reasoning_tokens`
 
-### 4.2 コンテンツと共通履歴
+Session snapshots maintain cumulative `Usage` by summing each field across all turns that reported usage.
 
-- 会話状態はエンジン側が所有し、サーバー側履歴 ID への依存を必須にしません。
-- マルチモーダル要素は `ContentPart`（`Text` / `Image` / `File`）で表します。画像は破損や欠落時に元レコードを破壊せず `ImageAvailability::Unavailable` として識別できるようにします。
-- セッション履歴は API 非依存の `Record` 列として永続化します。
-  - `Session`, `Config`, `Selection`, `Instructions`, `User`, `Assistant`, `Tool`, `Process`, `Shell`, `Approval`, `Compaction`, `UsageArchive`, `Rewind`, `Extension`
-- `read_only` と `system_prompt` は `Record::Config` として永続化し、`resume_session` で復元するとともに `SessionSnapshot` にも公開します（再起動後に権限境界やシステムプロンプトが暗黙に既定値へ戻ることを防ぎます）。`rewind` は会話履歴のみを巻き戻して現在のライブ設定（`read_only` / `system_prompt` / `selection`）を維持し、再起動後も一致するよう必要時のみ設定レコードを補います。`fork_session` は子セッションの初期値として `source.read_only || config.read_only` を採用し、`system_prompt` / `selection` は未指定時に親から引き継ぎます（fork 後の変更は子セッションの `configure` で行います）。
-- `AssistantResponse` は表示・共通処理用の `AssistantPart`（本文・公開思考要約・ツール呼び出し・不透明項目）と、項目単位の `ProviderState { format, data }` を分離して保持します。署名付き thinking や暗号化 reasoning は内容を改変せず保持し、再送可否は各 `ApiAdapter` が判定します。
-- 手動 Shell 実行は `ShellExecution { include_in_context, .. }` として記録し、`include_in_context == false` の記録はモデル入力・圧縮・子セッション引き継ぎの投影から除外します。
+### Conversation model
 
-### 4.3 モデル能力・料金・リクエストオプション
+Each session owns its in-memory conversation history as an ordered `Vec<Message>`, where `Message` is either `Message::User(UserMessage)` or `Message::Assistant(AssistantMessage)`.
 
-- `ApiFormat`: `Responses`, `CodexResponses`, `ChatCompletions`, `AnthropicMessages`, `GeminiInteractions`。接続の `auto_api_format` が無効な場合は接続側の形式に固定し、有効な場合のみモデル側の形式を採用します。
-- `ModelCapabilities`: コンテキスト上限、出力上限、画像入力対応（`Supported` / `Unsupported` / `Unknown` の三態）、推論指定方式（`ReasoningMethod::Effort` / `Budget`）、ツール呼び出し可否。
-- `ModelCost`: `TokenFixed`（単一レート）、`TokenStep`（入力トークン閾値ごとの段階レート）、`Variable`、`SubscriptionOnly`。単価不明時は `None` を維持し `0.0` に丸めません。
-- `RequestOptions`: `effort`, `service_tier: Option<String>`, `provider_options: Map<String, Value>`。特定ベンダーのプラン名や速度モードをコアの enum にハードコードせず、アダプタ層で解決します。
+`UserMessage` has two fields:
 
-### 4.4 構造化エラー
+- `parts: Vec<ContentPart>` holds user content. Milestone 1 defines `ContentPart::Text { text: String }`, and a submitted user message must contain at least one non-empty text part.
+- `created_at_ms: i64` stores the creation timestamp in Unix epoch milliseconds.
 
-コアは表示用翻訳文字列を持たず、`EngineError` を返します。
+`AssistantMessage` has seven fields:
+
+- `turn_id: TurnId` identifies the turn that produced the message.
+- `model: ModelRef` identifies the model that generated the response.
+- `api_format: ApiFormat` identifies the wire format that produced the response.
+- `parts: Vec<AssistantPart>` preserves ordered output segments.
+- `status: TurnStatus` records the final outcome (`Completed`, `Incomplete`, `Cancelled`, or `Failed`). `Incomplete` indicates output stopped early at a model limit such as `max_output_tokens`.
+- `usage: Option<Usage>` stores normalized token counts when the provider reports them.
+- `created_at_ms: i64` stores the finalization timestamp in Unix epoch milliseconds.
+
+`AssistantPart` preserves both portable text and provider-scoped reasoning payloads:
+
+- `AssistantPart::Text { text: String }` holds visible assistant text.
+- `AssistantPart::Reasoning { text: String, provider_state: Option<ProviderState> }` holds model reasoning text and optional opaque replay metadata.
+- `AssistantPart::Opaque { provider_state: ProviderState }` holds non-displayable provider state required for multi-turn continuity, such as encrypted reasoning items.
+
+`ProviderState` contains `{ api_format: ApiFormat, data: serde_json::Value }`. When `mewmal-engine` builds a `CompletionRequest` for a new turn, it enforces strict replay scoping:
+
+1. If a historical `AssistantMessage` has the same `model` (`ModelRef`) and `api_format` as the current turn's target `(model, api_format)`, its `ProviderState` fields and `AssistantPart::Opaque` items pass through intact.
+2. If the session switched to a different `model` or `api_format`, the engine strips `ProviderState` from `AssistantPart::Reasoning` and drops `AssistantPart::Opaque` items. Only portable text parts remain in the outbound request.
+
+This rule prevents an encrypted reasoning token or signature produced by one model or API format from leaking into another endpoint that would reject it.
+
+### Structured error contract
+
+All fallible operations return `EngineError`:
+
+- `code: ErrorCode` is a closed enum serialized as lowercase snake_case.
+- `retryable: bool` tells callers whether repeating the same request may succeed.
+- `message: String` is a concise diagnostic message in English for logs and developers. It is never localized UI copy.
+- `details: BTreeMap<String, serde_json::Value>` holds machine-readable context such as invalid field names, HTTP status codes, or replay sequence bounds.
+
+`ErrorCode` defines eleven variants:
+
+| Variant | Serialized value | Meaning |
+| --- | --- | --- |
+| `InvalidInput` | `"invalid_input"` | Caller supplied empty, malformed, or unknown input such as blank message text or an unregistered `ModelRef` |
+| `InvalidConfiguration` | `"invalid_configuration"` | Engine or provider setup is invalid, such as an empty model list, duplicate `ModelRef`, missing provider, invalid URL, or missing API key |
+| `NotFound` | `"not_found"` | Target resource does not exist, such as an unknown `SessionId` or `subscription_id` |
+| `Conflict` | `"conflict"` | Operation conflicts with active execution, such as `send_message` or `set_model` while a turn is running |
+| `InvalidState` | `"invalid_state"` | Operation is invalid in the current lifecycle or cursor state, such as mutating a `Closed` session or subscribing with an evicted or future `after_seq` |
+| `Authentication` | `"authentication"` | Upstream provider rejected credentials (`401` or `403`) |
+| `RateLimited` | `"rate_limited"` | Upstream provider throttled the request (`429`) |
+| `Upstream` | `"upstream"` | Upstream provider returned a server error, network failure, or other non-authentication HTTP error |
+| `Protocol` | `"protocol"` | Wire response violated SSE or JSON framing rules, including oversized frames |
+| `Cancelled` | `"cancelled"` | Active turn or operation stopped due to cancellation |
+| `Internal` | `"internal"` | Unexpected internal invariant failure inside the engine |
+
+### Session state machine and event stream
+
+Each session's lifecycle is governed by a single internal enum, `SessionLifecycle`:
+
+- `SessionLifecycle::Idle` accepts `send_message`, `set_model`, `snapshot`, `subscribe`, and `close`.
+- `SessionLifecycle::Running { turn_id: TurnId, cancel: CancellationToken }` accepts `cancel_turn`, `snapshot`, `subscribe`, and `close`. It rejects `send_message` and `set_model` with `ErrorCode::Conflict`.
+- `SessionLifecycle::Closed` is terminal. It rejects all mutations and new subscriptions with `ErrorCode::InvalidState`.
+
+Public snapshots expose a serializable `SessionState` mirror (`Idle`, `Running { turn_id }`, `Closed`) without exposing the internal `CancellationToken`.
+
+Every state change and stream chunk within a session produces an `EventEnvelope`:
+
+- `seq: u64` is a strictly increasing per-session sequence number starting at `1`. A fresh session snapshot starts at `seq = 0`.
+- `timestamp_ms: i64` records event emission time in Unix epoch milliseconds.
+- `session_id: SessionId` identifies the owning session.
+- `event: SessionEvent` carries the typed payload.
+
+`SessionEvent` defines eight variants:
+
+- `TurnStarted { turn_id: TurnId, model: ModelRef, user_message: UserMessage }`
+- `TextDelta { turn_id: TurnId, delta: String }`
+- `ReasoningDelta { turn_id: TurnId, delta: String }`
+- `TurnCompleted { turn_id: TurnId, message: AssistantMessage }` (with `message.status` set to `TurnStatus::Completed` or `TurnStatus::Incomplete`)
+- `TurnCancelled { turn_id: TurnId, partial_message: Option<AssistantMessage> }`
+- `TurnFailed { turn_id: TurnId, error: EngineError, partial_message: Option<AssistantMessage> }`
+- `ModelChanged { previous_model: ModelRef, current_model: ModelRef }`
+- `SessionClosed`
+
+`send_message` maintains an atomic startup invariant under the session lock:
+
+1. Validate that the submitted `parts` contain valid non-empty content and that `SessionLifecycle` is `Idle`.
+2. Allocate a new `TurnId` and `CancellationToken`, and transition `SessionLifecycle` from `Idle` to `Running { turn_id, cancel }`.
+3. Append the `UserMessage` to session history.
+4. Assign the next `seq` and publish `SessionEvent::TurnStarted` to the replay buffer and all active subscribers.
+5. Release the lock and spawn the asynchronous generation task.
+
+Because steps 1 through 4 complete before the generation task starts, no delta or terminal event can precede `TurnStarted`, and no concurrent caller can observe a missing user message.
+
+When the generation task finishes, it reacquires the session lock. If the session is still `Running` for the same `turn_id`, the session clears the active turn accumulator, appends the finalized `AssistantMessage` (or a non-empty partial message on cancel or failure), and adds any reported `Usage` to the cumulative total. For a provider `CompletionOutput`, `CompletionStatus::Completed` records `TurnStatus::Completed` and `CompletionStatus::Incomplete` records `TurnStatus::Incomplete`. The session then transitions `SessionLifecycle` back to `Idle` and emits `TurnCompleted`, `TurnCancelled`, or `TurnFailed`. If `close_session` already transitioned the session to `Closed`, the task exits without mutating the closed session.
+
+#### Bounded replay and multi-subscriber fan-out
+
+Each session stores recent `EventEnvelope` items in a bounded ring buffer (configurable capacity, default 1,024 events) and delivers live events through independent per-subscriber bounded channels. Multiple in-process callers and external connections can subscribe to one session at the same time.
+
+While a turn is `Running`, every `TextDelta` and `ReasoningDelta` appends to an in-memory `ActiveTurnSnapshot { turn_id, model, text, reasoning }` under the same session lock that increments `seq` and publishes the event. `SessionSnapshot` includes `active_turn: Option<ActiveTurnSnapshot>`, which is `Some` while `Running` and `None` when `Idle` or `Closed`. Calling `snapshot()` therefore captures the exact partial output emitted through `snapshot.seq`, so resuming with `subscribe(Some(snapshot.seq))` restores in-flight assistant output without gaps or duplicate deltas.
+
+`subscribe(after_seq: Option<u64>)` obeys five cursor rules under the session lock:
+
+1. If the session is `Closed`, return `ErrorCode::InvalidState`.
+2. If `after_seq` is `None`, attach the subscriber at the current head and deliver only future events (`seq > current_seq`).
+3. If `after_seq` is `Some(cursor)` and `cursor > current_seq`, return `ErrorCode::InvalidState`.
+4. If `after_seq` is `Some(cursor)` and `cursor + 1 < oldest_available_seq`, return `ErrorCode::InvalidState`. Include `requested_after_seq`, `oldest_available_seq`, and `current_seq` in `details`. The caller recovers by calling `snapshot()` (which includes `active_turn` when a turn is running) and then calling `subscribe(Some(snapshot.seq))`.
+5. Otherwise, enqueue all buffered envelopes with `seq > cursor` in strict `seq` order and switch to live delivery with no gaps or duplicates.
+
+If a slow subscriber fills its bounded channel, the engine terminates that subscriber's stream with an explicit `SubscriptionClosedReason::Lagged` signal without blocking the session or healthy subscribers. In-process subscribers observe that lagged termination directly, and external protocol wrappers forward it to the client (such as `session.subscription_closed` in JSON-RPC 2.0) so the consumer can recover by calling `snapshot()` and resubscribing.
+
+### Outbound port trait (`LlmProvider`)
+
+Milestone 1 defines `LlmProvider` as the single outbound trait in `mewmal-engine`:
 
 ```text
-EngineError {
-  code: ErrorCode,            // 機械可読な分類コード
-  retryable: bool,            // 呼び出し側・リトライ層が再試行可能か
-  message: String,            // 開発者向けの既定英語メッセージ
-  details: Map<String, Value> // パス・ステータス・上限値などの構造化詳細
+LlmProvider::complete(request: CompletionRequest, sink: &dyn CompletionSink, cancel: CancellationToken)
+  returns Result<CompletionOutput, EngineError>
+```
+
+`CompletionRequest` carries all routing and payload fields required by provider adapters:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `provider_id` | `ProviderId` | Target configured provider identifier |
+| `api_format` | `ApiFormat` | Wire format selected for this turn |
+| `model_id` | `ModelId` | Target model identifier |
+| `max_output_tokens` | `u32` | Maximum output tokens allowed for the turn |
+| `system_prompt` | `Option<String>` | Session system prompt when configured |
+| `messages` | `Vec<Message>` | Conversation history with incompatible `ProviderState` already stripped |
+
+`CompletionSink` accepts incremental output via `emit_text_delta(String)` and `emit_reasoning_delta(String)`. Each call appends to the session's active turn accumulator and publishes the matching `TextDelta` or `ReasoningDelta` event immediately. `CompletionOutput` returns `status: CompletionStatus` (`Completed` or `Incomplete`), the finalized `parts: Vec<AssistantPart>` (including preserved `ProviderState`), and `usage: Option<Usage>`. Keeping `CompletionStatus` to two variants ensures cancelled and failed turns always travel through `Err(EngineError)` rather than `Ok(CompletionOutput)`. When `cancel` is triggered, the adapter aborts any active HTTP request or stream read and returns `ErrorCode::Cancelled`.
+
+### Engine and session handle API
+
+`Engine::builder()` validates configuration at build time and returns `ErrorCode::InvalidConfiguration` if any invariant fails:
+
+- At least one `LlmProvider` must be registered.
+- No two registered providers may share the same `ProviderId`.
+- The registered `ModelSpec` list must not be empty.
+- No two `ModelSpec` entries may share the same `ModelRef`.
+- Every `ModelSpec.provider_id` must match a registered `ProviderId`.
+- Every `ModelSpec.max_output_tokens` must be greater than zero.
+
+`Engine` exposes five core operations:
+
+- `list_models(&self)` returns registered `ModelSpec` entries in registration order.
+- `create_session(&self, params)` validates `params.model` against registered models, creates an `Idle` session at `seq = 0` with optional `system_prompt`, and returns `(SessionHandle, SessionSnapshot)`.
+- `list_sessions(&self)` returns `SessionSummary` entries (`session_id`, `model`, `state`, `seq`, `created_at_ms`) for all active sessions.
+- `session(&self, session_id)` returns the `SessionHandle` for an active session or `ErrorCode::NotFound`.
+- `close_session(&self, session_id)` sets the session to `Closed`, cancels any active turn, emits `SessionEvent::SessionClosed`, closes active subscriber streams, removes the session from the active map, releases the lock, and awaits completion of the cancelled turn task so no background provider request remains running after return.
+
+`SessionHandle` exposes six operations on a single session:
+
+- `id(&self)` returns the `SessionId`.
+- `snapshot(&self)` returns a `SessionSnapshot` with `session_id`, `model`, `system_prompt`, `state`, `seq`, `messages`, `active_turn`, and cumulative `usage`.
+- `subscribe(&self, after_seq)` attaches a new subscriber stream according to the cursor rules above.
+- `send_message(&self, parts)` starts a turn atomically and returns `TurnId`.
+- `cancel_turn(&self)` cancels the active turn and returns `Ok(true)` when `Running`. It returns `Ok(false)` when `Idle` and `ErrorCode::InvalidState` when `Closed`.
+- `set_model(&self, model)` validates that `model` is registered and the session is `Idle`. It then updates the session's active `ModelRef` and emits `SessionEvent::ModelChanged`.
+
+## LLM adapter layer (`mewmal-llm`)
+
+The `mewmal-llm` crate implements `LlmProvider` through `HttpLlmProvider` using `reqwest` and a custom SSE decoder. One `HttpLlmProvider` instance binds to one `ProviderConfig` and shares a pooled `reqwest::Client`, allowing callers to register multiple `HttpLlmProvider` instances or mix them with custom `LlmProvider` implementations inside one `Engine`.
+
+### Provider configuration and secret handling
+
+`ProviderConfig` configures one upstream provider endpoint:
+
+- `provider_id: ProviderId` identifies the provider in `CompletionRequest`.
+- `base_url` must parse as a valid URL with scheme `http` or `https`, must contain a non-empty host, and must contain no embedded credentials (`username` or `password`). Any violation returns `ErrorCode::InvalidConfiguration`.
+- `api_key: SecretString` must be non-empty after trimming.
+- Optional settings configure request timeouts, retry limits, and the SSE frame byte cap (default 16 MiB).
+
+`SecretString` protects credentials in memory and diagnostics:
+
+- Its `Debug` implementation always formats as `[REDACTED]`.
+- It does not implement `serde::Serialize` or expose raw secrets through `Display`.
+- Before constructing an `EngineError` from an upstream HTTP body or transport error, `mewmal-llm` scrubs every configured API key string from the error message and `details` map.
+
+### Wire behavior for the three API formats
+
+`HttpLlmProvider` verifies that `request.provider_id` matches its `ProviderConfig.provider_id` (returning `ErrorCode::InvalidConfiguration` on mismatch) and dispatches each `CompletionRequest` by `request.api_format`.
+
+#### OpenAI Responses API (`openai_responses`)
+
+- **Endpoint and auth.** Sends `POST {base_url}/responses` with `Authorization: Bearer <api_key>`.
+- **Request shape.** Sets `model`, `stream: true`, `store: false`, `max_output_tokens`, and `include: ["reasoning.encrypted_content"]`.
+- **System prompt placement.** Sends `system_prompt` as a leading message with role `"developer"` inside `input` instead of top-level `instructions`. For GPT-6.2 and later models, top-level `instructions` is appended after `input` and breaks prompt-cache prefix stability across turns. Placing the system prompt first inside `input` preserves the cached prefix.
+- **History replay.** Replays `AssistantPart::Reasoning` and `AssistantPart::Opaque` items carrying `ProviderState` with `api_format: OpenAiResponses`. Projects plain `AssistantPart::Text` for all other assistant content.
+- **Stream parsing.** Maps text deltas to `CompletionSink::emit_text_delta`, reasoning summary deltas to `CompletionSink::emit_reasoning_delta`, preserves encrypted reasoning items in `ProviderState`, maps `response.completed` to `CompletionStatus::Completed` and `response.incomplete` to `CompletionStatus::Incomplete`, and reads final `Usage` from the completion payload (`input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens`, and `output_tokens_details.reasoning_tokens`).
+
+#### OpenAI Chat Completions API (`openai_chat_completions`)
+
+- **Endpoint and auth.** Sends `POST {base_url}/chat/completions` with `Authorization: Bearer <api_key>`.
+- **Request shape.** Sets `model`, `messages`, `max_completion_tokens`, `stream: true`, and `stream_options: { "include_usage": true }`.
+- **System prompt placement.** Prepends `system_prompt` as the first `"system"` role message in `messages`.
+- **Stream parsing.** Consumes SSE events until the literal `[DONE]` sentinel or stream EOF. Emits `choices[0].delta.content` via `emit_text_delta`, maps `finish_reason: "length"` to `CompletionStatus::Incomplete` (and normal stop reasons to `CompletionStatus::Completed`), and reads the trailing usage chunk (`prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`, and `completion_tokens_details.reasoning_tokens`).
+
+#### Anthropic Messages API (`anthropic_messages`)
+
+- **Endpoint and auth.** Sends `POST {base_url}/messages` with `x-api-key: <api_key>` and `anthropic-version: 2023-06-01`.
+- **Request shape.** Sets `model`, `max_tokens` (always populated from `CompletionRequest.max_output_tokens` because Anthropic requires it), `stream: true`, optional top-level `system`, and `messages`.
+- **Role alternation.** Merges consecutive messages with the same role into one message before sending so the outbound `messages` array strictly alternates between `"user"` and `"assistant"`.
+- **Stream parsing.** Processes `message_start`, `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, and `signature_delta`), `content_block_stop`, `message_delta`, `message_stop`, and `error`. Preserves signed thinking blocks in `ProviderState` for matching `(model, api_format)` replay, and maps `stop_reason: "max_tokens"` or `"model_context_window_exceeded"` to `CompletionStatus::Incomplete` (and normal stop reasons such as `"end_turn"` or `"stop_sequence"` to `CompletionStatus::Completed`).
+- **Usage normalization.** Anthropic reports uncached input tokens separately from cache read and cache creation tokens. The adapter sets `cached_input_tokens = cache_read_input_tokens`, sets `cache_write_tokens = cache_creation_input_tokens`, and computes `input_tokens = raw_input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. This satisfies the core invariant `input_tokens >= cached_input_tokens + cache_write_tokens`.
+
+### SSE decoder invariants
+
+All three adapters share one incremental SSE decoder with five guarantees:
+
+1. **UTF-8 BOM stripping.** Removes a single leading UTF-8 BOM (`\u{FEFF}`) at stream start if present.
+2. **Line ending normalization.** Handles `\r\n`, `\n`, and `\r` line endings consistently across arbitrary network chunk boundaries, including multi-byte UTF-8 characters split across chunks.
+3. **Multiline `data:` joining.** Strips at most one leading ASCII space after `data:` and joins multiple `data:` fields within one event using `\n`.
+4. **Bounded event size.** Enforces a configurable maximum buffered event size (default 16 MiB). Exceeding the cap aborts the stream immediately with `ErrorCode::Protocol`.
+5. **EOF flush.** Emits any pending buffered event data when the HTTP body reaches EOF without a trailing blank line.
+
+### Retry classification
+
+`mewmal-llm` retries transient failures with bounded exponential backoff and jitter only before any delta reaches `CompletionSink`. Once streaming output reaches the sink, failures return directly so partial output is never duplicated.
+
+| Failure condition | `ErrorCode` | `retryable` | Retry behavior |
+| --- | --- | --- | --- |
+| HTTP `401`, `403`, or provider `authentication_error` or `invalid_api_key` | `Authentication` | `false` | Never retried |
+| HTTP `400`, `422`, or provider `invalid_request_error` | `InvalidInput` | `false` | Never retried |
+| HTTP `404`, other non-retryable `4xx`, or permanent quota errors such as `insufficient_quota` | `Upstream` | `false` | Never retried |
+| HTTP `429`, provider `rate_limit_error`, or `rate_limit_exceeded` (excluding permanent quota errors) | `RateLimited` | `true` | Retried before first delta, honors `Retry-After` |
+| HTTP `408`, `409`, `5xx`, provider `overloaded_error` or `server_error`, or transient connection error | `Upstream` | `true` | Retried before first delta, honors `Retry-After` when present |
+| SSE or JSON framing error, frame size overflow | `Protocol` | `false` | Never retried |
+| `CancellationToken` triggered | `Cancelled` | `false` | Aborts immediately |
+
+When a retryable response includes a `Retry-After` header (integer seconds or an HTTP-date timestamp), the retry loop waits for that duration clamped to the configured maximum backoff.
+
+### Handwritten Milestone 1 model list
+
+Milestone 1 includes no remote catalog fetcher or bundled catalog file. Instead, `mewmal-llm` exposes a pure builder that accepts an explicit credentials and endpoint configuration struct (without reading process environment variables directly) and produces matching `HttpLlmProvider` instances and static `ModelSpec` entries. `apps/mewmal` reads process environment variables at startup and passes them into this builder.
+
+When `openai_api_key` (`OPENAI_API_KEY`) is present and non-empty, the builder registers two providers sharing that key. Optional `openai_base_url` (`OPENAI_BASE_URL`) overrides the default base URL `https://api.openai.com/v1`:
+
+| Provider ID | `api_format` | `model_id` | `display_name` | `max_output_tokens` |
+| --- | --- | --- | --- | --- |
+| `openai` | `openai_responses` | `gpt-6.2-astra` | `GPT-6.2 Astra` | `128000` |
+| `openai` | `openai_responses` | `gpt-6.2-sol` | `GPT-6.2 Sol` | `128000` |
+| `openai` | `openai_responses` | `gpt-6-luna` | `GPT-6 Luna` | `128000` |
+| `openai-chat` | `openai_chat_completions` | `gpt-6.2-astra` | `GPT-6.2 Astra via Chat Completions` | `128000` |
+| `openai-chat` | `openai_chat_completions` | `gpt-6.2-sol` | `GPT-6.2 Sol via Chat Completions` | `128000` |
+| `openai-chat` | `openai_chat_completions` | `gpt-6-luna` | `GPT-6 Luna via Chat Completions` | `128000` |
+
+When `anthropic_api_key` (`ANTHROPIC_API_KEY`) is present and non-empty, the builder registers one provider. Optional `anthropic_base_url` (`ANTHROPIC_BASE_URL`) overrides the default base URL `https://api.anthropic.com/v1`:
+
+| Provider ID | `api_format` | `model_id` | `display_name` | `max_output_tokens` |
+| --- | --- | --- | --- | --- |
+| `anthropic` | `anthropic_messages` | `claude-opus-5-5` | `Claude Opus 5.5` | `128000` |
+| `anthropic` | `anthropic_messages` | `claude-sonnet-5-5` | `Claude Sonnet 5.5` | `128000` |
+| `anthropic` | `anthropic_messages` | `claude-haiku-5-5` | `Claude Haiku 5.5` | `128000` |
+
+If neither `OPENAI_API_KEY` nor `ANTHROPIC_API_KEY` is set to a non-empty value, startup fails immediately with `ErrorCode::InvalidConfiguration`.
+
+## External protocol layer (`mewmal-protocol`)
+
+The `mewmal-protocol` crate exposes `mewmal-engine` over external protocols selected via Cargo features. Milestone 1 implements the `jsonrpc` feature. Future features (`grpc`, `http`, and `acp`) live in the same crate to share error mapping and connection lifecycle helpers.
+
+### JSON-RPC 2.0 transport and connection lifecycle
+
+The `jsonrpc` module implements single-message newline-delimited JSON (NDJSON) JSON-RPC 2.0, where each line is one UTF-8 JSON object terminated by `\n`. This is a restricted subset of JSON-RPC 2.0 that intentionally excludes JSON-RPC batch arrays. Incoming JSON array frames are rejected with `-32600` (Invalid Request).
+
+- **Generic transport boundary.** `serve_connection(engine: Arc<Engine>, reader: R, writer: W)` accepts any `R: AsyncBufRead + Unpin + Send` and `W: AsyncWrite + Unpin + Send`. The same server implementation handles stdio, in-memory `tokio::io::duplex` streams in tests, and future Unix Domain Socket connections.
+- **Maximum frame size guard.** The line reader rejects incoming frames larger than a configurable byte limit (default 4 MiB) before unbounded buffering, sends JSON-RPC parse error `-32700`, and closes the connection so framing never desynchronizes.
+- **Serialized FIFO outbound writer and subscription ordering.** Responses and asynchronous subscription notifications (`session.event` and `session.subscription_closed`) flow through a single bounded FIFO outbound writer channel per connection so concurrent notifications and RPC replies never interleave bytes on a line. Per JSON-RPC 2.0, only a valid notification object (a JSON object with `"jsonrpc": "2.0"`, a string `"method"`, optional object or array `"params"`, and no `"id"` member) suppresses responses (returning neither `result` nor `error`). Malformed request frames without an `"id"` member (such as a non-string `"method"`, wrong `"jsonrpc"` version, scalar `"params"`, or a batch array) are invalid requests rather than notifications and receive a `-32600` (Invalid Request) error response with `"id": null`. Valid notifications execute their mapped method without emitting a response, including `session.create` (whose created session stays discoverable via `session.list`) and `session.unsubscribe` (which stops and awaits the forwarding task's exit). As the sole notification exception, a valid `session.subscribe` notification does not create a subscription and emits no response because no response can carry the connection-scoped `subscription_id`. A single writer alone does not order a `session.subscribe` response ahead of notifications, so `serve_connection` enforces two ordering rules for requests that carry an `"id"` member. First, on `session.subscribe`, the server enqueues the `session.subscribe` JSON-RPC response onto the FIFO outbound writer channel before spawning the forwarding task for that `subscription_id`. Because the writer channel is FIFO, every `session.event` and `session.subscription_closed` notification for that subscription is written strictly after the response, even if the engine stream lags immediately. Second, on `session.unsubscribe`, the server stops and awaits the forwarding task's exit before enqueueing the `session.unsubscribe` response so no further notifications for that `subscription_id` follow it. If the outbound writer channel stays saturated and cannot enqueue a `session.subscription_closed` notification, `serve_connection` closes the connection so the client observes transport EOF rather than silent starvation.
+- **Per-connection subscription lifecycle.** Each connection owns a map of its active `subscription_id` forwarding tasks. When a client disconnects or closes its stream, `serve_connection` stops and drops only that connection's subscriptions. The shared `Engine`, all sessions, and subscriptions held by other connections stay alive. When the engine closes a subscriber stream due to channel lag or session closure while the connection remains open, the forwarding task removes `subscription_id` and emits a `session.subscription_closed` notification. This design supports future multi-client Unix Domain Socket daemons without protocol changes.
+- **Async client.** `jsonrpc::Client` implements the matching NDJSON framing in a single sequential inbound reader task. When that reader task receives a `session.subscribe` response, it registers `subscription_id` and its local channel before reading the next frame from the transport. Every subsequent `session.event` and `session.subscription_closed` notification therefore matches a registered subscription.
+
+### JSON-RPC 2.0 method table
+
+Every JSON-RPC method maps one to one to a Rust API call or connection subscription action:
+
+| Method | Engine API | Request `params` | Response `result` |
+| --- | --- | --- | --- |
+| `engine.list_models` | `Engine::list_models` | `{}` or omitted | `{ "models": [ModelSpec] }` |
+| `session.create` | `Engine::create_session` | `{ "model": ModelRef, "system_prompt"?: string }` | `{ "session_id": SessionId, "snapshot": SessionSnapshot }` |
+| `session.list` | `Engine::list_sessions` | `{}` or omitted | `{ "sessions": [SessionSummary] }` |
+| `session.snapshot` | `SessionHandle::snapshot` | `{ "session_id": SessionId }` | `{ "snapshot": SessionSnapshot }` |
+| `session.subscribe` | `SessionHandle::subscribe` (requires `"id"`) | `{ "session_id": SessionId, "after_seq"?: u64 }` | `{ "subscription_id": string }` |
+| `session.unsubscribe` | Connection subscription stop | `{ "subscription_id": string }` | `{ "unsubscribed": true }` |
+| `session.send_message` | `SessionHandle::send_message` | `{ "session_id": SessionId, "parts": [ContentPart] }` | `{ "turn_id": TurnId }` |
+| `session.cancel_turn` | `SessionHandle::cancel_turn` | `{ "session_id": SessionId }` | `{ "cancelled": bool }` |
+| `session.set_model` | `SessionHandle::set_model` | `{ "session_id": SessionId, "model": ModelRef }` | `{ "model": ModelRef }` |
+| `session.close` | `Engine::close_session` | `{ "session_id": SessionId }` | `{ "closed": true }` |
+
+### Event and subscription notifications
+
+Active subscriptions push JSON-RPC 2.0 notifications (messages without an `id` field) using two methods.
+
+`"session.event"` delivers each sequenced `EventEnvelope`:
+
+```json
+{
+	"jsonrpc": "2.0",
+	"method": "session.event",
+	"params": {
+		"subscription_id": "sub_019...",
+		"envelope": {
+			"seq": 2,
+			"timestamp_ms": 1796870400000,
+			"session_id": "019...",
+			"event": {
+				"type": "text_delta",
+				"turn_id": "019...",
+				"delta": "Hello"
+			}
+		}
+	}
 }
 ```
 
----
+`"session.subscription_closed"` notifies the client when a subscription ends while the transport connection stays open:
 
-## 5. クライアント契約
+```json
+{
+	"jsonrpc": "2.0",
+	"method": "session.subscription_closed",
+	"params": {
+		"subscription_id": "sub_019...",
+		"session_id": "019...",
+		"reason": "lagged"
+	}
+}
+```
 
-### 5.1 Snapshot + 連番 Event ストリーム
+Valid `reason` values are `"lagged"` (the bounded subscriber channel overflowed, and the client recovers with `session.snapshot` followed by `session.subscribe` using `after_seq: snapshot.seq`) and `"session_closed"` (the session ended after delivering `SessionEvent::SessionClosed`). Explicit `session.unsubscribe` requests stop forwarding without sending `session.subscription_closed`.
 
-- すべての状態通知は `EventEnvelope { seq, timestamp_ms, session_id, event }` としてアクティブなランタイム単位で単調増加する `seq` 付きで発行します。セッション外（エンジン全体）の通知（`EngineEvent::AuthFlow` 等）は `session_id: None` とし、`Engine::subscribe(after_seq)` から同一の有界リプレイ・ライブ購読モデルで配信します。
-- セッションストリームではクライアントは `SessionHandle::snapshot()` で現在状態を取得し、`SessionHandle::subscribe(after_seq)` で指定番号以降のイベントを購読できます。これにより途中参加、再接続、複数クライアント同時接続、ワンショット完走ストリームを同一モデルで扱えます。
-- リプレイバッファおよびライブ購読キューは有界（`event_buffer_capacity`）とします。消費が追いつかずライブキューが満杯になった購読者はエンジンを止めずに切断し、再接続時の `subscribe(after_seq)` で現在 `seq` を超えるカーソル、または次に要求するイベント `after_seq + 1` が既にバッファから破棄されているカーソルを指定した場合は `ErrorCode::InvalidState` を返却します（例: 保持中の最古イベントが `seq = 3` なら `after_seq = 2` は有効で `seq = 3` から再生）。
-  - セッションストリームでは `InvalidState` 時に `SessionHandle::snapshot()` で現在状態と基準 `seq` を再同期します（セッション閉鎖やエンジン再起動後の新しいランタイムへ再接続する際も旧 `after_seq` を使い回さず `snapshot()` を取り直します）。
-  - エンジン全体ストリーム（`Engine::subscribe`）にはスナップショットが存在せず、`Engine::subscribe(None)` はリプレイバッファに残存しているイベントの再送と以降のライブ配信のみを行います。バッファから破棄されたイベントに起因する状態欠損は `Engine::subscribe(None)` では復元できないため、保持イベント再生と欠落状態の再同期（`CredentialStore` 等からの状態確認）は別責務として扱います。
+### Error mapping
 
-### 5.2 統一された双方向インタラクション（`Interaction`）
+JSON-RPC framing errors use `-32700` for parse errors or oversized frames, `-32600` for invalid request shapes (including unsupported JSON-RPC batch arrays), `-32601` for unknown methods, and `-32602` for invalid parameter types.
 
-エンジンがクライアント／人間の応答を待つ処理はすべて `InteractionRequest` / `InteractionResponse` に統一します。
+Every `EngineError` maps deterministically to a JSON-RPC `error` object whose `message` is `EngineError.message` and whose `data` carries the structured fields:
 
-- `ToolApproval`: ツール呼び出し情報と承認用プレビュー（コマンド・作業ディレクトリ・差分等）を提示し、`Approve` / `Deny { reason }` を受け取る。
-- `AskUser`: 構造化された設問（単一選択・複数選択・自由記述）を提示し、設問 ID・候補 ID に紐づいた回答・タイムアウト・キャンセルを受け取る。
-- `Custom`: 拡張モジュールや将来のクライアント連携向けの汎用対話枠。
+```json
+{
+	"code": -32003,
+	"message": "turn already running in session",
+	"data": {
+		"error_code": "conflict",
+		"retryable": false,
+		"details": {}
+	}
+}
+```
 
-双方向トランスポート（In-process / WebSocket / gRPC / ACP）は同一接続内で往復させ、HTTP+SSE では `InteractionRequested` イベント通知と `POST` による `reply_interaction` で完結させます。ツール実行中（`Tool::execute`）は `ToolExecutionSink` の型付きメソッド（`ask_user` / `request_custom`）経由でのみ `AskUser` / `Custom` を発行でき（`ToolApproval` は公開しない）、入力検証（`AskUserPrompt::validate`、非空 `name`）を通過した要求だけを登録します。ターン継続中にツール側の待機破棄やバッチ失敗に伴う中断が発生した場合は、保留中エントリを削除して `EngineEvent::InteractionCancelled { id }` を発行し、`snapshot().pending_interactions` とイベントストリームの整合を保ちます。
-
-### 5.3 セッション操作（`Engine` / `SessionHandle`）
-
-- `Engine`: エンジン全体イベントの購読（`subscribe`）、セッションの作成・再開・一覧・`fork`・取得・クローズ（`close_session` はアクティブプロセスの終了待機上限 5 秒のタイムアウトや `kill` / `flush` 失敗時に構造化エラーを返す）、OAuth フローの開始・キャンセルおよびログアウト。
-  - `start_auth_flow` は `OAuthProvider::start_flow` 完了時に `AuthFlowStart { provider_id, auth_url, user_code }` を呼び出し元へ同期返却しつつ、グローバルイベントストリームへは認可 URL やデバイスコードを含まない `AuthFlowEvent::Started { provider_id }` を発行し、バックグラウンド完了時に `Completed` / `Failed` / `Cancelled` のいずれか 1 件を発行する（ただし `DefaultEngine` 破棄時はチャネル閉鎖後に実行中フローを中断するため、購読者へは終端イベントではなくストリーム終了（EOF）が届く）。`method` 未指定時は `supported_methods()` の先頭を採用し、未対応メソッドは `UnsupportedCapability`、同一プロバイダーの重複開始は `Conflict` で拒否する。
-  - 取得した OAuth 資格情報は `CredentialStore` のキー `oauth:{encoded_provider_id}` へ `Credential::OAuth { credentials, identity }` として永続化する。キーの各セグメントは 1 パスの単射エスケープ（`%` → `%25`、`:` → `%3A`、その他はそのまま保持、長さ短縮なし）を施すことで、`ProviderId` が `:` や `%` を含んでも将来の同一プロバイダー複数アカウント用キー `oauth:{encoded_provider_id}:{encoded_connection_id}` と衝突せず可逆に分解できる設計とする。`wait_for_completion` が `identity: None` を返した場合は `fetch_identity` をベストエフォートで試行し、失敗時は `EngineEvent::Warning` を出して保存を続行する。登録された各 `OAuthProvider` は `EngineBuilder::build()` 時点で `profile.provider_id == Some(provider.id())` に一致する `ConnectionProfile` がちょうど 1 件存在することを検証し（0 件または複数一致は `InvalidConfiguration`）、解決済みの `ProviderId -> ConnectionId` を構築時に確定させることで `AuthFlowEvent::Completed.connection_id` が常に実在する有効な `ConnectionId` であることを保証する。
-  - `cancel_auth_flow` は実行中フローを中断してハンドル解放および完了まで待機する（未実行時は `NotFound`）。`start_flow` 待機中の中断は `start_auth_flow` へ `Cancelled` を返してイベントを発行せず、`CredentialStore::set` 開始後の中断は永続化の完了を待ってから終了（`Completed` または `Failed`）する。`logout` は `CredentialStore` が構成されていれば未登録プロバイダーに対しても冪等に動作し、同一プロバイダーの実行中フローを中断・待機し新規開始と直列化した上で `CredentialStore::delete("oauth:{encoded_provider_id}")` を実行する。
-- `SessionHandle`: `snapshot`, `subscribe`, `submit_turn`, `steer`, `interrupt`, `reply_interaction`, `rewind`, `compact`, `configure`, `exec_shell`（`SessionConfig.read_only == true` では新規起動を `PermissionDenied` で拒否し、起動済みプロセスは停止しない）, `list_processes`, `stop_process`。
-  - 1 ターン内の自律ステップ上限は `EngineConfig.max_turn_steps`（`Option<usize>`）で設定する。既定の `None` は無制限とし、`Some(0)` は `InvalidConfiguration` で拒否する。自律ステップ数には初回リクエストも含め（`steer` を適用したステップは数えない）、`Some(n)` を指定した場合はツール実行後に自律ステップ数が `n` 回に達しており未適用の `steer` がなければ、ツール結果をモデルへ渡さず `InvalidState` で失敗終了する。
-
----
-
-## 6. 拡張境界（Ports）
-
-公式モジュールおよび外部拡張は、以下の Trait を実装してエンジンへ注入します。
-
-| Port Trait | 責務 | 設計上のポイント |
+| `ErrorCode` | JSON-RPC `error.code` | `error.data.error_code` |
 | --- | --- | --- |
-| `ExecutionEnvironment` | FS 操作（読取・書込・一覧・メタデータ）とコマンド実行・出力ストリーム・プロセス停止 | エンジン本体（認証・セッション永続化）とワークスペース実行を分離。既定はホスト実行とし、将来のサンドボックス・コンテナ・リモート実行へ差し替え可能にする。`CommandHandle::kill` はプロセスの終了を確認するまで待機して `Ok(())` を返す（終了を確認できない場合はエラーを返す）契約とし、`CommandHandle::wait` は `kill` 失敗を跨いで再呼び出ししても同一プロセスの終了を観測できるキャンセル安全な契約とする。`wait` がエラーを返した場合は（セッションクローズ中を除き）プロセス状態を `Unknown` として `Warning` を通知しつつ監視を継続し、`retryable: true` のエラーは指数バックオフ付きで再観測して終了を確定させる（非リトライエラー時は `wait` 再呼び出しを止め、設定済みタイムアウト・`stop_process`・`close_session` による終了を待つ）。手動 Shell の監視タスクがパニック等で異常終了した場合は（セッションクローズ中を除き）アクティブプロセスから除外し、`finished_at_ms: Some(_)` を伴う終端の `ProcessStatus::Unknown` と `EngineEvent::Warning`（`ErrorCode::Internal`）を通知して、`wait` エラー監視継続中（`finished_at_ms: None`）と区別する |
-| `Tool` / `ToolProvider` | スキーマ定義、動的 `instructions`、引数検証と承認プレビュー生成（`prepare`）、排他ロックキー返却、実行（`execute`） | Built-in（FS / Bash / Web / AskUser）、MCP、Subagent、クライアント側カスタムツールを同一配列で扱う。`Tool::prepare` は渡された `ToolCall.id` と `ToolCall.name` を保持する契約とし、いずれかを改変した場合は実行せず元の識別子で失敗ツール結果（`ProtocolError`）を返す。`Tool::execute` には `ToolExecutionSink` を渡し、出力チャンク配信（`emit_output`）に加えて `ask_user` / `request_custom` のみを世代・バッチキャンセルに紐づけて提供する（`ToolContext` には対話口を持たせず `prepare` 以前からの発行を型で防ぐ） |
-| `ApprovalPolicy` | ツール呼び出しに対する `Allow` / `Deny` / `AskInteraction` 判定 | Manual・AlwaysApprove・AlwaysDeny・ルールベース・Jev 自動判定を差し替え可能にする。`ApprovalContext` はバッチ単位で不変共有された `history: Arc<[Record]>` と `project_instructions: Arc<str>` を渡し、呼び出し件数に応じた履歴の深い複製を行わない |
-| `ApiAdapter` | `PreparedRequest` から各 LLM API へのリクエスト変換、SSE 復元、usage 正規化、不透明 `ProviderState` の再送判定 | API 形式追加時にコアの会話ループ・永続化・UI アダプタを変更しない。1 つの完了応答（`ResponseStatus::Completed`）に含まれる `ToolCall.id` は応答内で一意である契約とし、重複 ID はエンジンが `ProtocolError` の失敗試行として拒否する |
-| `OAuthProvider` | OAuth フロー開始・交換・ポーリング・更新・HTTP 認証適用・任意のモデル一覧/アカウント情報取得 | コアに特定ベンダー型を持たせない。認証レコードは共通トークン＋不透明 `metadata` とする。エンジン本体はクライアント起点の OAuth フロー開始・中断・ログアウトと資格情報保存／削除を担い、LLM 呼び出し時の自動 `refresh`（single-flight 直列化）と `auth_headers` 解決は `mewmal-auth` の共有認証ランタイム層へ分離する |
-| `CredentialStore` | API キー・OAuth 資格情報の永続化と更新ロック | 既定は `0600` ファイル（パス注入可）とし、Keychain や外部シークレット管理へ差し替え可能。OAuth 資格情報の既定キーは 1 パス単射エスケープ（`%` → `%25`、`:` → `%3A`）を用いた `oauth:{encoded_provider_id}` とする |
-| `SessionStore` / `SessionWriter` | セッションの作成・排他ロック・追記・原子的置換（Rewind）・メタデータ管理・一覧取得 | 既定は JSONL（`~/.mewmal` 既定・ルートパス注入可）。テスト・ワンショット用の `InMemory` や DB 実装へ差し替え可能。`SessionStore::create(header, initial_records, metadata)` は先頭の `Record::Session(header)`・後続の初期レコード列・初期メタデータを原子的に永続化して排他ロック付き `SessionWriter` を返す契約とし、エラー時は `open` / `list` から見える未完了セッションを残さない。`SessionWriter::append` が成功（`Ok(())`）を返した時点でレコードは再起動後も復元可能（永続化済み）である契約とし、エラーを返したときは可視レコードを残さない原子契約（エンジンはエラーを未コミット扱い）とする。`SessionWriter` は生存期間中セッションの排他ロックを保持し `Drop` で解放する契約とし、`Engine::close_session` は `flush()` 後に `SessionWriter` を破棄してから完了する（呼び出し側に `SessionHandle` クローンが残っていても排他ロックを持ち越さない） |
-| `ModelCatalogSource` | モデル定義・能力・料金メタデータの供給 | 同梱・リモート配信・ユーザー上書き・ローカル実行時取得を合成可能にする |
-| `InstructionProvider` | グローバル／ワークスペース／パス発見時の指示テキスト供給 | `AGENTS.md` / `CLAUDE.md` や `@path` 展開を差し替え可能にする |
-| `CompactionStrategy` | コンテキスト要約の実行計画・要約生成（1 段階／2 段階背景／カスタム） | `plan` は履歴・推定トークン数・モデル上限 `context_limit: Option<u64>`（能力不明または 0 のときは `None`）から `CompactionBoundary` を返し、`compact` には全履歴から直前の有効要約を引き継いだ `..boundary.covered_record_count` のモデル可視投影（`include_in_context == false` の Shell・監査・失敗試行を除外し、`Record::Tool`・`Record::Process` 欠落時の拒否 `Approval` は `ToolStatus::Denied` の `Record::Tool` として実体化）と `EngineConfig.max_summary_tokens`（既定 30,000）を渡す。非空要約・境界単調増加・範囲内・ツール呼び出し/結果（欠落時の拒否 `Approval` を含む）の分断禁止・`fingerprint`・世代一致の検証と採用（`CompactionAttempt` / `Compaction` 追記）、および `CompactNow` 待機中の背景失敗時の同期一回要約フォールバックはコアが担う |
-| `SessionObserver` | `EventEnvelope` を非同期購読する補助処理 | セッションタイトル自動生成や外部監査ログをコアループから分離する。セッションイベントおよびエンジン全体イベント（`session_id: None`）を有界キューへ非ブロッキング投入し、キュー満杯時はコアループを止めずに欠落させるベストエフォート配信とする |
+| `InvalidInput` | `-32602` | `"invalid_input"` |
+| `InvalidConfiguration` | `-32001` | `"invalid_configuration"` |
+| `NotFound` | `-32002` | `"not_found"` |
+| `Conflict` | `-32003` | `"conflict"` |
+| `InvalidState` | `-32004` | `"invalid_state"` |
+| `Authentication` | `-32005` | `"authentication"` |
+| `RateLimited` | `-32006` | `"rate_limited"` |
+| `Upstream` | `-32007` | `"upstream"` |
+| `Protocol` | `-32008` | `"protocol"` |
+| `Cancelled` | `-32009` | `"cancelled"` |
+| `Internal` | `-32603` | `"internal"` |
 
----
+Clients branch on `error.data.error_code` and `error.data.retryable` rather than parsing `error.message`.
 
-## 7. コア不変条件
+## Server and verification TUI (`apps/mewmal` and `apps/mewmal-tui`)
 
-実装とテストは、以下の不変条件を常に維持することを保証します。
+### Server binary (`apps/mewmal`)
 
-1. **ツール実行の安全性**: モデル応答が完了するまで副作用を伴うツールを実行しない。同一バッチ内で `prepare` が確定した `ResourceLock`（例: 正規化済み絶対ファイルパス）が重複する呼び出しは、承認評価自体は並列に進めつつ、ロック取得と `Tool::execute` はモデルの呼び出し順に厳密に直列化する（先行呼び出しが終了・拒否・失敗して永続化を完了してから後続を実行する）。複数セッションを跨ぐ同一 `ResourceLock` も直列化し、無関係な呼び出しは並列実行できる。複数 `ToolProvider` 間でツール名が衝突した場合は先勝ちとし、`EngineEvent::Warning` で通知する。
-2. **承認と隔離の独立**: 実行環境がホストかサンドボックスかに応じて承認ポリシーを暗黙に変更しない。承認拒否はエラーツール結果としてモデルへ返し、ターン中断（`interrupt`）と区別する。承認済みの `ApprovalAudit` はツール実行開始前に永続化し、承認ポリシーの評価エラー時はフェイルクローズで拒否しつつエラー情報（`code` / `retryable` / `message`、および空でない場合は `details`）を `Record::Approval.evidence` のみに記録する。ポリシーの監査証拠および評価エラー詳細はモデル向け `ToolResult.metadata` へコピーしない（承認拒否の `ToolResult` は常に `metadata: None` とし、評価エラー時のモデル向け本文は固定文言 `"approval policy evaluation failed"` とする）。通常の拒否・孤立拒否監査からの合成投影・`fork` 時の実体化は同一の拒否 `ToolResult` 形式を生成し、ポリシー拒否時の空・空白理由は監査記録時点で `"tool execution denied"` へ正規化することで、ポリシー名が `"interaction"` の場合もユーザー対話拒否の既定文言 `"tool execution denied by user"` と混同しない。
-3. **履歴の非破壊と整合性**: 圧縮（Compaction）は元レコードを削除せず境界レコードを追記する。巻き戻し（Rewind）確定時のみ原子的置換を行い、削除区間の消費量は `UsageArchive` として保全する。不透明な `ProviderState` は保存時に改変しない。
-4. **コンテキスト投影の厳格さ**: `include_in_context == false` の手動 Shell 記録、失敗した生成試行、監査レコードおよびその `evidence`・評価エラー詳細を、通常会話のモデル入力・圧縮入力・子セッション引き継ぎへ混入させない。
-5. **世代整合性**: 中断・巻き戻し・セッション切替前の世代に属する非同期結果（ストリーム差分・タイトル・背景圧縮・遅延ツール結果）を新しい状態へ適用しない。
-6. **データ非依存の検証**: コアの正当性は特定のモデル名・料金表・プロバイダー一覧に依存しない。
+`apps/mewmal` is the official server executable (`mewmal`). On startup it reads `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, optional `OPENAI_BASE_URL`, and optional `ANTHROPIC_BASE_URL`. If validation fails or neither API key is set, it writes a clear diagnostic message to `stderr` and exits with a non-zero status code.
+
+When configuration succeeds, `apps/mewmal` builds `HttpLlmProvider` and `Engine`, then runs `mewmal_protocol::jsonrpc::serve_connection` over stdio. All server diagnostics go to `stderr` so `stdout` carries only valid NDJSON frames.
+
+Because `serve_connection` is transport-agnostic and isolates subscriptions per connection, a future Unix Domain Socket daemon mode (`--uds <path>`) changes only `apps/mewmal`. That mode binds a `UnixListener` with `0600` socket file permissions, cleans up stale socket files on startup, spawns one `serve_connection` task per accepted client, and handles `SIGINT` and `SIGTERM` for graceful shutdown.
+
+### Verification TUI (`apps/mewmal-tui`)
+
+`apps/mewmal-tui` is a minimal terminal interface built with `ratatui` and `crossterm` to verify end-to-end streaming chat. It communicates exclusively through `mewmal-protocol`'s JSON-RPC 2.0 client against `apps/mewmal`. It never imports `mewmal-llm`, never embeds `mewmal-engine`, and never reads provider API keys directly.
+
+The verification TUI lists models gated by configured API keys, streams text and reasoning deltas, cancels in-flight turns, and switches models between turns within a session.
+
+## Milestone 1 scope and planned extensions
+
+Milestone 1 stays minimal so the core in-process API, three provider adapters, and JSON-RPC wrapper are verified end to end before adding further subsystems:
+
+- **Included in Milestone 1.** In-memory sessions, multi-subscriber streaming with bounded replay, OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages adapters via API keys, handwritten model list, NDJSON JSON-RPC 2.0 over stdio, and the verification TUI.
+- **Planned future extensions.** Disk persistence and session recovery (`SessionStore`, default `~/.mewmal` directory), tool definitions and execution environments (`ToolProvider` and `ExecutionEnvironment`), approval policies (`ApprovalPolicy`), context compaction, OAuth authentication (`OAuthProvider`), dynamic model catalogs (`ModelCatalogSource`), and additional transports (`grpc`, `http` with SSE, `acp`, and Unix Domain Socket daemon mode).
