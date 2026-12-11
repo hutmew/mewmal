@@ -124,8 +124,8 @@ Each session owns its in-memory conversation history as an ordered `Vec<Message>
 
 `ProviderState` contains `{ api_format: ApiFormat, data: serde_json::Value }`. When `mewmal-engine` builds a `CompletionRequest` for a new turn, it enforces strict replay scoping:
 
-1. If a historical `AssistantMessage` has the same `model` (`ModelRef`) and `api_format` as the current turn's target `(model, api_format)`, its `ProviderState` fields and `AssistantPart::Opaque` items pass through intact.
-2. If the session switched to a different `model` or `api_format`, the engine strips `ProviderState` from `AssistantPart::Reasoning` and drops `AssistantPart::Opaque` items. Only portable text parts remain in the outbound request.
+1. If a historical `AssistantMessage` has the same `model` (`ModelRef`) and `api_format` as the current turn's target `(model, api_format)`, each `ProviderState` on `AssistantPart::Reasoning` and each `AssistantPart::Opaque` item passes through intact only when its own `ProviderState.api_format` matches the target `api_format`. Parts with a mismatched `ProviderState.api_format` are stripped or dropped per rule 2.
+2. When the session switched to a different `model` or `api_format`, or when a part carries a mismatched `ProviderState.api_format`, the engine strips `ProviderState` from `AssistantPart::Reasoning`, drops `AssistantPart::Reasoning` parts whose text is empty after stripping, and drops `AssistantPart::Opaque` items. If no parts remain in a projected `AssistantMessage`, that message is omitted from the outbound request while stored session history remains intact.
 
 This rule prevents an encrypted reasoning token or signature produced by one model or API format from leaking into another endpoint that would reject it.
 

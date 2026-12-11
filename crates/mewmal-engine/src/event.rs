@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use crate::error::EngineError;
 use crate::id::{ModelRef, SessionId, TurnId};
 use crate::message::{AssistantMessage, UserMessage};
+use crate::session::Session;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -85,11 +86,20 @@ pub enum SubscriptionItem {
 }
 
 pub(crate) struct SubscriptionSender {
+    id: u64,
     tx: mpsc::Sender<EventEnvelope>,
     lagged: Arc<AtomicBool>,
 }
 
 impl SubscriptionSender {
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     pub(crate) fn try_deliver(&self, envelope: EventEnvelope) -> bool {
         match self.tx.try_send(envelope) {
             Ok(()) => true,
@@ -113,18 +123,23 @@ impl SubscriptionSender {
 }
 
 pub(crate) fn subscription_channel(
+    subscription_id: u64,
     session_id: SessionId,
+    session: Weak<Session>,
     replay: VecDeque<EventEnvelope>,
     capacity: usize,
 ) -> (SubscriptionSender, EventSubscription) {
     let (tx, live) = mpsc::channel(capacity);
     let lagged = Arc::new(AtomicBool::new(false));
     let sender = SubscriptionSender {
+        id: subscription_id,
         tx,
         lagged: Arc::clone(&lagged),
     };
     let subscription = EventSubscription {
+        subscription_id,
         session_id,
+        session,
         replay,
         live,
         lagged,
@@ -134,11 +149,22 @@ pub(crate) fn subscription_channel(
 }
 
 pub struct EventSubscription {
+    subscription_id: u64,
     session_id: SessionId,
+    session: Weak<Session>,
     replay: VecDeque<EventEnvelope>,
     live: mpsc::Receiver<EventEnvelope>,
     lagged: Arc<AtomicBool>,
     closed_emitted: bool,
+}
+
+impl Drop for EventSubscription {
+    fn drop(&mut self) {
+        self.live.close();
+        if let Some(session) = self.session.upgrade() {
+            session.unregister_subscriber(self.subscription_id);
+        }
+    }
 }
 
 impl EventSubscription {

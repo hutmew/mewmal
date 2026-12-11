@@ -50,12 +50,32 @@ impl Usage {
     pub const fn accumulate(&mut self, other: Usage) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        self.cached_input_tokens = self
+
+        let max_cached_input = self.input_tokens.saturating_sub(self.cache_write_tokens);
+        let next_cached_input = self
             .cached_input_tokens
             .saturating_add(other.cached_input_tokens);
-        self.cache_write_tokens = self
+        self.cached_input_tokens = if next_cached_input > max_cached_input {
+            max_cached_input
+        } else {
+            next_cached_input
+        };
+
+        let max_cache_write = self.input_tokens.saturating_sub(self.cached_input_tokens);
+        let next_cache_write = self
             .cache_write_tokens
             .saturating_add(other.cache_write_tokens);
-        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+        self.cache_write_tokens = if next_cache_write > max_cache_write {
+            max_cache_write
+        } else {
+            next_cache_write
+        };
+
+        let next_reasoning = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+        self.reasoning_tokens = if next_reasoning > self.output_tokens {
+            self.output_tokens
+        } else {
+            next_reasoning
+        };
     }
 }

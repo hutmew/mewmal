@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::EngineConfig;
@@ -71,12 +71,20 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+pub(crate) fn is_cleanup_done(rx: &watch::Receiver<bool>) -> bool {
+    *rx.borrow() || rx.has_changed().is_err()
+}
+
+pub(crate) async fn wait_for_cleanup(mut rx: watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&done| done).await;
+}
+
 enum SessionLifecycle {
     Idle,
     Running {
         turn_id: TurnId,
         cancel: CancellationToken,
-        task: JoinHandle<()>,
+        done: watch::Receiver<bool>,
         active: ActiveTurnAccumulator,
     },
     Closed,
@@ -183,6 +191,7 @@ struct SessionInner {
     messages: Vec<Message>,
     usage: Usage,
     replay: VecDeque<EventEnvelope>,
+    next_subscriber_id: u64,
     subscribers: Vec<SubscriptionSender>,
 }
 
@@ -216,31 +225,31 @@ impl SessionInner {
         }
     }
 
-    fn start_turn(
+    fn commit_turn_start(
         &mut self,
         turn_id: TurnId,
         user_message: UserMessage,
         api_format: ApiFormat,
         cancel: CancellationToken,
-        spawn_task: impl FnOnce(Vec<Message>) -> JoinHandle<()>,
-    ) {
+        done: watch::Receiver<bool>,
+    ) -> Vec<Message> {
+        let active_model = self.model.clone();
+        let active = ActiveTurnAccumulator::new(active_model.clone(), api_format);
+        self.lifecycle = SessionLifecycle::Running {
+            turn_id,
+            cancel,
+            done,
+            active,
+        };
         self.messages.push(Message::User(user_message.clone()));
         let request_messages =
             project_messages_for_request(&self.messages, &self.model, api_format);
-        let active_model = self.model.clone();
-        let active = ActiveTurnAccumulator::new(active_model.clone(), api_format);
         self.publish_event(SessionEvent::TurnStarted {
             turn_id,
             model: active_model,
             user_message,
         });
-        let task = spawn_task(request_messages);
-        self.lifecycle = SessionLifecycle::Running {
-            turn_id,
-            cancel,
-            task,
-            active,
-        };
+        request_messages
     }
 
     fn is_running_turn(&self, turn_id: TurnId) -> bool {
@@ -284,6 +293,7 @@ impl Session {
                 messages: Vec::new(),
                 usage: Usage::default(),
                 replay: VecDeque::with_capacity(replay_capacity.min(1_024)),
+                next_subscriber_id: 1,
                 subscribers: Vec::new(),
             }),
         }
@@ -333,7 +343,7 @@ impl Session {
     }
 
     pub(crate) fn subscribe(
-        &self,
+        self: &Arc<Self>,
         after_seq: Option<u64>,
     ) -> Result<EventSubscription, EngineError> {
         let mut inner = self.lock_inner();
@@ -373,11 +383,27 @@ impl Session {
             }
         };
 
-        let (sender, subscription) =
-            subscription_channel(self.id, replay, self.config.subscriber_capacity());
+        inner.subscribers.retain(|sub| !sub.is_closed());
+        let subscription_id = inner.next_subscriber_id;
+        inner.next_subscriber_id += 1;
+        let (sender, subscription) = subscription_channel(
+            subscription_id,
+            self.id,
+            Arc::downgrade(self),
+            replay,
+            self.config.subscriber_capacity(),
+        );
         inner.subscribers.push(sender);
+        drop(inner);
 
         Ok(subscription)
+    }
+
+    pub(crate) fn unregister_subscriber(&self, subscription_id: u64) {
+        let mut inner = self.lock_inner();
+        inner
+            .subscribers
+            .retain(|sub| sub.id() != subscription_id && !sub.is_closed());
     }
 
     pub(crate) async fn send_message(
@@ -387,69 +413,68 @@ impl Session {
         let rt = tokio::runtime::Handle::try_current()
             .map_err(|_| EngineError::internal("send_message requires an active tokio runtime"))?;
 
-        let mut inner = self.lock_inner();
-        match inner.lifecycle {
-            SessionLifecycle::Closed => {
-                return Err(EngineError::invalid_state(
-                    "cannot send message to a closed session",
-                ));
+        let (turn_id, cancel, done_tx, provider, request) = {
+            let mut inner = self.lock_inner();
+            match inner.lifecycle {
+                SessionLifecycle::Closed => {
+                    return Err(EngineError::invalid_state(
+                        "cannot send message to a closed session",
+                    ));
+                }
+                SessionLifecycle::Running { .. } => {
+                    return Err(EngineError::conflict("turn already running in session"));
+                }
+                SessionLifecycle::Idle => {}
             }
-            SessionLifecycle::Running { .. } => {
-                return Err(EngineError::conflict("turn already running in session"));
-            }
-            SessionLifecycle::Idle => {}
-        }
 
-        validate_user_parts(&parts)?;
+            validate_user_parts(&parts)?;
 
-        let model_spec = self.config.model(&inner.model).ok_or_else(|| {
-            EngineError::internal("active session model missing from engine registry")
-        })?;
-        let provider = self
-            .config
-            .provider(&model_spec.provider_id)
-            .ok_or_else(|| {
-                EngineError::internal("active session provider missing from engine registry")
+            let model_spec = self.config.model(&inner.model).ok_or_else(|| {
+                EngineError::internal("active session model missing from engine registry")
             })?;
+            let provider = self
+                .config
+                .provider(&model_spec.provider_id)
+                .ok_or_else(|| {
+                    EngineError::internal("active session provider missing from engine registry")
+                })?;
 
-        let turn_id = TurnId::new();
-        let cancel = CancellationToken::new();
-        let user_message = UserMessage {
-            parts,
-            created_at_ms: now_ms(),
+            let turn_id = TurnId::new();
+            let cancel = CancellationToken::new();
+            let (done_tx, done_rx) = watch::channel(false);
+            let user_message = UserMessage {
+                parts,
+                created_at_ms: now_ms(),
+            };
+
+            let provider_id = model_spec.provider_id.clone();
+            let api_format = model_spec.api_format;
+            let model_id = model_spec.model_id.clone();
+            let max_output_tokens = model_spec.max_output_tokens;
+            let system_prompt = self.system_prompt.clone();
+
+            let request_messages =
+                inner.commit_turn_start(turn_id, user_message, api_format, cancel.clone(), done_rx);
+
+            let request = CompletionRequest {
+                provider_id,
+                api_format,
+                model_id,
+                max_output_tokens,
+                system_prompt,
+                messages: request_messages,
+            };
+
+            (turn_id, cancel, done_tx, provider, request)
         };
 
-        let provider_id = model_spec.provider_id.clone();
-        let api_format = model_spec.api_format;
-        let model_id = model_spec.model_id.clone();
-        let max_output_tokens = model_spec.max_output_tokens;
-        let system_prompt = self.system_prompt.clone();
-        let session_arc = Arc::clone(self);
-        let task_cancel = cancel.clone();
-
-        inner.start_turn(
+        let guard = TurnDropGuard {
+            session: Arc::clone(self),
             turn_id,
-            user_message,
-            api_format,
-            cancel,
-            move |request_messages| {
-                let request = CompletionRequest {
-                    provider_id,
-                    api_format,
-                    model_id,
-                    max_output_tokens,
-                    system_prompt,
-                    messages: request_messages,
-                };
-                rt.spawn(run_turn(
-                    session_arc,
-                    provider,
-                    turn_id,
-                    request,
-                    task_cancel,
-                ))
-            },
-        );
+            completed: false,
+            done_tx,
+        };
+        rt.spawn(run_turn(guard, provider, request, cancel));
 
         Ok(turn_id)
     }
@@ -499,23 +524,19 @@ impl Session {
         Ok(model)
     }
 
-    pub(crate) async fn close(&self) {
-        let join_handle = {
-            let mut inner = self.lock_inner();
-            let handle = match std::mem::replace(&mut inner.lifecycle, SessionLifecycle::Closed) {
-                SessionLifecycle::Closed => return,
-                SessionLifecycle::Idle => None,
-                SessionLifecycle::Running { cancel, task, .. } => {
-                    cancel.cancel();
-                    Some(task)
-                }
-            };
-            inner.publish_session_closed();
-            handle
-        };
-
-        if let Some(handle) = join_handle {
-            let _ = handle.await;
+    pub(crate) fn begin_close(&self) -> Option<watch::Receiver<bool>> {
+        let mut inner = self.lock_inner();
+        match std::mem::replace(&mut inner.lifecycle, SessionLifecycle::Closed) {
+            SessionLifecycle::Closed => None,
+            SessionLifecycle::Idle => {
+                inner.publish_session_closed();
+                None
+            }
+            SessionLifecycle::Running { cancel, done, .. } => {
+                cancel.cancel();
+                inner.publish_session_closed();
+                Some(done)
+            }
         }
     }
 
@@ -628,11 +649,14 @@ struct TurnDropGuard {
     session: Arc<Session>,
     turn_id: TurnId,
     completed: bool,
+    done_tx: watch::Sender<bool>,
 }
 
 impl TurnDropGuard {
-    fn disarm(&mut self) {
+    fn finish_and_disarm(mut self, result: Result<CompletionOutput, EngineError>) {
+        self.session.finish_turn(self.turn_id, result);
         self.completed = true;
+        let _ = self.done_tx.send(true);
     }
 }
 
@@ -641,32 +665,30 @@ impl Drop for TurnDropGuard {
         if !self.completed {
             self.session.finish_turn(
                 self.turn_id,
-                Err(EngineError::internal("provider task panicked")),
+                Err(EngineError::internal(
+                    "provider task aborted before completion",
+                )),
             );
+            let _ = self.done_tx.send(true);
         }
     }
 }
 
 async fn run_turn(
-    session: Arc<Session>,
+    guard: TurnDropGuard,
     provider: Arc<dyn LlmProvider>,
-    turn_id: TurnId,
     request: CompletionRequest,
     cancel: CancellationToken,
 ) {
-    let mut guard = TurnDropGuard {
-        session: Arc::clone(&session),
-        turn_id,
-        completed: false,
-    };
     let sink = SessionCompletionSink {
-        session: Arc::clone(&session),
-        turn_id,
+        session: Arc::clone(&guard.session),
+        turn_id: guard.turn_id,
     };
 
     let result = provider.complete(request, &sink, cancel).await;
-    session.finish_turn(turn_id, result);
-    guard.disarm();
+    drop(sink);
+    drop(provider);
+    guard.finish_and_disarm(result);
 }
 
 #[derive(Clone)]

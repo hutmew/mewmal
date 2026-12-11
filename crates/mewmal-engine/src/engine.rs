@@ -2,12 +2,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use tokio::sync::watch;
+
 use crate::error::EngineError;
 use crate::id::{ModelRef, ProviderId, SessionId};
 use crate::model::ModelSpec;
 use crate::provider::LlmProvider;
 use crate::session::{
-    CreateSessionParams, Session, SessionHandle, SessionSnapshot, SessionSummary,
+    CreateSessionParams, Session, SessionHandle, SessionSnapshot, SessionSummary, is_cleanup_done,
+    wait_for_cleanup,
 };
 
 pub const DEFAULT_REPLAY_CAPACITY: usize = 1_024;
@@ -100,6 +103,12 @@ impl EngineBuilder {
             )
             .with_detail("field", "subscriber_capacity"));
         }
+        if self.subscriber_capacity > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(EngineError::invalid_configuration(
+                "subscriber_capacity exceeds runtime channel limit",
+            )
+            .with_detail("field", "subscriber_capacity"));
+        }
         if self.providers.is_empty() {
             return Err(EngineError::invalid_configuration(
                 "at least one provider must be registered",
@@ -163,7 +172,7 @@ impl EngineBuilder {
 
         Ok(Engine {
             config,
-            sessions: RwLock::new(BTreeMap::new()),
+            sessions: RwLock::new(SessionRegistry::default()),
         })
     }
 }
@@ -185,9 +194,21 @@ impl fmt::Debug for EngineBuilder {
     }
 }
 
+#[derive(Default)]
+struct SessionRegistry {
+    active: BTreeMap<SessionId, Arc<Session>>,
+    closing: HashMap<SessionId, watch::Receiver<bool>>,
+}
+
+impl SessionRegistry {
+    fn prune_finished_closing(&mut self) {
+        self.closing.retain(|_, rx| !is_cleanup_done(rx));
+    }
+}
+
 pub struct Engine {
     config: Arc<EngineConfig>,
-    sessions: RwLock<BTreeMap<SessionId, Arc<Session>>>,
+    sessions: RwLock<SessionRegistry>,
 }
 
 impl Engine {
@@ -217,22 +238,28 @@ impl Engine {
         let snapshot = session.snapshot();
         let handle = SessionHandle::new(Arc::clone(&session));
 
-        self.sessions
+        let mut registry = self
+            .sessions
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(session.id(), session);
+            .unwrap_or_else(PoisonError::into_inner);
+        registry.prune_finished_closing();
+        registry.active.insert(session.id(), session);
 
         Ok((handle, snapshot))
     }
 
     pub fn list_sessions(&self) -> Vec<SessionSummary> {
-        let sessions = self.sessions.read().unwrap_or_else(PoisonError::into_inner);
-        sessions.values().map(|session| session.summary()).collect()
+        let registry = self.sessions.read().unwrap_or_else(PoisonError::into_inner);
+        registry
+            .active
+            .values()
+            .map(|session| session.summary())
+            .collect()
     }
 
     pub fn session(&self, session_id: SessionId) -> Result<SessionHandle, EngineError> {
-        let sessions = self.sessions.read().unwrap_or_else(PoisonError::into_inner);
-        let session = sessions.get(&session_id).ok_or_else(|| {
+        let registry = self.sessions.read().unwrap_or_else(PoisonError::into_inner);
+        let session = registry.active.get(&session_id).ok_or_else(|| {
             EngineError::not_found("session not found")
                 .with_detail("session_id", session_id.to_string())
         })?;
@@ -240,17 +267,39 @@ impl Engine {
     }
 
     pub async fn close_session(&self, session_id: SessionId) -> Result<(), EngineError> {
-        let session = self
-            .sessions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&session_id)
-            .ok_or_else(|| {
-                EngineError::not_found("session not found")
-                    .with_detail("session_id", session_id.to_string())
-            })?;
+        let done = {
+            let mut registry = self
+                .sessions
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            registry.prune_finished_closing();
 
-        session.close().await;
+            if let Some(session) = registry.active.get(&session_id) {
+                let done = session.begin_close();
+                registry.active.remove(&session_id);
+                if let Some(rx) = &done
+                    && !is_cleanup_done(rx)
+                {
+                    registry.closing.insert(session_id, rx.clone());
+                }
+                done
+            } else if let Some(rx) = registry.closing.get(&session_id).cloned() {
+                Some(rx)
+            } else {
+                return Err(EngineError::not_found("session not found")
+                    .with_detail("session_id", session_id.to_string()));
+            }
+        };
+
+        if let Some(rx) = done {
+            wait_for_cleanup(rx).await;
+            self.sessions
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closing
+                .remove(&session_id);
+        }
+
         Ok(())
     }
 }
@@ -261,6 +310,7 @@ impl fmt::Debug for Engine {
             .sessions
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .active
             .len();
         f.debug_struct("Engine")
             .field("model_count", &self.config.models().len())
