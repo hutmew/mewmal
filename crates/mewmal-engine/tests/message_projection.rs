@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mewmal_engine::{
     ApiFormat, AssistantPart, CancellationToken, CompletionOutput, CompletionRequest,
     CompletionSink, CompletionStatus, ContentPart, CreateSessionParams, Engine, EngineError,
     EventSubscription, LlmProvider, Message, ModelId, ModelRef, ModelSpec, ProviderId,
-    ProviderState, SessionEvent, SubscriptionItem, async_trait,
+    ProviderState, SessionEvent, SubscriptionItem, TurnId, async_trait,
 };
 use serde_json::json;
 
@@ -66,15 +67,39 @@ fn spec(provider: &str, model: &str, api_format: ApiFormat, max_output_tokens: u
     }
 }
 
-async fn wait_for_turn_completed(sub: &mut EventSubscription) {
-    while let Some(item) = sub.recv().await {
-        if let SubscriptionItem::Event(env) = item
-            && matches!(env.event, SessionEvent::TurnCompleted { .. })
-        {
-            return;
+async fn wait_for_turn_completed(sub: &mut EventSubscription, expected_turn_id: TurnId) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = sub.recv().await {
+            match item {
+                SubscriptionItem::Event(env) => match env.event {
+                    SessionEvent::TurnCompleted { turn_id, .. } => {
+                        assert_eq!(
+                            turn_id, expected_turn_id,
+                            "received TurnCompleted for unexpected turn"
+                        );
+                        return;
+                    }
+                    SessionEvent::TurnFailed { turn_id, error, .. } => {
+                        panic!(
+                            "turn {turn_id} failed while waiting for {expected_turn_id}: {error}"
+                        );
+                    }
+                    SessionEvent::TurnCancelled { turn_id, .. } => {
+                        panic!("turn {turn_id} cancelled while waiting for {expected_turn_id}");
+                    }
+                    _ => {}
+                },
+                SubscriptionItem::Closed(reason) => {
+                    panic!(
+                        "subscription closed ({reason:?}) before TurnCompleted for {expected_turn_id}"
+                    );
+                }
+            }
         }
-    }
-    panic!("subscription ended before TurnCompleted");
+        panic!("subscription ended before TurnCompleted for {expected_turn_id}");
+    })
+    .await
+    .expect("timed out waiting for TurnCompleted");
 }
 
 #[tokio::test]
@@ -141,11 +166,11 @@ async fn provider_state_replay_scoping_across_model_and_format_switches() {
         ],
         usage: None,
     });
-    handle
+    let turn_1 = handle
         .send_message(vec![ContentPart::text("q1")])
         .await
         .unwrap();
-    wait_for_turn_completed(&mut sub).await;
+    wait_for_turn_completed(&mut sub, turn_1).await;
 
     provider_a.push_output(CompletionOutput {
         status: CompletionStatus::Completed,
@@ -157,11 +182,11 @@ async fn provider_state_replay_scoping_across_model_and_format_switches() {
         }],
         usage: None,
     });
-    handle
+    let turn_2 = handle
         .send_message(vec![ContentPart::text("q2")])
         .await
         .unwrap();
-    wait_for_turn_completed(&mut sub).await;
+    wait_for_turn_completed(&mut sub, turn_2).await;
 
     handle.set_model(model_a2).unwrap();
     provider_a.push_output(CompletionOutput {
@@ -171,11 +196,11 @@ async fn provider_state_replay_scoping_across_model_and_format_switches() {
         }],
         usage: None,
     });
-    handle
+    let turn_3 = handle
         .send_message(vec![ContentPart::text("q3")])
         .await
         .unwrap();
-    wait_for_turn_completed(&mut sub).await;
+    wait_for_turn_completed(&mut sub, turn_3).await;
 
     handle.set_model(model_b1).unwrap();
     provider_b.push_output(CompletionOutput {
@@ -185,11 +210,11 @@ async fn provider_state_replay_scoping_across_model_and_format_switches() {
         }],
         usage: None,
     });
-    handle
+    let turn_4 = handle
         .send_message(vec![ContentPart::text("q4")])
         .await
         .unwrap();
-    wait_for_turn_completed(&mut sub).await;
+    wait_for_turn_completed(&mut sub, turn_4).await;
 
     let reqs_a = provider_a.recorded_requests();
     assert_eq!(reqs_a.len(), 3);
@@ -313,11 +338,11 @@ async fn empty_reasoning_and_mismatched_inner_provider_state_projection() {
         ],
         usage: None,
     });
-    handle
+    let turn_1 = handle
         .send_message(vec![ContentPart::text("turn 1")])
         .await
         .unwrap();
-    wait_for_turn_completed(&mut sub).await;
+    wait_for_turn_completed(&mut sub, turn_1).await;
 
     provider.push_output(CompletionOutput {
         status: CompletionStatus::Completed,
@@ -326,11 +351,11 @@ async fn empty_reasoning_and_mismatched_inner_provider_state_projection() {
         }],
         usage: None,
     });
-    handle
+    let turn_2 = handle
         .send_message(vec![ContentPart::text("turn 2")])
         .await
         .unwrap();
-    wait_for_turn_completed(&mut sub).await;
+    wait_for_turn_completed(&mut sub, turn_2).await;
 
     handle.set_model(model_2).unwrap();
     provider.push_output(CompletionOutput {
@@ -340,11 +365,11 @@ async fn empty_reasoning_and_mismatched_inner_provider_state_projection() {
         }],
         usage: None,
     });
-    handle
+    let turn_3 = handle
         .send_message(vec![ContentPart::text("turn 3")])
         .await
         .unwrap();
-    wait_for_turn_completed(&mut sub).await;
+    wait_for_turn_completed(&mut sub, turn_3).await;
 
     let reqs = provider.recorded_requests();
     assert_eq!(reqs.len(), 3);

@@ -3,13 +3,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mewmal_engine::{
     ApiFormat, AssistantPart, CancellationToken, CompletionOutput, CompletionRequest,
     CompletionSink, CompletionStatus, ContentPart, CreateSessionParams, Engine, EngineError,
     ErrorCode, EventEnvelope, EventSubscription, LlmProvider, Message, ModelId, ModelRef,
     ModelSpec, ProviderId, SessionEvent, SessionId, SessionState, SubscriptionClosedReason,
-    SubscriptionItem, TurnStatus, Usage, async_trait,
+    SubscriptionItem, TurnId, TurnStatus, Usage, async_trait,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -99,10 +100,45 @@ fn spec(provider: &str, model: &str, api_format: ApiFormat, max_output_tokens: u
 }
 
 async fn next_event(sub: &mut EventSubscription) -> EventEnvelope {
-    match sub.recv().await {
+    match tokio::time::timeout(Duration::from_secs(5), sub.recv())
+        .await
+        .expect("timed out waiting for session event")
+    {
         Some(SubscriptionItem::Event(env)) => env,
         other => panic!("expected event, got {other:?}"),
     }
+}
+
+async fn next_terminal_event(
+    sub: &mut EventSubscription,
+    expected_turn_id: TurnId,
+) -> SessionEvent {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = sub.recv().await {
+            match item {
+                SubscriptionItem::Event(env) => {
+                    if let event @ (SessionEvent::TurnCompleted { turn_id, .. }
+                    | SessionEvent::TurnCancelled { turn_id, .. }
+                    | SessionEvent::TurnFailed { turn_id, .. }) = env.event
+                    {
+                        assert_eq!(
+                            turn_id, expected_turn_id,
+                            "received terminal event for unexpected turn: {event:?}"
+                        );
+                        return event;
+                    }
+                }
+                SubscriptionItem::Closed(reason) => {
+                    panic!(
+                        "subscription closed ({reason:?}) before terminal event for {expected_turn_id}"
+                    );
+                }
+            }
+        }
+        panic!("subscription ended before terminal event for {expected_turn_id}");
+    })
+    .await
+    .expect("timed out waiting for terminal turn event")
 }
 
 #[tokio::test]
@@ -275,13 +311,11 @@ async fn multi_turn_chat_incomplete_status_and_cumulative_usage() {
         .await
         .unwrap();
 
-    loop {
-        let env = next_event(&mut sub).await;
-        if let SessionEvent::TurnCompleted { turn_id, message } = env.event {
-            assert_eq!(turn_id, turn_2);
+    match next_terminal_event(&mut sub, turn_2).await {
+        SessionEvent::TurnCompleted { message, .. } => {
             assert_eq!(message.status, TurnStatus::Incomplete);
-            break;
         }
+        other => panic!("expected TurnCompleted, got {other:?}"),
     }
 
     let final_snap = handle.snapshot();
@@ -473,14 +507,10 @@ async fn state_machine_conflicts_cancellation_failures_and_panic_recovery() {
     );
     assert!(handle.cancel_turn().unwrap());
 
-    loop {
-        let env = next_event(&mut sub).await;
-        if let SessionEvent::TurnCancelled {
-            turn_id,
-            partial_message,
-        } = env.event
-        {
-            assert_eq!(turn_id, turn_1);
+    match next_terminal_event(&mut sub, turn_1).await {
+        SessionEvent::TurnCancelled {
+            partial_message, ..
+        } => {
             let partial = partial_message.expect("partial message expected");
             assert_eq!(partial.status, TurnStatus::Cancelled);
             assert_eq!(
@@ -495,8 +525,8 @@ async fn state_machine_conflicts_cancellation_failures_and_panic_recovery() {
                     },
                 ]
             );
-            break;
         }
+        other => panic!("expected TurnCancelled, got {other:?}"),
     }
     assert_eq!(handle.snapshot().state, SessionState::Idle);
     assert_eq!(handle.snapshot().messages.len(), 2);
@@ -518,17 +548,13 @@ async fn state_machine_conflicts_cancellation_failures_and_panic_recovery() {
     started_2.notified().await;
     assert!(handle.cancel_turn().unwrap());
 
-    loop {
-        let env = next_event(&mut sub).await;
-        if let SessionEvent::TurnCancelled {
-            turn_id,
-            partial_message,
-        } = env.event
-        {
-            assert_eq!(turn_id, turn_2);
+    match next_terminal_event(&mut sub, turn_2).await {
+        SessionEvent::TurnCancelled {
+            partial_message, ..
+        } => {
             assert!(partial_message.is_none());
-            break;
         }
+        other => panic!("expected TurnCancelled, got {other:?}"),
     }
     assert_eq!(handle.snapshot().messages.len(), 3);
 
@@ -541,15 +567,12 @@ async fn state_machine_conflicts_cancellation_failures_and_panic_recovery() {
         .send_message(vec![ContentPart::text("fail")])
         .await
         .unwrap();
-    loop {
-        let env = next_event(&mut sub).await;
-        if let SessionEvent::TurnFailed {
-            turn_id,
+    match next_terminal_event(&mut sub, turn_3).await {
+        SessionEvent::TurnFailed {
             error,
             partial_message,
-        } = env.event
-        {
-            assert_eq!(turn_id, turn_3);
+            ..
+        } => {
             assert_eq!(error.code, ErrorCode::Upstream);
             assert!(error.retryable);
             let partial = partial_message.expect("partial message expected on failure");
@@ -560,8 +583,8 @@ async fn state_machine_conflicts_cancellation_failures_and_panic_recovery() {
                     text: "partial before fail".to_owned(),
                 }]
             );
-            break;
         }
+        other => panic!("expected TurnFailed, got {other:?}"),
     }
     assert_eq!(handle.snapshot().state, SessionState::Idle);
     let messages_before_empty_fail = handle.snapshot().messages.len();
@@ -574,20 +597,17 @@ async fn state_machine_conflicts_cancellation_failures_and_panic_recovery() {
         .send_message(vec![ContentPart::text("fail before delta")])
         .await
         .unwrap();
-    loop {
-        let env = next_event(&mut sub).await;
-        if let SessionEvent::TurnFailed {
-            turn_id,
+    match next_terminal_event(&mut sub, turn_3b).await {
+        SessionEvent::TurnFailed {
             error,
             partial_message,
-        } = env.event
-        {
-            assert_eq!(turn_id, turn_3b);
+            ..
+        } => {
             assert_eq!(error.code, ErrorCode::RateLimited);
             assert!(error.retryable);
             assert!(partial_message.is_none());
-            break;
         }
+        other => panic!("expected TurnFailed, got {other:?}"),
     }
     assert_eq!(
         handle.snapshot().messages.len(),
@@ -603,15 +623,12 @@ async fn state_machine_conflicts_cancellation_failures_and_panic_recovery() {
         .send_message(vec![ContentPart::text("panic")])
         .await
         .unwrap();
-    loop {
-        let env = next_event(&mut sub).await;
-        if let SessionEvent::TurnFailed {
-            turn_id,
+    match next_terminal_event(&mut sub, turn_4).await {
+        SessionEvent::TurnFailed {
             error,
             partial_message,
-        } = env.event
-        {
-            assert_eq!(turn_id, turn_4);
+            ..
+        } => {
             assert_eq!(error.code, ErrorCode::Internal);
             let partial = partial_message.expect("partial before panic must be saved");
             assert_eq!(partial.status, TurnStatus::Failed);
@@ -621,8 +638,8 @@ async fn state_machine_conflicts_cancellation_failures_and_panic_recovery() {
                     text: "before panic".to_owned(),
                 }]
             );
-            break;
         }
+        other => panic!("expected TurnFailed, got {other:?}"),
     }
     assert_eq!(handle.snapshot().state, SessionState::Idle);
 
@@ -650,13 +667,11 @@ async fn state_machine_conflicts_cancellation_failures_and_panic_recovery() {
         .send_message(vec![ContentPart::text("still alive")])
         .await
         .unwrap();
-    loop {
-        let env = next_event(&mut sub).await;
-        if let SessionEvent::TurnCompleted { turn_id, message } = env.event {
-            assert_eq!(turn_id, turn_5);
+    match next_terminal_event(&mut sub, turn_5).await {
+        SessionEvent::TurnCompleted { message, .. } => {
             assert_eq!(message.status, TurnStatus::Completed);
-            break;
         }
+        other => panic!("expected TurnCompleted, got {other:?}"),
     }
 }
 
@@ -830,4 +845,230 @@ async fn send_message_commits_running_state_and_user_message_before_provider_run
     assert_eq!(e2.seq, 2);
     assert!(matches!(e2.event, SessionEvent::TurnCompleted { turn_id: id, .. } if id == turn_id));
     assert_eq!(handle.snapshot().state, SessionState::Idle);
+}
+
+#[test]
+fn unpolled_turn_dropped_on_runtime_shutdown_recovers_session() {
+    let provider = Arc::new(ScriptedProvider::new());
+    let model = model_ref("provider-a", "model-1");
+    let engine = Engine::builder()
+        .provider(
+            model.provider_id.clone(),
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        )
+        .model(spec(
+            "provider-a",
+            "model-1",
+            ApiFormat::OpenAiResponses,
+            512,
+        ))
+        .build()
+        .unwrap();
+
+    let (handle, _) = engine
+        .create_session(CreateSessionParams::new(model))
+        .unwrap();
+    let mut sub = handle.subscribe(Some(0)).unwrap();
+
+    let first_turn_polled = Arc::new(AtomicBool::new(false));
+    let first_turn_polled_flag = Arc::clone(&first_turn_polled);
+    provider.push_sync(move |_req, _sink, _cancel| {
+        first_turn_polled_flag.store(true, Ordering::SeqCst);
+        Ok(CompletionOutput {
+            status: CompletionStatus::Completed,
+            parts: vec![AssistantPart::Text {
+                text: "should not run".to_owned(),
+            }],
+            usage: None,
+        })
+    });
+
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let turn_1 = rt1
+        .block_on(handle.send_message(vec![ContentPart::text("before shutdown")]))
+        .unwrap();
+    drop(rt1);
+
+    assert!(
+        !first_turn_polled.load(Ordering::SeqCst),
+        "turn task must be dropped before its first poll"
+    );
+    assert_eq!(handle.snapshot().state, SessionState::Idle);
+
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt2.block_on(async {
+        let e1 = next_event(&mut sub).await;
+        assert!(matches!(
+            e1.event,
+            SessionEvent::TurnStarted { turn_id, .. } if turn_id == turn_1
+        ));
+
+        match next_terminal_event(&mut sub, turn_1).await {
+            SessionEvent::TurnFailed {
+                error,
+                partial_message,
+                ..
+            } => {
+                assert_eq!(error.code, ErrorCode::Internal);
+                assert!(partial_message.is_none());
+            }
+            other => panic!("expected TurnFailed for dropped turn, got {other:?}"),
+        }
+
+        provider.handlers.lock().unwrap().clear();
+        provider.push_sync(|_req, sink, _cancel| {
+            sink.emit_text_delta("recovered".to_owned());
+            Ok(CompletionOutput {
+                status: CompletionStatus::Completed,
+                parts: vec![AssistantPart::Text {
+                    text: "recovered".to_owned(),
+                }],
+                usage: None,
+            })
+        });
+
+        let turn_2 = handle
+            .send_message(vec![ContentPart::text("after shutdown")])
+            .await
+            .unwrap();
+        match next_terminal_event(&mut sub, turn_2).await {
+            SessionEvent::TurnCompleted { message, .. } => {
+                assert_eq!(message.status, TurnStatus::Completed);
+                assert_eq!(
+                    message.parts,
+                    vec![AssistantPart::Text {
+                        text: "recovered".to_owned(),
+                    }]
+                );
+            }
+            other => panic!("expected TurnCompleted after recovery, got {other:?}"),
+        }
+        assert_eq!(handle.snapshot().state, SessionState::Idle);
+    });
+}
+
+#[tokio::test]
+async fn close_session_retry_after_caller_timeout_waits_for_cleanup_without_duplicate_close() {
+    let provider = Arc::new(ScriptedProvider::new());
+    let model = model_ref("provider-a", "model-1");
+    let engine = Arc::new(
+        Engine::builder()
+            .provider(
+                model.provider_id.clone(),
+                Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            )
+            .model(spec(
+                "provider-a",
+                "model-1",
+                ApiFormat::OpenAiResponses,
+                512,
+            ))
+            .build()
+            .unwrap(),
+    );
+
+    let (handle, _) = engine
+        .create_session(CreateSessionParams::new(model))
+        .unwrap();
+    let mut sub = handle.subscribe(Some(0)).unwrap();
+
+    let provider_entered = Arc::new(Notify::new());
+    let release_cleanup = Arc::new(Notify::new());
+    let cleanup_done = Arc::new(AtomicBool::new(false));
+    let provider_entered_tx = Arc::clone(&provider_entered);
+    let release_cleanup_rx = Arc::clone(&release_cleanup);
+    let cleanup_done_flag = Arc::clone(&cleanup_done);
+
+    provider.push_async(move |_req, _sink, cancel| {
+        Box::pin(async move {
+            provider_entered_tx.notify_one();
+            cancel.cancelled().await;
+            release_cleanup_rx.notified().await;
+            cleanup_done_flag.store(true, Ordering::SeqCst);
+            Err(EngineError::cancelled("closed after gate"))
+        })
+    });
+
+    handle
+        .send_message(vec![ContentPart::text("blocking cleanup")])
+        .await
+        .unwrap();
+    provider_entered.notified().await;
+
+    let timed_out =
+        tokio::time::timeout(Duration::from_millis(20), engine.close_session(handle.id())).await;
+    assert!(
+        timed_out.is_err(),
+        "initial close_session should time out while provider cleanup is gated"
+    );
+
+    assert_eq!(
+        engine.session(handle.id()).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(handle.snapshot().state, SessionState::Closed);
+    assert_eq!(
+        handle
+            .send_message(vec![ContentPart::text("after close timeout")])
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidState
+    );
+
+    let engine_retry = Arc::clone(&engine);
+    let session_id = handle.id();
+    let mut retry_task = tokio::spawn(async move { engine_retry.close_session(session_id).await });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), &mut retry_task)
+            .await
+            .is_err(),
+        "retry close_session must not return before provider cleanup finishes"
+    );
+    assert!(!cleanup_done.load(Ordering::SeqCst));
+
+    release_cleanup.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(5), retry_task)
+        .await
+        .expect("retry close_session timed out")
+        .expect("retry task panicked")
+        .expect("retry close_session should return Ok");
+    assert!(cleanup_done.load(Ordering::SeqCst));
+
+    let mut session_closed_count = 0usize;
+    let mut closed_reason = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = sub.recv().await {
+            match item {
+                SubscriptionItem::Event(env) => {
+                    if env.event == SessionEvent::SessionClosed {
+                        session_closed_count += 1;
+                    }
+                }
+                SubscriptionItem::Closed(reason) => {
+                    closed_reason = Some(reason);
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out draining closed subscriber");
+
+    assert_eq!(session_closed_count, 1);
+    assert_eq!(closed_reason, Some(SubscriptionClosedReason::SessionClosed));
+    assert_eq!(sub.recv().await, None);
+
+    assert_eq!(
+        engine.close_session(handle.id()).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
 }

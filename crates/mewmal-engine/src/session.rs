@@ -733,3 +733,82 @@ impl fmt::Debug for SessionHandle {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::engine::Engine;
+    use crate::error::EngineError;
+    use crate::id::{ModelId, ModelRef, ProviderId};
+    use crate::model::{ApiFormat, ModelSpec};
+    use crate::provider::{
+        CompletionOutput, CompletionRequest, CompletionSink, CompletionStatus, LlmProvider,
+    };
+    use crate::session::CreateSessionParams;
+    use async_trait::async_trait;
+    use tokio_util::sync::CancellationToken;
+
+    struct IdleTestProvider;
+
+    #[async_trait]
+    impl LlmProvider for IdleTestProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+            _sink: &dyn CompletionSink,
+            _cancel: CancellationToken,
+        ) -> Result<CompletionOutput, EngineError> {
+            Ok(CompletionOutput {
+                status: CompletionStatus::Completed,
+                parts: Vec::new(),
+                usage: None,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_subscriptions_on_idle_session_reclaims_subscribers_without_events() {
+        let provider_id = ProviderId::new("idle-provider").unwrap();
+        let model_id = ModelId::new("idle-model").unwrap();
+        let model = ModelRef::new(provider_id.clone(), model_id.clone());
+        let engine = Engine::builder()
+            .provider(provider_id.clone(), Arc::new(IdleTestProvider))
+            .model(ModelSpec {
+                provider_id,
+                model_id,
+                display_name: "Idle Model".to_owned(),
+                api_format: ApiFormat::OpenAiResponses,
+                max_output_tokens: 128,
+            })
+            .build()
+            .unwrap();
+
+        let (handle, _) = engine
+            .create_session(CreateSessionParams::new(model))
+            .unwrap();
+
+        for _ in 0..200 {
+            let sub = handle.subscribe(None).unwrap();
+            drop(sub);
+        }
+        assert!(handle.session.lock_inner().subscribers.is_empty());
+        assert_eq!(handle.snapshot().seq, 0);
+
+        let mut tasks = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let h = handle.clone();
+            tasks.push(tokio::spawn(async move {
+                let sub = h.subscribe(None).unwrap();
+                tokio::task::yield_now().await;
+                drop(sub);
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        assert!(handle.session.lock_inner().subscribers.is_empty());
+        assert_eq!(handle.snapshot().seq, 0);
+    }
+}

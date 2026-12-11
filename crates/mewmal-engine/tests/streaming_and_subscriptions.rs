@@ -215,13 +215,26 @@ async fn slow_subscriber_lags_without_blocking_healthy_subscribers_or_session() 
     let healthy_task = tokio::spawn(async move {
         let mut seqs = Vec::new();
         while let Some(item) = healthy_sub.recv().await {
-            if let SubscriptionItem::Event(env) = item {
-                let done = matches!(env.event, SessionEvent::TurnCompleted { .. });
-                seqs.push(env.seq);
-                if done {
-                    break;
+            match item {
+                SubscriptionItem::Event(env) => match env.event {
+                    SessionEvent::TurnCompleted { .. } => {
+                        seqs.push(env.seq);
+                        break;
+                    }
+                    SessionEvent::TurnFailed { error, .. } => {
+                        panic!("unexpected TurnFailed in healthy subscriber: {error}");
+                    }
+                    SessionEvent::TurnCancelled { .. } => {
+                        panic!("unexpected TurnCancelled in healthy subscriber");
+                    }
+                    _ => {
+                        seqs.push(env.seq);
+                        let _ = step_tx.send(());
+                    }
+                },
+                SubscriptionItem::Closed(reason) => {
+                    panic!("healthy subscriber closed unexpectedly: {reason:?}");
                 }
-                let _ = step_tx.send(());
             }
         }
         seqs
@@ -232,7 +245,10 @@ async fn slow_subscriber_lags_without_blocking_healthy_subscribers_or_session() 
         .await
         .unwrap();
 
-    let healthy_seqs = healthy_task.await.unwrap();
+    let healthy_seqs = tokio::time::timeout(Duration::from_secs(5), healthy_task)
+        .await
+        .expect("healthy subscriber timed out")
+        .unwrap();
     assert_eq!(healthy_seqs, (1..=12).collect::<Vec<_>>());
 
     let mut slow_events = Vec::new();
@@ -314,6 +330,12 @@ async fn ten_thousand_deltas_delivered_concurrently_to_two_subscribers_without_d
                                 text.push_str(&delta);
                             }
                             SessionEvent::TurnCompleted { .. } => break,
+                            SessionEvent::TurnFailed { error, .. } => {
+                                panic!("unexpected TurnFailed during 10k stream: {error}");
+                            }
+                            SessionEvent::TurnCancelled { .. } => {
+                                panic!("unexpected TurnCancelled during 10k stream");
+                            }
                             _ => {}
                         }
                     }
@@ -336,8 +358,14 @@ async fn ten_thousand_deltas_delivered_concurrently_to_two_subscribers_without_d
         .unwrap();
     gate.notify_one();
 
-    let (count_a, last_seq_a, text_a) = task_a.await.unwrap();
-    let (count_b, last_seq_b, text_b) = task_b.await.unwrap();
+    let (count_a, last_seq_a, text_a) = tokio::time::timeout(Duration::from_secs(5), task_a)
+        .await
+        .expect("subscriber A timed out")
+        .unwrap();
+    let (count_b, last_seq_b, text_b) = tokio::time::timeout(Duration::from_secs(5), task_b)
+        .await
+        .expect("subscriber B timed out")
+        .unwrap();
 
     let expected_text: String = (0..CHUNKS).map(|idx| format!("{idx}:")).collect();
     assert_eq!(count_a, CHUNKS);

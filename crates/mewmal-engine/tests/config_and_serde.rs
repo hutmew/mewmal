@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mewmal_engine::{
     ActiveTurnSnapshot, ApiFormat, AssistantMessage, AssistantPart, CancellationToken,
     CompletionOutput, CompletionRequest, CompletionSink, CompletionStatus, ContentPart,
-    DEFAULT_REPLAY_CAPACITY, DEFAULT_SUBSCRIBER_CAPACITY, Engine, EngineError, ErrorCode,
-    EventEnvelope, LlmProvider, Message, ModelId, ModelRef, ModelSpec, ProviderId, ProviderState,
-    SessionEvent, SessionId, SessionState, SubscriptionClosedReason, TurnId, TurnStatus, Usage,
-    UserMessage, async_trait,
+    CreateSessionParams, DEFAULT_REPLAY_CAPACITY, DEFAULT_SUBSCRIBER_CAPACITY, Engine, EngineError,
+    ErrorCode, EventEnvelope, LlmProvider, Message, ModelId, ModelRef, ModelSpec, ProviderId,
+    ProviderState, SessionEvent, SessionId, SessionState, SubscriptionClosedReason,
+    SubscriptionItem, TurnId, TurnStatus, Usage, UserMessage, async_trait,
 };
 use serde_json::{Value, json};
 
@@ -40,10 +41,80 @@ fn spec(provider: &str, model: &str, api_format: ApiFormat, max_output_tokens: u
     }
 }
 
-#[test]
-fn documented_default_capacities() {
+#[tokio::test]
+async fn documented_default_capacities() {
     assert_eq!(DEFAULT_REPLAY_CAPACITY, 1_024);
     assert_eq!(DEFAULT_SUBSCRIBER_CAPACITY, 256);
+
+    let provider_id = ProviderId::new("provider-a").unwrap();
+    let model_spec = spec("provider-a", "model-1", ApiFormat::OpenAiResponses, 100);
+    let model = model_spec.model_ref();
+    let engine = Engine::builder()
+        .provider(provider_id, Arc::new(NoopProvider))
+        .model(model_spec)
+        .build()
+        .unwrap();
+
+    let (handle, _) = engine
+        .create_session(CreateSessionParams::new(model.clone()))
+        .unwrap();
+    let mut unread_sub = handle.subscribe(None).unwrap();
+
+    for _ in 0..DEFAULT_SUBSCRIBER_CAPACITY {
+        handle.set_model(model.clone()).unwrap();
+    }
+    handle.set_model(model.clone()).unwrap();
+
+    let mut received = Vec::new();
+    let mut closed_reason = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = unread_sub.recv().await {
+            match item {
+                SubscriptionItem::Event(env) => received.push(env.seq),
+                SubscriptionItem::Closed(reason) => {
+                    closed_reason = Some(reason);
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out draining lagged default subscriber");
+
+    assert_eq!(
+        received,
+        (1..=DEFAULT_SUBSCRIBER_CAPACITY as u64).collect::<Vec<_>>()
+    );
+    assert_eq!(closed_reason, Some(SubscriptionClosedReason::Lagged));
+
+    let emitted_so_far = DEFAULT_SUBSCRIBER_CAPACITY + 1;
+    for _ in emitted_so_far..DEFAULT_REPLAY_CAPACITY {
+        handle.set_model(model.clone()).unwrap();
+    }
+    assert_eq!(handle.snapshot().seq, DEFAULT_REPLAY_CAPACITY as u64);
+    drop(handle.subscribe(Some(0)).unwrap());
+
+    handle.set_model(model).unwrap();
+    let current_seq = DEFAULT_REPLAY_CAPACITY as u64 + 1;
+    assert_eq!(handle.snapshot().seq, current_seq);
+
+    let evicted = handle.subscribe(Some(0)).unwrap_err();
+    assert_eq!(evicted.code, ErrorCode::InvalidState);
+    assert_eq!(evicted.details.get("requested_after_seq"), Some(&json!(0)));
+    assert_eq!(evicted.details.get("oldest_available_seq"), Some(&json!(2)));
+    assert_eq!(
+        evicted.details.get("current_seq"),
+        Some(&json!(current_seq))
+    );
+
+    let mut oldest_sub = handle.subscribe(Some(1)).unwrap();
+    match tokio::time::timeout(Duration::from_secs(5), oldest_sub.recv())
+        .await
+        .expect("timed out reading first replayed event")
+    {
+        Some(SubscriptionItem::Event(env)) => assert_eq!(env.seq, 2),
+        other => panic!("expected first replayed seq 2, got {other:?}"),
+    }
 }
 
 #[test]
@@ -143,6 +214,29 @@ fn builder_rejects_invalid_configurations() {
         .build()
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidConfiguration);
+    assert_eq!(
+        err.details.get("field"),
+        Some(&json!("subscriber_capacity"))
+    );
+
+    for oversized in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+        let err = Engine::builder()
+            .provider(provider_a.clone(), Arc::new(NoopProvider))
+            .model(spec(
+                "provider-a",
+                "model-1",
+                ApiFormat::OpenAiResponses,
+                100,
+            ))
+            .subscriber_capacity(oversized)
+            .build()
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidConfiguration);
+        assert_eq!(
+            err.details.get("field"),
+            Some(&json!("subscriber_capacity"))
+        );
+    }
 
     let s1 = spec(
         "provider-b",
@@ -478,4 +572,79 @@ fn usage_invariants() {
     assert_eq!(total.cached_input_tokens, 65);
     assert_eq!(total.cache_write_tokens, 41);
     assert_eq!(total.reasoning_tokens, 42);
+    assert!(total.is_valid());
+
+    let mut saturated_full = Usage {
+        input_tokens: u64::MAX,
+        output_tokens: 0,
+        cached_input_tokens: u64::MAX,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+    };
+    saturated_full.accumulate(Usage {
+        input_tokens: 1,
+        output_tokens: 0,
+        cached_input_tokens: 0,
+        cache_write_tokens: 1,
+        reasoning_tokens: 0,
+    });
+    assert!(saturated_full.is_valid());
+    assert_eq!(saturated_full.input_tokens, u64::MAX);
+    assert_eq!(saturated_full.cached_input_tokens, u64::MAX);
+    assert_eq!(saturated_full.cache_write_tokens, 0);
+
+    let mut saturated_partial = Usage {
+        input_tokens: u64::MAX - 10,
+        output_tokens: 0,
+        cached_input_tokens: u64::MAX - 10,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+    };
+    saturated_partial.accumulate(Usage {
+        input_tokens: 20,
+        output_tokens: 0,
+        cached_input_tokens: 0,
+        cache_write_tokens: 20,
+        reasoning_tokens: 0,
+    });
+    assert!(saturated_partial.is_valid());
+    assert_eq!(saturated_partial.input_tokens, u64::MAX);
+    assert_eq!(saturated_partial.cached_input_tokens, u64::MAX - 10);
+    assert_eq!(saturated_partial.cache_write_tokens, 10);
+
+    let mut saturated_output = Usage {
+        input_tokens: 0,
+        output_tokens: u64::MAX - 5,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: u64::MAX - 5,
+    };
+    saturated_output.accumulate(Usage {
+        input_tokens: 0,
+        output_tokens: 10,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 10,
+    });
+    assert!(saturated_output.is_valid());
+    assert_eq!(saturated_output.output_tokens, u64::MAX);
+    assert_eq!(saturated_output.reasoning_tokens, u64::MAX);
+
+    let mut clamped_reasoning = Usage {
+        input_tokens: 0,
+        output_tokens: 10,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 10,
+    };
+    clamped_reasoning.accumulate(Usage {
+        input_tokens: 0,
+        output_tokens: 5,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 20,
+    });
+    assert!(clamped_reasoning.is_valid());
+    assert_eq!(clamped_reasoning.output_tokens, 15);
+    assert_eq!(clamped_reasoning.reasoning_tokens, 15);
 }
