@@ -375,3 +375,65 @@ async fn ten_thousand_deltas_delivered_concurrently_to_two_subscribers_without_d
     assert_eq!(text_a, expected_text);
     assert_eq!(text_b, expected_text);
 }
+
+#[test]
+fn subscriber_wake_can_read_the_session_and_registry() {
+    use std::sync::mpsc;
+    use std::task::{Context, Wake, Waker};
+
+    struct ReadOnWake {
+        engine: Arc<Engine>,
+        handle: mewmal_engine::SessionHandle,
+        observed: mpsc::Sender<(u64, usize)>,
+    }
+
+    impl Wake for ReadOnWake {
+        fn wake(self: Arc<Self>) {
+            self.observed
+                .send((
+                    self.handle.snapshot().seq,
+                    self.engine.list_sessions().len(),
+                ))
+                .unwrap();
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let (engine, model) = setup_burst_engine(0, None, 4, 4);
+        let engine = Arc::new(engine);
+        let (handle, _) = engine
+            .create_session(CreateSessionParams::new(model.clone()))
+            .unwrap();
+        let mut sub = handle.subscribe(None).unwrap();
+        let waker = Waker::from(Arc::new(ReadOnWake {
+            engine: Arc::clone(&engine),
+            handle: handle.clone(),
+            observed: tx,
+        }));
+        let mut ctx = Context::from_waker(&waker);
+        let mut first = Box::pin(sub.recv());
+        assert!(first.as_mut().poll(&mut ctx).is_pending());
+        handle.set_model(model).unwrap();
+        assert!(first.as_mut().poll(&mut ctx).is_ready());
+        drop(first);
+        let mut last = Box::pin(sub.recv());
+        assert!(last.as_mut().poll(&mut ctx).is_pending());
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(engine.close_session(handle.id()))
+            .unwrap();
+    });
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        rx.recv_timeout(timeout).expect("model change wake stalled"),
+        (1, 1)
+    );
+    assert_eq!(
+        rx.recv_timeout(timeout)
+            .expect("session close wake stalled"),
+        (2, 0)
+    );
+    worker.join().unwrap();
+}

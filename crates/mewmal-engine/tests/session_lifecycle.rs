@@ -1072,3 +1072,98 @@ async fn close_session_retry_after_caller_timeout_waits_for_cleanup_without_dupl
         ErrorCode::NotFound
     );
 }
+
+fn scripted_session(provider: Arc<ScriptedProvider>) -> (Engine, mewmal_engine::SessionHandle) {
+    let model = spec("provider-a", "model-1", ApiFormat::OpenAiResponses, 512);
+    let params = CreateSessionParams::new(model.model_ref());
+    let engine = Engine::builder()
+        .provider(model.provider_id.clone(), provider)
+        .model(model)
+        .build()
+        .unwrap();
+    let (handle, _) = engine.create_session(params).unwrap();
+    (engine, handle)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_before_the_first_poll_skips_provider_dispatch() {
+    let provider = Arc::new(ScriptedProvider::new());
+    let invoked = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&invoked);
+    provider.push_sync(move |_, _, _| {
+        flag.store(true, Ordering::SeqCst);
+        Err(EngineError::cancelled("already cancelled"))
+    });
+    let (_engine, handle) = scripted_session(provider);
+    let mut sub = handle.subscribe(None).unwrap();
+    let id = handle
+        .send_message(vec![ContentPart::text("cancel")])
+        .await
+        .unwrap();
+    assert!(handle.cancel_turn().unwrap());
+    assert!(
+        matches!(next_event(&mut sub).await.event, SessionEvent::TurnStarted {turn_id, ..} if turn_id == id)
+    );
+    assert!(
+        matches!(next_event(&mut sub).await.event, SessionEvent::TurnCancelled {turn_id, partial_message: None} if turn_id == id)
+    );
+    assert!(
+        !invoked.load(Ordering::SeqCst),
+        "cancelled turn reached the provider"
+    );
+    assert_eq!(handle.snapshot().state, SessionState::Idle);
+}
+
+#[tokio::test]
+async fn last_session_owner_cancels_the_provider_and_closes_subscriptions() {
+    for drop_engine_first in [false, true] {
+        let provider = Arc::new(ScriptedProvider::new());
+        let (started, token) = tokio::sync::oneshot::channel();
+        provider.push_async(move |_, _, cancel| {
+            Box::pin(async move {
+                started.send(cancel.clone()).unwrap();
+                cancel.cancelled().await;
+                Err(EngineError::cancelled("session dropped"))
+            })
+        });
+        let (engine, handle) = scripted_session(provider);
+        let mut sub = handle.subscribe(None).unwrap();
+        handle
+            .send_message(vec![ContentPart::text("wait")])
+            .await
+            .unwrap();
+        let token = tokio::time::timeout(Duration::from_secs(5), token)
+            .await
+            .unwrap()
+            .unwrap();
+        if drop_engine_first {
+            drop(engine);
+            assert!(!token.is_cancelled());
+            drop(handle);
+        } else {
+            drop(handle);
+            assert!(!token.is_cancelled());
+            drop(engine);
+        }
+        assert!(
+            token.is_cancelled(),
+            "provider still active after last owner dropped"
+        );
+        assert!(matches!(
+            next_event(&mut sub).await.event,
+            SessionEvent::TurnStarted { .. }
+        ));
+        assert_eq!(
+            next_event(&mut sub).await.event,
+            SessionEvent::SessionClosed
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap(),
+            Some(SubscriptionItem::Closed(
+                SubscriptionClosedReason::SessionClosed
+            ))
+        );
+    }
+}
