@@ -192,11 +192,15 @@ Every state change and stream chunk within a session produces an `EventEnvelope`
 
 Because steps 1 through 4 complete before the generation task starts, no delta or terminal event can precede `TurnStarted`, and no concurrent caller can observe a missing user message.
 
+Before calling `LlmProvider::complete`, the generation task checks the turn's cancellation token. If the token is already cancelled, the task skips the provider call and reports cancellation. Once the call starts, the provider handles cancellation through the same token.
+
 When the generation task finishes, it reacquires the session lock. If the session is still `Running` for the same `turn_id`, the session clears the active turn accumulator, appends the finalized `AssistantMessage` (or a non-empty partial message on cancel or failure), and adds any reported `Usage` to the cumulative total. For a provider `CompletionOutput`, `CompletionStatus::Completed` records `TurnStatus::Completed` and `CompletionStatus::Incomplete` records `TurnStatus::Incomplete`. The session then transitions `SessionLifecycle` back to `Idle` and emits `TurnCompleted`, `TurnCancelled`, or `TurnFailed`. If `close_session` already transitioned the session to `Closed`, the task exits without mutating the closed session.
 
 #### Bounded replay and multi-subscriber fan-out
 
 Each session stores recent `EventEnvelope` items in a bounded ring buffer (configurable capacity, default 1,024 events) and delivers live events through independent per-subscriber bounded channels. Multiple in-process callers and external connections can subscribe to one session at the same time.
+
+The engine enqueues events in sequence order under the session lock. It releases both the session and registry locks before it wakes subscribers or signals cancellation. This lets a caller's synchronous waker read the session or registry without deadlocking.
 
 While a turn is `Running`, every `TextDelta` and `ReasoningDelta` appends to an in-memory `ActiveTurnSnapshot { turn_id, model, text, reasoning }` under the same session lock that increments `seq` and publishes the event. `SessionSnapshot` includes `active_turn: Option<ActiveTurnSnapshot>`, which is `Some` while `Running` and `None` when `Idle` or `Closed`. Calling `snapshot()` therefore captures the exact partial output emitted through `snapshot.seq`, so resuming with `subscribe(Some(snapshot.seq))` restores in-flight assistant output without gaps or duplicate deltas.
 
@@ -249,7 +253,9 @@ LlmProvider::complete(request: CompletionRequest, sink: &dyn CompletionSink, can
 - `create_session(&self, params)` validates `params.model` against registered models, creates an `Idle` session at `seq = 0` with optional `system_prompt`, and returns `(SessionHandle, SessionSnapshot)`.
 - `list_sessions(&self)` returns `SessionSummary` entries (`session_id`, `model`, `state`, `seq`, `created_at_ms`) for all active sessions.
 - `session(&self, session_id)` returns the `SessionHandle` for an active session or `ErrorCode::NotFound`.
-- `close_session(&self, session_id)` sets the session to `Closed`, cancels any active turn, emits `SessionEvent::SessionClosed`, closes active subscriber streams, removes the session from the active map, releases the lock, and awaits completion of the cancelled turn task so no background provider request remains running after return.
+- `close_session(&self, session_id)` sets the session to `Closed`, enqueues `SessionEvent::SessionClosed`, closes active subscriber streams, and removes the session from the active map. After releasing the locks, it signals cancellation to any active turn, wakes subscribers, and waits for the turn task to finish. No provider request remains active when the call returns.
+
+The engine's active map and each `SessionHandle` own the session. A subscription or a generation task alone cannot keep it alive. Dropping the last owner closes the session and signals cancellation without waiting for provider cleanup. Call `close_session` explicitly to wait for cleanup.
 
 `SessionHandle` exposes six operations on a single session:
 

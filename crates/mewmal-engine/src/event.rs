@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::error::EngineError;
 use crate::id::{ModelRef, SessionId, TurnId};
@@ -89,6 +89,19 @@ pub(crate) struct SubscriptionSender {
     id: u64,
     tx: mpsc::Sender<EventEnvelope>,
     lagged: Arc<AtomicBool>,
+    ready: Arc<Notify>,
+}
+
+#[derive(Default)]
+#[must_use]
+pub(crate) struct SubscriberWakeups(Vec<Arc<Notify>>);
+
+impl SubscriberWakeups {
+    pub(crate) fn wake(self) {
+        for ready in self.0 {
+            ready.notify_one();
+        }
+    }
 }
 
 impl SubscriptionSender {
@@ -100,7 +113,12 @@ impl SubscriptionSender {
         self.tx.is_closed()
     }
 
-    pub(crate) fn try_deliver(&self, envelope: EventEnvelope) -> bool {
+    pub(crate) fn try_deliver(
+        &self,
+        envelope: EventEnvelope,
+        wakeups: &mut SubscriberWakeups,
+    ) -> bool {
+        wakeups.0.push(Arc::clone(&self.ready));
         match self.tx.try_send(envelope) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -109,16 +127,6 @@ impl SubscriptionSender {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
-    }
-
-    pub(crate) fn deliver_final(self, envelope: EventEnvelope) {
-        if matches!(
-            self.tx.try_send(envelope),
-            Err(mpsc::error::TrySendError::Full(_))
-        ) {
-            self.lagged.store(true, Ordering::Release);
-        }
-        drop(self.tx);
     }
 }
 
@@ -131,10 +139,12 @@ pub(crate) fn subscription_channel(
 ) -> (SubscriptionSender, EventSubscription) {
     let (tx, live) = mpsc::channel(capacity);
     let lagged = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(Notify::new());
     let sender = SubscriptionSender {
         id: subscription_id,
         tx,
         lagged: Arc::clone(&lagged),
+        ready: Arc::clone(&ready),
     };
     let subscription = EventSubscription {
         subscription_id,
@@ -143,6 +153,7 @@ pub(crate) fn subscription_channel(
         replay,
         live,
         lagged,
+        ready,
         closed_emitted: false,
     };
     (sender, subscription)
@@ -155,6 +166,7 @@ pub struct EventSubscription {
     replay: VecDeque<EventEnvelope>,
     live: mpsc::Receiver<EventEnvelope>,
     lagged: Arc<AtomicBool>,
+    ready: Arc<Notify>,
     closed_emitted: bool,
 }
 
@@ -179,16 +191,23 @@ impl EventSubscription {
         if let Some(envelope) = self.replay.pop_front() {
             return Some(SubscriptionItem::Event(envelope));
         }
-        match self.live.recv().await {
-            Some(envelope) => Some(SubscriptionItem::Event(envelope)),
-            None => {
-                self.closed_emitted = true;
-                let reason = if self.lagged.load(Ordering::Acquire) {
-                    SubscriptionClosedReason::Lagged
-                } else {
-                    SubscriptionClosedReason::SessionClosed
-                };
-                Some(SubscriptionItem::Closed(reason))
+        tokio::task::coop::consume_budget().await;
+        // Awaiting the channel directly would let try_send run the caller's
+        // waker under the session lock. Notify stores a permit across the gap
+        // between an empty read and registering the waiter.
+        loop {
+            match self.live.try_recv() {
+                Ok(envelope) => return Some(SubscriptionItem::Event(envelope)),
+                Err(mpsc::error::TryRecvError::Empty) => self.ready.notified().await,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.closed_emitted = true;
+                    let reason = if self.lagged.load(Ordering::Acquire) {
+                        SubscriptionClosedReason::Lagged
+                    } else {
+                        SubscriptionClosedReason::SessionClosed
+                    };
+                    return Some(SubscriptionItem::Closed(reason));
+                }
             }
         }
     }

@@ -267,7 +267,7 @@ impl Engine {
     }
 
     pub async fn close_session(&self, session_id: SessionId) -> Result<(), EngineError> {
-        let done = {
+        let (done, signals) = {
             let mut registry = self
                 .sessions
                 .write()
@@ -275,22 +275,23 @@ impl Engine {
             registry.prune_finished_closing();
 
             if let Some(session) = registry.active.get(&session_id) {
-                let done = session.begin_close();
+                let (done, signals) = session.begin_close();
                 registry.active.remove(&session_id);
                 if let Some(rx) = &done
                     && !is_cleanup_done(rx)
                 {
                     registry.closing.insert(session_id, rx.clone());
                 }
-                done
+                (done, signals)
             } else if let Some(rx) = registry.closing.get(&session_id).cloned() {
-                Some(rx)
+                (Some(rx), Default::default())
             } else {
                 return Err(EngineError::not_found("session not found")
                     .with_detail("session_id", session_id.to_string()));
             }
         };
 
+        signals.send();
         if let Some(rx) = done {
             wait_for_cleanup(rx).await;
             self.sessions

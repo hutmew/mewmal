@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use crate::engine::EngineConfig;
 use crate::error::{EngineError, ErrorCode};
 use crate::event::{
     ActiveTurnSnapshot, EventEnvelope, EventSubscription, SessionEvent, SessionState,
-    SubscriptionSender, subscription_channel,
+    SubscriberWakeups, SubscriptionSender, subscription_channel,
 };
 use crate::id::{ModelRef, SessionId, TurnId};
 use crate::message::{
@@ -77,6 +77,22 @@ pub(crate) fn is_cleanup_done(rx: &watch::Receiver<bool>) -> bool {
 
 pub(crate) async fn wait_for_cleanup(mut rx: watch::Receiver<bool>) {
     let _ = rx.wait_for(|&done| done).await;
+}
+
+#[derive(Default)]
+#[must_use]
+pub(crate) struct CloseSignals {
+    cancel: Option<CancellationToken>,
+    subscribers: SubscriberWakeups,
+}
+
+impl CloseSignals {
+    pub(crate) fn send(self) {
+        if let Some(cancel) = self.cancel {
+            cancel.cancel();
+        }
+        self.subscribers.wake();
+    }
 }
 
 enum SessionLifecycle {
@@ -212,17 +228,12 @@ impl SessionInner {
         envelope
     }
 
-    fn publish_event(&mut self, event: SessionEvent) {
+    fn publish_event(&mut self, event: SessionEvent) -> SubscriberWakeups {
         let envelope = self.record_event(event);
+        let mut wakeups = SubscriberWakeups::default();
         self.subscribers
-            .retain(|sub| sub.try_deliver(envelope.clone()));
-    }
-
-    fn publish_session_closed(&mut self) {
-        let envelope = self.record_event(SessionEvent::SessionClosed);
-        for sub in self.subscribers.drain(..) {
-            sub.deliver_final(envelope.clone());
-        }
+            .retain(|sub| sub.try_deliver(envelope.clone(), &mut wakeups));
+        wakeups
     }
 
     fn commit_turn_start(
@@ -232,7 +243,7 @@ impl SessionInner {
         api_format: ApiFormat,
         cancel: CancellationToken,
         done: watch::Receiver<bool>,
-    ) -> Vec<Message> {
+    ) -> (Vec<Message>, SubscriberWakeups) {
         let active_model = self.model.clone();
         let active = ActiveTurnAccumulator::new(active_model.clone(), api_format);
         self.lifecycle = SessionLifecycle::Running {
@@ -244,12 +255,12 @@ impl SessionInner {
         self.messages.push(Message::User(user_message.clone()));
         let request_messages =
             project_messages_for_request(&self.messages, &self.model, api_format);
-        self.publish_event(SessionEvent::TurnStarted {
+        let wakeups = self.publish_event(SessionEvent::TurnStarted {
             turn_id,
             model: active_model,
             user_message,
         });
-        request_messages
+        (request_messages, wakeups)
     }
 
     fn is_running_turn(&self, turn_id: TurnId) -> bool {
@@ -413,7 +424,7 @@ impl Session {
         let rt = tokio::runtime::Handle::try_current()
             .map_err(|_| EngineError::internal("send_message requires an active tokio runtime"))?;
 
-        let (turn_id, cancel, done_tx, provider, request) = {
+        let (turn_id, cancel, done_tx, provider, request, wakeups) = {
             let mut inner = self.lock_inner();
             match inner.lifecycle {
                 SessionLifecycle::Closed => {
@@ -453,7 +464,7 @@ impl Session {
             let max_output_tokens = model_spec.max_output_tokens;
             let system_prompt = self.system_prompt.clone();
 
-            let request_messages =
+            let (request_messages, wakeups) =
                 inner.commit_turn_start(turn_id, user_message, api_format, cancel.clone(), done_rx);
 
             let request = CompletionRequest {
@@ -465,32 +476,33 @@ impl Session {
                 messages: request_messages,
             };
 
-            (turn_id, cancel, done_tx, provider, request)
+            (turn_id, cancel, done_tx, provider, request, wakeups)
         };
 
         let guard = TurnDropGuard {
-            session: Arc::clone(self),
+            session: Arc::downgrade(self),
             turn_id,
             completed: false,
             done_tx,
         };
         rt.spawn(run_turn(guard, provider, request, cancel));
+        wakeups.wake();
 
         Ok(turn_id)
     }
 
     pub(crate) fn cancel_turn(&self) -> Result<bool, EngineError> {
-        let inner = self.lock_inner();
-        match &inner.lifecycle {
-            SessionLifecycle::Running { cancel, .. } => {
-                cancel.cancel();
-                Ok(true)
+        let cancel = match &self.lock_inner().lifecycle {
+            SessionLifecycle::Running { cancel, .. } => cancel.clone(),
+            SessionLifecycle::Idle => return Ok(false),
+            SessionLifecycle::Closed => {
+                return Err(EngineError::invalid_state(
+                    "cannot cancel turn on a closed session",
+                ));
             }
-            SessionLifecycle::Idle => Ok(false),
-            SessionLifecycle::Closed => Err(EngineError::invalid_state(
-                "cannot cancel turn on a closed session",
-            )),
-        }
+        };
+        cancel.cancel();
+        Ok(true)
     }
 
     pub(crate) fn set_model(&self, model: ModelRef) -> Result<ModelRef, EngineError> {
@@ -516,28 +528,33 @@ impl Session {
         }
 
         let previous_model = std::mem::replace(&mut inner.model, model.clone());
-        inner.publish_event(SessionEvent::ModelChanged {
+        let wakeups = inner.publish_event(SessionEvent::ModelChanged {
             previous_model,
             current_model: model.clone(),
         });
+        drop(inner);
+        wakeups.wake();
 
         Ok(model)
     }
 
-    pub(crate) fn begin_close(&self) -> Option<watch::Receiver<bool>> {
+    pub(crate) fn begin_close(&self) -> (Option<watch::Receiver<bool>>, CloseSignals) {
         let mut inner = self.lock_inner();
-        match std::mem::replace(&mut inner.lifecycle, SessionLifecycle::Closed) {
-            SessionLifecycle::Closed => None,
-            SessionLifecycle::Idle => {
-                inner.publish_session_closed();
-                None
-            }
-            SessionLifecycle::Running { cancel, done, .. } => {
-                cancel.cancel();
-                inner.publish_session_closed();
-                Some(done)
-            }
-        }
+        let (cancel, done) = match std::mem::replace(&mut inner.lifecycle, SessionLifecycle::Closed)
+        {
+            SessionLifecycle::Closed => return (None, CloseSignals::default()),
+            SessionLifecycle::Idle => (None, None),
+            SessionLifecycle::Running { cancel, done, .. } => (Some(cancel), Some(done)),
+        };
+        let subscribers = inner.publish_event(SessionEvent::SessionClosed);
+        inner.subscribers.clear();
+        (
+            done,
+            CloseSignals {
+                cancel,
+                subscribers,
+            },
+        )
     }
 
     fn emit_text_delta(&self, turn_id: TurnId, delta: String) {
@@ -552,7 +569,9 @@ impl Session {
             }
             _ => return,
         }
-        inner.publish_event(SessionEvent::TextDelta { turn_id, delta });
+        let wakeups = inner.publish_event(SessionEvent::TextDelta { turn_id, delta });
+        drop(inner);
+        wakeups.wake();
     }
 
     fn emit_reasoning_delta(&self, turn_id: TurnId, delta: String) {
@@ -567,7 +586,9 @@ impl Session {
             }
             _ => return,
         }
-        inner.publish_event(SessionEvent::ReasoningDelta { turn_id, delta });
+        let wakeups = inner.publish_event(SessionEvent::ReasoningDelta { turn_id, delta });
+        drop(inner);
+        wakeups.wake();
     }
 
     fn finish_turn(&self, turn_id: TurnId, result: Result<CompletionOutput, EngineError>) {
@@ -582,7 +603,7 @@ impl Session {
         };
         let completed_at = now_ms();
 
-        match result {
+        let event = match result {
             Ok(output) => {
                 let status = match output.status {
                     CompletionStatus::Completed => TurnStatus::Completed,
@@ -601,7 +622,7 @@ impl Session {
                     created_at_ms: completed_at,
                 };
                 inner.messages.push(Message::Assistant(message.clone()));
-                inner.publish_event(SessionEvent::TurnCompleted { turn_id, message });
+                SessionEvent::TurnCompleted { turn_id, message }
             }
             Err(error) if error.code == ErrorCode::Cancelled => {
                 let partial_message =
@@ -609,10 +630,10 @@ impl Session {
                 if let Some(ref message) = partial_message {
                     inner.messages.push(Message::Assistant(message.clone()));
                 }
-                inner.publish_event(SessionEvent::TurnCancelled {
+                SessionEvent::TurnCancelled {
                     turn_id,
                     partial_message,
-                });
+                }
             }
             Err(error) => {
                 let partial_message =
@@ -620,41 +641,52 @@ impl Session {
                 if let Some(ref message) = partial_message {
                     inner.messages.push(Message::Assistant(message.clone()));
                 }
-                inner.publish_event(SessionEvent::TurnFailed {
+                SessionEvent::TurnFailed {
                     turn_id,
                     error,
                     partial_message,
-                });
+                }
             }
-        }
+        };
+        let wakeups = inner.publish_event(event);
+        drop(inner);
+        wakeups.wake();
     }
 }
 
-struct SessionCompletionSink {
-    session: Arc<Session>,
-    turn_id: TurnId,
-}
-
-impl CompletionSink for SessionCompletionSink {
-    fn emit_text_delta(&self, delta: String) {
-        self.session.emit_text_delta(self.turn_id, delta);
-    }
-
-    fn emit_reasoning_delta(&self, delta: String) {
-        self.session.emit_reasoning_delta(self.turn_id, delta);
+impl Drop for Session {
+    fn drop(&mut self) {
+        let (_, signals) = self.begin_close();
+        signals.send();
     }
 }
 
 struct TurnDropGuard {
-    session: Arc<Session>,
+    session: Weak<Session>,
     turn_id: TurnId,
     completed: bool,
     done_tx: watch::Sender<bool>,
 }
 
+impl CompletionSink for TurnDropGuard {
+    fn emit_text_delta(&self, delta: String) {
+        if let Some(session) = self.session.upgrade() {
+            session.emit_text_delta(self.turn_id, delta);
+        }
+    }
+
+    fn emit_reasoning_delta(&self, delta: String) {
+        if let Some(session) = self.session.upgrade() {
+            session.emit_reasoning_delta(self.turn_id, delta);
+        }
+    }
+}
+
 impl TurnDropGuard {
-    fn finish_and_disarm(mut self, result: Result<CompletionOutput, EngineError>) {
-        self.session.finish_turn(self.turn_id, result);
+    fn finish(&mut self, result: Result<CompletionOutput, EngineError>) {
+        if let Some(session) = self.session.upgrade() {
+            session.finish_turn(self.turn_id, result);
+        }
         self.completed = true;
         let _ = self.done_tx.send(true);
     }
@@ -663,32 +695,28 @@ impl TurnDropGuard {
 impl Drop for TurnDropGuard {
     fn drop(&mut self) {
         if !self.completed {
-            self.session.finish_turn(
-                self.turn_id,
-                Err(EngineError::internal(
-                    "provider task aborted before completion",
-                )),
-            );
-            let _ = self.done_tx.send(true);
+            self.finish(Err(EngineError::internal(
+                "provider task aborted before completion",
+            )));
         }
     }
 }
 
 async fn run_turn(
-    guard: TurnDropGuard,
+    mut guard: TurnDropGuard,
     provider: Arc<dyn LlmProvider>,
     request: CompletionRequest,
     cancel: CancellationToken,
 ) {
-    let sink = SessionCompletionSink {
-        session: Arc::clone(&guard.session),
-        turn_id: guard.turn_id,
+    let result = if cancel.is_cancelled() {
+        Err(EngineError::cancelled(
+            "turn cancelled before provider dispatch",
+        ))
+    } else {
+        provider.complete(request, &guard, cancel).await
     };
-
-    let result = provider.complete(request, &sink, cancel).await;
-    drop(sink);
     drop(provider);
-    guard.finish_and_disarm(result);
+    guard.finish(result);
 }
 
 #[derive(Clone)]
