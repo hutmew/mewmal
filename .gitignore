@@ -24,5 +24,4 @@ rustc-ice-*.txt
 .idea/
 
 # Reference Directory
-references/*
-!references/mewmal-alpha
+references/
