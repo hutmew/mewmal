@@ -24,4 +24,4 @@ rustc-ice-*.txt
 .idea/
 
 # Reference Directory
-reference/
+references/
