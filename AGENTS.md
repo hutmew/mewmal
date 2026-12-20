@@ -7,3 +7,6 @@ Guidelines for AI agents working in this repository.
 - Do not create new documentation files on your own. When design updates are needed, update `docs/design.md` directly to reflect the current specification.
 - When an unagreed decision arises that affects architectural boundaries, public contracts, persistence formats, or security/permission boundaries, do not proceed unilaterally; lay out the options and their impact and confirm with the user.
 - Do not overwrite, discard, or mix in uncommitted user changes already present in the worktree.
+- When the `references/mewmal-alpha` submodule can be synced (it is a private repository accessible only to registered collaborators), sync the latest revision and use it as an implementation reference.
+- When unsure how to implement something, check whether `references/mewmal-alpha` has a similar implementation and propose it to the user.
+- Treat `references/mewmal-alpha` as a reference for implementation approach rather than code to copy, since much of it is tangled. Do not copy code from it verbatim unless you can state with confidence that the code has no issues.

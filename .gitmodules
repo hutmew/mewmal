@@ -1,0 +1,3 @@
+[submodule "references/mewmal-alpha"]
+	path = references/mewmal-alpha
+	url = ../mewmal-alpha.git
