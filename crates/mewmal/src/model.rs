@@ -2,16 +2,24 @@ use std::fmt;
 
 use futures_util::stream::BoxStream;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Message {
-    User(String),
-    Assistant(String),
+pub trait Model: Send + Sync {
+    /// Defer I/O to the stream. Success requires an explicit `Completed` event.
+    /// The caller may drop the stream at any point to interrupt the request.
+    fn stream(&self, request: ModelRequest) -> ModelStream;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRequest {
     pub messages: Vec<Message>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    User(String),
+    Assistant(String),
+}
+
+pub type ModelStream = BoxStream<'static, Result<ModelEvent, ModelError>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelEvent {
@@ -35,11 +43,3 @@ impl fmt::Display for ModelError {
 }
 
 impl std::error::Error for ModelError {}
-
-pub type ModelStream = BoxStream<'static, Result<ModelEvent, ModelError>>;
-
-pub trait Model: Send + Sync {
-    /// Defer I/O to the stream. Success requires an explicit `Completed` event.
-    /// The caller may drop the stream at any point to interrupt the request.
-    fn stream(&self, request: ModelRequest) -> ModelStream;
-}
