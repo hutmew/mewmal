@@ -4,7 +4,7 @@ use futures_util::stream::BoxStream;
 
 pub trait Model: Send + Sync {
     /// Defer I/O to the stream. Success requires an explicit `Completed` event.
-    /// The caller may drop the stream at any point to interrupt the request.
+    /// Stop work when the session drops the stream, even after completion.
     fn stream(&self, request: ModelRequest) -> ModelStream;
 }
 
