@@ -1,0 +1,9 @@
+[package]
+name = "mewmal"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1.47", features = ["macros", "rt", "sync"] }
